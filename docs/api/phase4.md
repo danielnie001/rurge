@@ -1186,3 +1186,10 @@ a ClientHello that does not parse
 
 - 「被 `auto-quic-block` 阻断的流」一节写「…（入口、名字、`always-raw-tcp-hosts`、`always-raw-tcp-keywords` 与端口那几步抽成 `sniffable_target`，两侧共用，条件不会分叉）」，没有写入口那一步与预匹配在 `sniffable_session` 里分在它前后：`sniffable_session`（`crates/rurge-engine/src/serve.rs`）先看传输（`session.transport != Transport::Tcp` 就不嗅探）与暂停（`self.is_suspended()`），再问 `sniffable_target`，然后在代理端口上、这次拨号会问规则时（`reaches_the_rules()`）问一次预匹配（`runtime.rules.pre_refuses(&probed)`）；`sniffable_target` 不看传输、也不看暂停与预匹配（UDP 流也问它，`auto_quic_blocks` 就是问它的；`sniffable_target` 的文档注释写着 `The transport is not asked`，`auto_quic_blocks` 的写着 `Neither the pause nor pre-matching is asked`），它看的是入口（`Http`、`Socks5`、`Tun`）、名字、两个名单与端口。所以「两侧共用」说的是这几步，传输、暂停与预匹配不共用（M5a 计划「执行期修正记录」第 19 行）。
 - 「没有覆盖的」里少了「`quic` 四个数在重载之后的读数」：上面「`GET /v1/rurge/http` 的 `quic`」一节写着四个数自进程启动起累计、重载不清零，写那一节时没有钉住它的用例；`84f5843` 补的 `the_quic_counts_survive_a_reload`（`crates/rurge-engine/tests/udp.rs`）在一条读完 ClientHello 的流之后用 `swap_runtime` 换一份配置，断言 `http_counts().quic` 仍是 `hello: 1`（失败时 `a reload does not clear the counts`）。
+
+## M5 与 M6 推送之后的 CI（2026-11-09）
+
+**本节订正「M5a」一节里"CI 没有见过"的说法**（规矩是历史的段落不逐处改、由后写的段落订正）。M5 与 M6 的提交推送了两次（`6155c17`、`74b13bd`），CI 运行 41942769682 与 42591636752 在三个平台上编译了它们，fmt 与 clippy 都过。两次都没有全绿：前一次在 macOS 上失败一条不是阶段 4 的用例，后一次在 Linux 上失败一条阶段 4 的用例（「M3b」的 Map Local 读文件那一条，`map_local_streams_a_file`）；照源码读，原因都在用例一侧，修正与其后的运行见 `docs/status.md`「M5 与 M6 推送之后的 CI」。
+
+- 「M5a」一节开头那一句（"这一节写的是本地提交的行为：M5a 的提交在本地，CI 没有见过。"）与它「没有覆盖的」第一条的前半句不再成立：把前一次的 Linux、Windows 与后一次的 macOS、Windows 拼起来，那一节引的用例在三个平台上都通过过。
+- 照旧成立的：全部证据是回环上的用例；没有手工验收（`docs/acceptance/phase4-manual.md` 68 项）；M5a 的 QUIC 用例一个 QUIC 握手也没有完成过，没有经真浏览器、没有对真实的 HTTP/3 站点试过，也没有把 CA 装进任何信任库。以上由测试一步的结论与失败摘要推出，逐条的结果在要登录才能读的任务日志里。
