@@ -9358,11 +9358,17 @@ mod tests {
     /// A file is read as the client takes it: the length is the file's, the
     /// type its name's, the bytes its own, and the request ends when it was
     /// read to its end (`phase 4 M3 design 10.3`, the phase 4 / M3b plan's
-    /// P16).
+    /// P16). hyper asks the body for more while its write buffer holds fewer
+    /// than `max_buf_size` bytes (417,792 by default in hyper 1.11, and the
+    /// engine keeps the default), and the duplex holds 64 KiB more: a file
+    /// that fits in them can be read to its end before the client takes a
+    /// byte of it, held back by nothing but the order the runtime polls in.
+    /// So this one is 1 MiB (the phase 4 / M6 plan's execution record row
+    /// 72).
     #[tokio::test]
     async fn map_local_streams_a_file() {
         let dir = tempfile::tempdir().unwrap();
-        let content: Vec<u8> = (0..204_800u32).map(|i| b'a' + (i % 26) as u8).collect();
+        let content: Vec<u8> = (0..1_048_576u32).map(|i| b'a' + (i % 26) as u8).collect();
         std::fs::write(dir.path().join("big.json"), &content).unwrap();
         let guarded = guarded_origin().await;
         let (rules, counters) = map_local_rules(
@@ -9379,7 +9385,7 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert_eq!(
             header_value(&head, "content-length").as_deref(),
-            Some("204800"),
+            Some("1048576"),
             "{head}"
         );
         assert_eq!(
@@ -9387,11 +9393,14 @@ mod tests {
             Some("application/json"),
             "{head}"
         );
-        // 200 KiB take more than one block, and the client has read the head
-        // alone: the file is not read to its end yet
+        // the client has read the head alone: the engine reads on until
+        // hyper's buffer and the duplex are full, and then waits for the
+        // client. The 200 ms are for it to get there (a 200 KiB file is read
+        // to its end within them, the same row); the record has not ended
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let handle = rig.fake.handle(0).await;
         assert!(!handle.is_finished(), "the record ends with the body");
-        assert_eq!(rig.client.take(204_800).await, content);
+        assert_eq!(rig.client.take(1_048_576).await, content);
         let handle = rig.fake.finished(0).await;
         assert_eq!(handle.outcome(), Some(SessionOutcome::Completed));
         assert_eq!(

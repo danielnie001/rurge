@@ -633,3 +633,9 @@ CI 运行 41411445901（第 17 次）起另有两条（M4b 计划 `docs/superpow
 CI 运行 41942769682（第 18 次）起另有一条（M6 计划 `docs/superpowers/plans/2026-11-03-phase4-m6-acceptance-plan.md` 的任务 8a，下面写「M6 记录第 N 行」指它末尾的「执行期修正记录」）：
 
 **在测试进程里放掉一个锁、再断言拿得到的用例，给再拿的那一步一个有上界的等待，不只问一次**（M6 记录第 70 行）：Unix 上 `File::try_lock` 是 `flock`，锁属于打开的文件，由它复制或继承的描述符都关掉、或有一个显式解锁时才放开（Rust 标准库 `File::lock` 的文档）。同一个测试二进制里并行的用例起子进程时，子进程从复制描述符表到 `exec` 之间持有每一个描述符的副本，带 close-on-exec 的也在内；这期间用例关掉自己的描述符，锁不放开。第 18 次运行的 macOS 上，`crates/rurge/src/cli/run.rs` 的 `the_data_dir_lock_is_exclusive_until_released` 放掉之后再拿，得到 `another rurge instance is already running`（同一个二进制里起子进程的有 `crates/rurge/src/cli/runtime.rs` 的 `platform_processes_delegates_to_rurge_platform`；原因是读源码与文档推断的，CI 的输出证实不了）。这条用例现在每 10 毫秒再拿一次、至多 5 秒，放掉之后一直拿不到的照旧变红；不改用 `unlock`：产品靠关掉描述符放锁，用例要钉住的是这一点。同样的窗口也在别的「关掉描述符、断言内核那一侧马上没了」的地方（端口空出、管道读到 EOF）；到 2026-11-09 没有观察到因它失败的用例，没有逐条查。Windows 上 Rust 打开的句柄不被子进程继承，这台开发机上不会发生。
+
+### 第 19 次 CI 运行起：客户端不读时正文能先走多远
+
+CI 运行 42591636752（第 19 次）起另有一条（M6 计划 `docs/superpowers/plans/2026-11-03-phase4-m6-acceptance-plan.md` 的任务 11，下面写「M6 记录第 N 行」指它末尾的「执行期修正记录」）：
+
+**断言「客户端不读，HTTP 引擎就还没走到正文末尾」的用例，正文要大过 hyper 的写缓冲加上两端之间能存的，并且先给引擎一段走到被挡住的时间再断言**（M6 记录第 72 行）：hyper 1.11 的 HTTP/1 服务端发送应答的正文时，只要写缓冲里还不到 `max_buf_size`（缺省 417 792 字节，即 `8192 + 4096 * 100`；引擎建连接时没有改它）就继续向正文要下一帧，所以客户端一个字节也不读，写缓冲加上用例的 `tokio::io::duplex` 就装得下四十多万字节（经真套接字时还要加上内核的发送与接收缓冲），挡住引擎的只有调度。第 19 次运行的 Linux 上，`crates/rurge-http/src/engine.rs` 的 `map_local_streams_a_file` 在客户端只读了应答头时发现 200 KiB 的 Map Local 文件已经读到底、记录已经结束（`#[tokio::test]` 是单线程的运行时：文件的每次读在阻塞线程池里做、读完从别的线程唤醒服务端的任务，用例本身要等队列取空才再被 poll；原因是读 hyper 与 tokio 的源码推断的，CI 的输出证实不了）。这条用例现在用 1 MiB 的文件，读完应答头之后先等 200 毫秒再断言记录没有结束。同一个文件里读 8 MiB 文件的 `a_file_that_becomes_shorter_ends_the_answer_with_an_error` 不靠调度；别的用例没有逐条查。
