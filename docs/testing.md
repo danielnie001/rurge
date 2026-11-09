@@ -627,3 +627,9 @@ CI 运行 41411445901（第 17 次）起另有两条（M4b 计划 `docs/superpow
 四、**遗留的端到端用例用真实的时钟**：`a_request_sent_again_waits_its_whole_idle_on_the_new_connection` 约 3 秒，常数是 `IDLE` 2,500 毫秒、`HOLD`/`DELAY` 1,500 毫秒，绿的一侧每处至少 1 秒余量，提交前单独循环 25 次全过（M5b 记录第 11、12 行）；它钉住重发之前那一处 `restart`：删掉它，第二个请求答 504（M5b 记录第 11 行的变异 ③）；`Idle` 第一次 `poll_frame` 才起表与 `Progress::restart` 本身由两条单元用例钉住（变异 ①、②）。两条单元用例（`idle_starts_its_clock_at_the_first_poll`、`restart_gives_the_resent_request_its_whole_wait`）用暂停的时钟，`rurge-http` 的开发依赖因此给 tokio 开了 `test-util`。
 
 五、**测 TLS 会话恢复的用例，票据在握手之后才到，客户端要读一下才收得进**（M5b 记录第 16 行）：rustls 服务端在 TLS 1.3 上照样发票据（没有 `ticketer` 时走有状态的一支，把会话放进 `session_storage`），但票据在服务端收到客户端的 Finished 之后才发，客户端握完不读就收不进；rustls 客户端缺省的存储至多留 31 个服务器、挤掉最早的，名字多于它而依次握两遍时第二遍一个也恢复不了。这一条是协调者加的（P13 ① 没有）。
+
+### 第 18 次 CI 运行起：放掉锁之后再拿
+
+CI 运行 41942769682（第 18 次）起另有一条（M6 计划 `docs/superpowers/plans/2026-11-03-phase4-m6-acceptance-plan.md` 的任务 8a，下面写「M6 记录第 N 行」指它末尾的「执行期修正记录」）：
+
+**在测试进程里放掉一个锁、再断言拿得到的用例，给再拿的那一步一个有上界的等待，不只问一次**（M6 记录第 70 行）：Unix 上 `File::try_lock` 是 `flock`，锁属于打开的文件，由它复制或继承的描述符都关掉、或有一个显式解锁时才放开（Rust 标准库 `File::lock` 的文档）。同一个测试二进制里并行的用例起子进程时，子进程从复制描述符表到 `exec` 之间持有每一个描述符的副本，带 close-on-exec 的也在内；这期间用例关掉自己的描述符，锁不放开。第 18 次运行的 macOS 上，`crates/rurge/src/cli/run.rs` 的 `the_data_dir_lock_is_exclusive_until_released` 放掉之后再拿，得到 `another rurge instance is already running`（同一个二进制里起子进程的有 `crates/rurge/src/cli/runtime.rs` 的 `platform_processes_delegates_to_rurge_platform`；原因是读源码与文档推断的，CI 的输出证实不了）。这条用例现在每 10 毫秒再拿一次、至多 5 秒，放掉之后一直拿不到的照旧变红；不改用 `unlock`：产品靠关掉描述符放锁，用例要钉住的是这一点。同样的窗口也在别的「关掉描述符、断言内核那一侧马上没了」的地方（端口空出、管道读到 EOF）；到 2026-11-09 没有观察到因它失败的用例，没有逐条查。Windows 上 Rust 打开的句柄不被子进程继承，这台开发机上不会发生。

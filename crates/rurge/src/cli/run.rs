@@ -2815,6 +2815,15 @@ mod tests {
         assert_eq!(api_ca_note(&boot(&none, false, false), true), None);
     }
 
+    /// A second start is refused while the first holds the lock, and a start
+    /// takes it again once the first has let go of it. On Unix the lock is
+    /// the open file's: every descriptor duplicated from it or inherited
+    /// keeps it, and a child that another test of this binary spawns in the
+    /// meantime (`platform_processes_delegates_to_rurge_platform` in
+    /// `runtime.rs`) holds a copy of every descriptor, close-on-exec or not,
+    /// until its `exec` closes them. So the last take waits for the lock,
+    /// for at most 5 s, rather than asking once (the phase 4 / M6 plan's
+    /// execution record row 70).
     #[test]
     fn the_data_dir_lock_is_exclusive_until_released() {
         let dir = tempfile::tempdir().unwrap();
@@ -2823,10 +2832,19 @@ mod tests {
         let err = lock_data_dir(dir.path()).unwrap_err();
         assert!(err.contains("another rurge instance"), "{err}");
         drop(first);
-        assert!(
-            lock_data_dir(dir.path())
-                .expect("the lock is free again")
-                .is_some()
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let again = loop {
+            match lock_data_dir(dir.path()) {
+                Ok(again) => break again,
+                Err(message) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the lock is free again within 5 s: {message}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        };
+        assert!(again.is_some(), "the lock file is lockable again");
     }
 }
