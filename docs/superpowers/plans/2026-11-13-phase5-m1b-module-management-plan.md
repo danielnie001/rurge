@@ -681,7 +681,7 @@ fn argument_value(item: &str) -> Result<(String, String), String>;
 - ⑥ **重载**：每个成功的改动之后 `app.control.reload().await` 一次，答复里的 `reload` 是它的结果；重载失败时状态照样写下了（设计第 15 节）。
 - ⑦ **更新之后的资源**（设计第 13 节）：`update` 与 `replaced` 的 `install` 重载之后（不管重载成没成）：
   - `app.engine.external_resources(app.sources.as_deref())` 里 `from_module == Some(installed.name)` 的 key；
-  - 每个 key 一个 `tokio::spawn`，里面 `engine.update_external_resources(sources.as_ref(), Some(&key), UPDATE_LIMIT).await`，结果丢掉；不等它们，先答复。
+  - 每个 key 一个 `tokio::spawn`，里面 `engine.update_external_resources(sources.as_ref(), Some(&key), UPDATE_LIMIT).await`，结果丢掉；不等它们，先答复。（设计第 13 节"立刻更新"没有说答复等不等这些资源下载完，订正设计）
   - Profile 也引用的资源 `from_module` 是 `null`，不在内。
 - ⑧ `routes/resources.rs` 的 `UPDATE_LIMIT` 改 `pub(crate)`；`routes/modules.rs` 的 `MAX_ARGUMENT_BYTES` 是 `pub const`。
 
