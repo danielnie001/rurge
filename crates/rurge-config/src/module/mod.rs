@@ -40,6 +40,7 @@ pub(crate) mod overlay;
 pub(crate) mod read;
 
 pub use effective::render_effective;
+pub use read::{ModuleHead, module_head};
 
 /// The settings and the installed modules of one load: the state a caller
 /// keeps, read once each load (`phase 5 M1 design 5.1`).

@@ -296,6 +296,54 @@ fn refusal_of(
     Some((reason, said))
 }
 
+/// What a load would call a module's text, and whether the text has a
+/// section at all (`phase 5 M1 design 10.3`, 10.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleHead {
+    /// Its `#!name`, or the fallback name when it has none: the name a
+    /// load gives it.
+    pub name: String,
+    /// It has at least one section header. A text without one is not
+    /// installed (design 10.4).
+    pub has_section: bool,
+}
+
+/// Reads `bytes` the way a load reads a module file, substituting nothing
+/// (phase 5 M1 design 10.3, 10.4). `Err`, which quotes nothing of the text,
+/// when a load could not read it either: larger than 4 MiB, or not UTF-8.
+pub fn module_head(bytes: &[u8], fallback_name: &str) -> Result<ModuleHead, String> {
+    if bytes.len() as u64 > MAX_MODULE_BYTES {
+        return Err("the text is larger than 4 MiB".to_string());
+    }
+    let text = bytes.strip_prefix(&BOM).unwrap_or(bytes);
+    let text = String::from_utf8(text.to_vec()).map_err(|_| "the text is not UTF-8".to_string())?;
+    // The header is read the way a file's is; there is no path to point a
+    // diagnostic at, and none of them is kept.
+    let file: Arc<Path> = Arc::from(Path::new(""));
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let header = header_of(&lines, &file);
+    Ok(ModuleHead {
+        name: name_of(&header.fields, fallback_name),
+        has_section: lines
+            .iter()
+            .any(|line| section_header(line.trim()).is_some()),
+    })
+}
+
+/// The name a load gives a module: its `#!name`, or the fallback when the
+/// header has none or an empty one. Both sides call this one function, so
+/// that a download names a module the way the load that installed it would
+/// (`phase 5 M1 design 10.3`).
+fn name_of(fields: &BTreeMap<String, String>, fallback_name: &str) -> String {
+    match fields.get("name") {
+        Some(name) if !name.is_empty() => name.clone(),
+        _ => fallback_name.to_string(),
+    }
+}
+
 pub(crate) fn read_file(path: &Path) -> Result<String, String> {
     // A directory or a file that is not there makes `fs::read` fail too, so
     // the size is taken as advice and the read says what happened
@@ -328,10 +376,7 @@ pub(crate) fn read_text(
     let (arguments, argument_diagnostics) = arguments_of(&header, &file);
     let mut diagnostics = std::mem::take(&mut header.diagnostics);
     diagnostics.extend(argument_diagnostics);
-    let name = match header.fields.get("name") {
-        Some(name) if !name.is_empty() => name.clone(),
-        _ => fallback_name.to_string(),
-    };
+    let name = name_of(&header.fields, fallback_name);
     let stored = settings.get(&name).map(|setting| &setting.arguments);
     let first_section = lines
         .iter()
@@ -1151,6 +1196,78 @@ mod tests {
                 &Environment::fixed(),
             );
             assert_eq!(read.name, "fallback.sgmodule", "in {text:?}");
+        }
+    }
+
+    /// What a download makes of the text it got: the name a load would give
+    /// it (`#!name`, or the fallback), and whether it has a section at all.
+    /// Nothing of the text comes back in an error (`phase 5 M1 design 10.4`).
+    #[test]
+    fn the_head_of_a_downloaded_module() {
+        let head = |text: &str, fallback: &str| module_head(text.as_bytes(), fallback);
+        let name_of = |text: &str, fallback: &str| {
+            module_head(text.as_bytes(), fallback).expect("a head").name
+        };
+        let want = |name: &str, has_section: bool| ModuleHead {
+            name: name.to_string(),
+            has_section,
+        };
+
+        assert_eq!(
+            head("#!name=Router\n[Rule]\nDOMAIN,x.test,DIRECT\n", "fallback"),
+            Ok(want("Router", true))
+        );
+        // an empty `#!name`, a `#!name` of spaces, and no `#!name` at all
+        for text in ["#!name=\n[Rule]\n", "#!name=  \n[Rule]\n", "[Rule]\n"] {
+            assert_eq!(
+                head(text, "fallback"),
+                Ok(want("fallback", true)),
+                "in {text:?}"
+            );
+        }
+        // after the first section it is a line of the module, not its name
+        assert_eq!(name_of("[Rule]\n#!name=X\n", "fallback"), "fallback");
+
+        // a BOM and CRLF read as LF does
+        let lf = "#!name=Router\n[Rule]\nDOMAIN,x.test,DIRECT\n";
+        let crlf = "\u{FEFF}#!name=Router\r\n[Rule]\r\nDOMAIN,x.test,DIRECT\r\n";
+        let mut bom = BOM.to_vec();
+        bom.extend_from_slice(crlf.trim_start_matches('\u{FEFF}').as_bytes());
+        assert_eq!(module_head(&bom, "fallback"), head(lf, "fallback"));
+        assert_eq!(head(crlf, "fallback"), head(lf, "fallback"));
+
+        // a text with no section is read, and is not a module to install
+        assert_eq!(head("#!name=X\n", "fallback"), Ok(want("X", false)));
+        assert_eq!(
+            head(
+                "<!doctype html>\n<html><body>log in</body></html>\n",
+                "fallback"
+            ),
+            Ok(want("fallback", false))
+        );
+
+        assert_eq!(head("x", "fallback").map(|h| h.has_section), Ok(false));
+        assert_eq!(
+            module_head(&[0xff, 0xfe], "fallback"),
+            Err("the text is not UTF-8".to_string())
+        );
+        assert_eq!(
+            module_head(&vec![b'a'; MAX_MODULE_BYTES as usize + 1], "fallback"),
+            Err("the text is larger than 4 MiB".to_string())
+        );
+
+        // the name is the one `read_text` gives the same text, substituted
+        // nothing (and no setting either)
+        for text in ["#!name=Router\n[Rule]\n", "[Rule]\n"] {
+            let read = read_text(
+                text,
+                Path::new(PATH),
+                ModuleKind::Installed,
+                "fallback.sgmodule",
+                &BTreeMap::new(),
+                &Environment::fixed(),
+            );
+            assert_eq!(name_of(text, "fallback.sgmodule"), read.name, "in {text:?}");
         }
     }
 }

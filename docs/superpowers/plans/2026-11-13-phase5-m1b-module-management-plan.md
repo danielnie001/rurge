@@ -920,6 +920,10 @@ C7，帮助（各自的文档注释）：
 | 2 | 1 | 核对：P5 ⑨ 写「紧接 `opts.remote = …` 写 `opts.modules = Some(modules.clone())`」，又说「启动前等来源的那一段（`wait_for_the_sources`）照 M1a 用 `disk_modules`」——代码里 `modules: Some(disk_modules(&data_dir))` 不在 `wait_for_the_sources`（`crates/rurge/src/cli/run.rs:1561`，它只收 `opts: &LoadOptions`、不写它），而在 `run()` 的 `LoadOptions` 字面量里（`run.rs:1718`，紧接 `remote` 的 `:1717`）。按代码做：任务 1 改的是 `run.rs:1718`、`:1866`（客户端挪成一个 `let`）与 `:1981`（`ApiContext`）三处；`wait_for_the_sources` 一行也不改，它靠 `opts` 拿到同一个 store。 | 本提交 |
 | 3 | 3 | 核对：P10 的表说 `crates/rurge/tests/cli.rs` 的「第 119 ～ 139 行对各命令 `--help` 的检查」在「多一个 `module` 命令」时要「照新的命令补上」。那一行指的是 `help_names_a_credential_variable_and_leaves_its_value_out`（`cli.rs:100` ～ `131`，119 ～ 139 是它的后半与下一条用例的开头），它只查 `status --help` 与 `run --help` 两条，**不列举全部命令**：表里「若列举全部命令」这个前提不成立，任务 3 不补，那一行改判为照过。 | 本提交 |
 | 4 | 0 | 核对：P3 ③ 要抽取的 `name_of(fields, fallback_name)`（`crates/rurge-config/src/module/read.rs`）与 `crates/rurge-engine/src/modules.rs:247` 已有的私有 `name_of_url(url)`（URL 的最后一段，给缺省名字用）不是同一个函数。名字不冲突，两个都留着、都不改名；任务 0 只在 `read.rs` 里加 `name_of`。 | 本提交 |
+| 5 | 0 | 执行者的裁定：`ModuleStore::read` 与写的一侧共用新的私有 `load_state`（`fs::read` + `parse` + S4 的键检查），`read()` 的结果与错误文字一个字不变，`input_of` 只把状态换成 `ModuleInput`。S4 的检查从 `input_of` 挪进 `load_state`：写的一侧也要拦下不是 64 位小写十六进制数字的键，`modules/<key>.sgmodule` 会因它走出 `modules/`。 | 本提交 |
+| 6 | 0 | 执行者的裁定：`update` 从 `modules.json` 里读到的 URL 如果解析不了（手改坏了状态），答 `Refused`，文字是 M1 的 `the url cannot be read: <url::ParseError>`；计划没有说这一支。`install` 只存 `Url::parse` 之后的 `as_str()`，正常写下的状态走不到这里。 | 本提交 |
+| 7 | 0 | 执行者的裁定：`spawn_blocking` 交回 `JoinError`（只有任务被取消才会发生，代码里没有这样做的路径）时答 `State`，文字用 M9 的 `the module state cannot be written: <JoinError>`：这一次改没有落下。 | 本提交 |
+| 8 | 0 | 执行者的裁定：判据里 `git grep -n 'resource_client(' crates/*/src` 的结果与开工时差一处——`crates/rurge-engine/src/modules.rs` 的测试模块里多一次（测试要一个真下载的客户端，`store_with_client`）。`crates/rurge/tests/sockets.rs` 的扫描读到第一个 `#[cfg(test)] mod` 为止，`LISTED` 不改、那一条照旧绿；生产代码里没有新调 `resource_client(`，没有新建设套接字，也没有问解析库。 | 本提交 |
 
 ## 延后事项
 
