@@ -3,7 +3,7 @@
 
 use crate::diagnostic::{Diagnostic, Diagnostics, codes};
 use crate::text::{Entry, Profile, Section, section_kind};
-use crate::value::{split_definition, starts_with_ci};
+use crate::value::{split_definition, split_fields, starts_with_ci};
 use std::collections::BTreeMap;
 
 /// The hint of a key of `[MITM]` a module may not change (`phase 5 M1
@@ -99,13 +99,13 @@ fn laid(treatment: Treatment, entry: &Entry) -> bool {
     }
 }
 
-/// A `FINAL` rule: `FINAL` in any case, then the end of the line or a comma
-/// (`phase 5 M1 design 6`). `FINALIST` is no `FINAL` rule.
+/// A `FINAL` rule: the first field of the line, as the rule parser reads the
+/// fields, is `FINAL` in any case (`phase 5 M1 design 22.9`). `FINALIST` is no
+/// `FINAL` rule, and neither is a `FINAL` anywhere but in the first field.
 fn is_final(raw: &str) -> bool {
-    let raw = raw.trim();
-    raw.get(..5)
-        .is_some_and(|head| head.eq_ignore_ascii_case("FINAL"))
-        && matches!(raw.as_bytes().get(5), None | Some(b','))
+    split_fields(raw)
+        .first()
+        .is_some_and(|field| field.text.eq_ignore_ascii_case("FINAL"))
 }
 
 /// The lines of one section of a module that are laid, in the module's order.
@@ -222,33 +222,32 @@ fn joined(key: &str, entry: &Entry, marker: Option<(bool, &str)>, old: &[&Entry]
 
 /// The lines of one key-value section of a module as they are laid
 /// (`phase 5 M1 design 6`). `target` is the first section of that name in the
-/// profile, if it has one.
+/// profile; when the profile has none, the section is made and laid the same
+/// way, and comes back for `overlay` to put at the end.
 fn lay_key_values(
     target: Option<&mut Section>,
     module: &Section,
     lines: &[&Entry],
 ) -> Option<Section> {
-    let Some(section) = target else {
-        let mut entries = Vec::with_capacity(lines.len());
-        for entry in lines {
-            entries.push(match split_definition(&entry.raw) {
-                Some((key, value)) => {
-                    let marker = marker(value);
-                    let joined = joined(key, entry, marker, &[]);
-                    built(entry, line_of(key, &joined.value), joined.template)
-                }
-                None => (*entry).clone(),
-            });
-        }
-        return Some(Section {
-            name: module.name.clone(),
-            kind: section_kind(&module.name),
-            span: module.span.clone(),
-            entries,
-        });
+    let mut made = Section {
+        name: module.name.clone(),
+        kind: section_kind(&module.name),
+        span: module.span.clone(),
+        entries: Vec::new(),
+    };
+    let is_new = target.is_none();
+    let section = match target {
+        Some(section) => section,
+        None => &mut made,
     };
     let mut keys: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // A line a requirement of the profile turns off does not count as a line
+    // of its key: it stays where it is, and its value is not joined
+    // (`phase 5 M1 design 22.10`).
     for (index, entry) in section.entries.iter().enumerate() {
+        if entry.disabled {
+            continue;
+        }
         if let Some((key, _)) = split_definition(&entry.raw) {
             keys.entry(key.to_ascii_lowercase())
                 .or_default()
@@ -268,12 +267,16 @@ fn lay_key_values(
         let marker = marker(value);
         let at = keys.get(&lower).cloned().unwrap_or_default();
         let Some(first) = at.first().copied() else {
-            let joined = joined(key, entry, marker, &[]);
-            let raw = match marker {
-                Some(_) => line_of(key, &joined.value),
-                None => entry.raw.clone(),
+            // A line written as it is goes in as it is, template and all
+            // (`phase 5 M1 design 22.9`).
+            let entry = match marker {
+                None => (*entry).clone(),
+                Some(_) => {
+                    let joined = joined(key, entry, marker, &[]);
+                    built(entry, line_of(key, &joined.value), joined.template)
+                }
             };
-            section.entries.push(built(entry, raw, joined.template));
+            section.entries.push(entry);
             dropped.push(false);
             keys.entry(lower)
                 .or_default()
@@ -294,7 +297,7 @@ fn lay_key_values(
         index += 1;
         keep
     });
-    None
+    is_new.then_some(made)
 }
 
 /// The `W0045` of one line a module may not lay (`phase 5 M1 design 8`).
@@ -577,6 +580,12 @@ mod tests {
         assert_eq!(section.span.line, 1);
         assert_eq!(lines(&target, "DHCP"), ["x = 1"]);
         assert_eq!(counts, table(&[("DHCP", 1)]));
+
+        let (target, diags, counts) =
+            lay("[General]\na = 1\n", "[DHCP]\nx=1\nx = %APPEND% 2\ny=3\n");
+        assert_eq!(said(&diags), []);
+        assert_eq!(lines(&target, "DHCP"), ["x = 1, 2", "y=3"]);
+        assert_eq!(counts, table(&[("DHCP", 3)]));
     }
 
     #[test]
@@ -591,6 +600,32 @@ mod tests {
             ["always-real-ip = a, b, c, d, e"]
         );
         assert_eq!(counts, table(&[("General", 1)]));
+
+        let mut target = profile(
+            "[General]\ndns-server = 1.1.1.1 #!REQUIREMENT CORE_VERSION>=999\ndns-server = 8.8.8.8\n",
+        );
+        crate::requirement::apply(
+            &mut target,
+            &crate::requirement::Environment::fixed(),
+            &mut Diagnostics::default(),
+        );
+        let module = module("[General]\ndns-server = %APPEND% 9.9.9.9\n");
+        let mut diags = Diagnostics::default();
+        overlay(&mut target, &module, "m", &mut diags);
+        let shown: Vec<(&str, bool)> = target
+            .section("General")
+            .unwrap()
+            .entries
+            .iter()
+            .map(|entry| (entry.raw.as_str(), entry.disabled))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("dns-server = 1.1.1.1", true),
+                ("dns-server = 8.8.8.8, 9.9.9.9", false)
+            ]
+        );
     }
 
     #[test]
@@ -870,6 +905,18 @@ mod tests {
             ["FINAL,DIRECT", "old.test = 127.0.0.1"]
         );
         assert_eq!(counts, table(&[("Rule", 2), ("Host", 1)]));
+
+        let (target, diags, counts) = lay(
+            "[Rule]\nDOMAIN,old.test,DIRECT\n",
+            "[Rule]\nFINAL ,DIRECT\n\"FINAL\",DIRECT\n, FINAL, REJECT\n",
+        );
+        let refused: Vec<(&str, u32)> = said(&diags)
+            .into_iter()
+            .map(|(code, _, line)| (code, line))
+            .collect();
+        assert_eq!(refused, [("W0045", 2), ("W0045", 3), ("W0045", 4)]);
+        assert_eq!(lines(&target, "Rule"), ["DOMAIN,old.test,DIRECT"]);
+        assert_eq!(counts, table(&[]));
     }
 
     #[test]
@@ -897,6 +944,17 @@ mod tests {
         let entry = &target.section("MITM").unwrap().entries[0];
         assert_eq!(entry.raw, "hostname = a.test, b.test");
         assert_eq!(entry.template, None);
+
+        let mut target = profile("[General]\na = 1\n");
+        let module = read_module(
+            "#!name=m\n#!arguments=v\n[General]\nb={{{v}}}\n",
+            &[("v", "S")],
+        );
+        let mut diags = Diagnostics::default();
+        overlay(&mut target, &module, "m", &mut diags);
+        let entry = &target.section("General").unwrap().entries[1];
+        assert_eq!(entry.raw, "b=S");
+        assert_eq!(entry.template.as_deref(), Some("b={{{v}}}"));
     }
 
     #[test]

@@ -1146,6 +1146,7 @@ Print the profile in effect, with the enabled modules applied, to stdout; the di
 | 23 | 2 | 执行者的裁定：拼 `template` 时与拼 `raw` 一样跳过空值；有一段带 `template` 就按同一顺序把每一段都拼进去（没有 `template` 的段用 `raw` 的值），一段也没有时是 `None`。计划与派工单只说「每一段的值」。 | 本提交 |
 | 24 | 2 | 执行者的裁定：诊断的次序是模块的次序——一节的 `W0044` 在它的节头、一节的 `W0045` 在它的行，都随模块里节与行的先后发出；计划与派工单没有说次序。 | 本提交 |
 | 25 | 2 | 与计划有出入的两项就是上面的第 20、21 行（都写明是协调者的裁定）；除此之外照计划与派工单，本任务没有改任何现有用例的期望。 | 本提交 |
+| 26 | 2 | 修正第 1 轮（协调者评审 `7cc8fa2` 的意见）。① 推翻 P5 ⑥：`FINAL` 的认法同规则解析器 `parse_rule`——一行由 `split_fields` 拆开之后的第一项（去掉首尾空白、整项在引号里的去掉引号、空的项丢掉）ASCII 不分大小写是 `FINAL`。照 P5 ⑥ 的写法，`FINAL ,DIRECT`、`"FINAL",DIRECT`、`, FINAL, REJECT` 会叠到 `[Rule]` 的最前面、成为第一条 `FINAL`，Profile 自己的规则都不再运行（设计第 22 节第 9 条）。`final_is_not_laid` 加一段断言，先红。② Profile 没有这一节时，键值节先建一个空的节、走有这一节时的同一段逻辑：原来每一行都重拼（直接写的行也被改写）、同一个键写两行不合并。`a_section_the_profile_lacks_goes_to_the_end` 加一段断言，先红。③ 有这一节、没有同键而直接写的行整行照抄（P5 ② ⑤）：原来 `template` 被重拼、`requirement` 被清掉。`the_template_of_a_joined_line_is_joined_from_the_templates` 加一段断言，先红。④ 推翻第 22 行的执行者裁定：键值节里"原来的行"只算启用的行，被行级条件关掉的行原地不动，不换、不接、不删（设计第 22 节第 10 条）；原来按键的映射含关掉的行，`%APPEND%` 会把不生效的值接进来，换上的行写在关掉的那一行的位置、因而生效。`append_joins_the_old_values_and_the_module_value` 加一段断言，先红。用例数不变 | 本提交 |
 
 ## 延后事项
 
