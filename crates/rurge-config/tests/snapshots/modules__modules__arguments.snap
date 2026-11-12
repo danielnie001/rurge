@@ -1,0 +1,24 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `arguments`"
+  - "[Rule]"
+  - "# module `arguments`"
+  - "DOMAIN,empty.test,REJECT"
+  - "# profile"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+  - ""
+  - "[MITM]"
+  - "# module `arguments`"
+  - hostname = a.test
+  - ""
+  - "[General]"
+  - "# module `arguments`"
+  - "always-real-ip = {{{Host}}}"
+  - "skip-proxy = {{{nope}}}"
+- - "warning[W0047] arguments/arguments.sgmodule:8: placeholder `{{{Host}}}` names no argument the module declares; it is left as it is\n  hint: declare the name in the #!arguments line of the module, or remove the placeholder"
+  - "warning[W0047] arguments/arguments.sgmodule:9: placeholder `{{{nope}}}` names no argument the module declares; it is left as it is\n  hint: declare the name in the #!arguments line of the module, or remove the placeholder"
+- - "arguments | local | enabled | applied | General 2, MITM 1, Rule 1"

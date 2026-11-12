@@ -1,0 +1,27 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `script and rules`"
+  - "[Rule]"
+  - "# module `script and rules`"
+  - "RULE-SET,http://127.0.0.1/rules.list,DIRECT"
+  - "# profile"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+  - ""
+  - "[Script]"
+  - "# module `script and rules`"
+  - "http-response = type=http-response, pattern=^http://127\\.0\\.0\\.1/, script-path=x.js"
+  - "generic = type=generic, script-path=y.js"
+  - ""
+  - "[MITM]"
+  - "# module `script and rules`"
+  - hostname = *.example.test
+- - "warning[W0048] script-and-rules/script-and-rules.sgmodule:17: `#!include` does nothing in a module; the line is ignored\n  hint: a module cannot include files or name a managed profile; remove the line"
+  - "warning[W0049] script-and-rules/script-and-rules.sgmodule:21: section `[Rule]` appears again in the module; this one is ignored\n  hint: move the lines into the first section of that name"
+  - "warning[W0044] script-and-rules/script-and-rules.sgmodule:13: module `script and rules` cannot change `[Proxy]`; the section is ignored\n  hint: a module may change only the sections the Surge manual lists for modules"
+  - "warning[W0045] script-and-rules/script-and-rules.sgmodule:19: module `script and rules` cannot add a `FINAL` rule; the line is ignored\n  hint: the FINAL rule of the profile stays the last rule; remove the line from the module"
+  - "warning[W0016]: sections parsed but inactive in this version: [Script]"
+- - "script and rules | local | enabled | applied | MITM 1, Rule 1, Script 2"

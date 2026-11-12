@@ -1,0 +1,9 @@
+#!name=arguments
+#!arguments=host:a.test,policy:DIRECT,empty
+[MITM]
+hostname = %APPEND% {{{host}}}
+[Rule]
+DOMAIN,empty{{{empty}}}.test,{{{policy}}}
+[General]
+always-real-ip = {{{Host}}}
+skip-proxy = {{{nope}}}

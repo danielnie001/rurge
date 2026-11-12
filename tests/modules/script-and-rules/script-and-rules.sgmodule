@@ -1,0 +1,22 @@
+﻿#!name=script and rules
+#!category=test
+#!author=someone
+#!homepage=https://example.test/community
+
+[Script]
+http-response = type=http-response, pattern=^http://127\.0\.0\.1/, script-path=x.js
+generic = type=generic, script-path=y.js
+
+[MITM]
+hostname = %APPEND% *.example.test
+
+[Proxy]
+Direct = direct
+
+[Rule]
+#!include x.conf
+RULE-SET,http://127.0.0.1/rules.list,DIRECT
+FINAL,DIRECT
+
+[Rule]
+DOMAIN,later.test,DIRECT

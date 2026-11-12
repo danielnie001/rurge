@@ -1,0 +1,16 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `new`"
+  - "# modules enabled and not applied: `old` (requirement `CORE_VERSION>=999` not met)"
+  - "[Rule]"
+  - "# module `new`"
+  - "DOMAIN,new.test,DIRECT"
+  - "# profile"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+- - "info[I0006] requirement/old.sgmodule:2: module `old` is not applied: requirement `CORE_VERSION>=999` not met"
+- - new | local | enabled | applied | Rule 1
+  - "old | local | enabled | not applied | load-error: requirement `CORE_VERSION>=999` not met"

@@ -1,0 +1,11 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules enabled and not applied: `ios` (for ios only)"
+  - "[Rule]"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+- - "warning[W0043] system-ios/ios.sgmodule:2: module `ios` is not applied: for ios only\n  hint: this module is written for another system; disable it"
+- - "ios | local | enabled | not applied | load-error: for ios only"

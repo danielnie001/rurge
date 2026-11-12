@@ -1,0 +1,4 @@
+#!name=old
+#!requirement=CORE_VERSION>=999
+[Rule]
+DOMAIN,old.test,DIRECT

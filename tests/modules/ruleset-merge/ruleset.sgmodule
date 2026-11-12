@@ -1,0 +1,7 @@
+#!name=ruleset
+[Ruleset s]
+DOMAIN-SUFFIX,two.test
+DOMAIN-SUFFIX,three.test
+
+[Ruleset t]
+DOMAIN-SUFFIX,four.test

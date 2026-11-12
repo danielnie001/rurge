@@ -1,0 +1,16 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `good`"
+  - "# modules enabled and not applied: `bad` (rule references unknown policy `NoSuchPolicy`)"
+  - "[Rule]"
+  - "# module `good`"
+  - "DOMAIN,good.test,DIRECT"
+  - "# profile"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+- - "warning[W0043] module-with-error/bad.sgmodule:3: module `bad` is not applied: rule references unknown policy `NoSuchPolicy` (E0007)\n  hint: define the policy in `[Proxy]` or `[Proxy Group]`, or correct the name"
+- - "bad | local | enabled | not applied | load-error: rule references unknown policy `NoSuchPolicy`"
+  - good | local | enabled | applied | Rule 1

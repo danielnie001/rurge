@@ -1,0 +1,15 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `Game Console SNAT`"
+  - "[General]"
+  - "# module `Game Console SNAT`"
+  - "always-real-ip = *.lan, *.srv.nintendo.net, *.stun.playstation.net, xbox.*.microsoft.com, *.xboxlive.com"
+  - ""
+  - "[Rule]"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+- []
+- - Game Console SNAT | local | enabled | applied | General 1

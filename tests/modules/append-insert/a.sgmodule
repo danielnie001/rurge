@@ -1,0 +1,6 @@
+#!name=a
+[General]
+always-real-ip = %APPEND% a.test
+skip-proxy = %INSERT% s.test
+[MITM]
+hostname = %APPEND% m.test

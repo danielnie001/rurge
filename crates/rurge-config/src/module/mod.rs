@@ -34,9 +34,12 @@ impl std::fmt::Debug for ModuleSetting {
     }
 }
 
+pub(crate) mod effective;
 pub(crate) mod load;
 pub(crate) mod overlay;
 pub(crate) mod read;
+
+pub use effective::render_effective;
 
 /// The settings and the installed modules of one load: the state a caller
 /// keeps, read once each load (`phase 5 M1 design 5.1`).

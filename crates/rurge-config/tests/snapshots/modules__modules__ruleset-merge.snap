@@ -1,0 +1,22 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `ruleset`"
+  - "[Ruleset s]"
+  - "# profile"
+  - "DOMAIN-SUFFIX,one.test"
+  - "# module `ruleset`"
+  - "DOMAIN-SUFFIX,two.test"
+  - "DOMAIN-SUFFIX,three.test"
+  - ""
+  - "[Rule]"
+  - "RULE-SET,s,DIRECT"
+  - "FINAL,DIRECT"
+  - ""
+  - "[Ruleset t]"
+  - "# module `ruleset`"
+  - "DOMAIN-SUFFIX,four.test"
+- []
+- - "ruleset | local | enabled | applied | Ruleset s 2, Ruleset t 1"

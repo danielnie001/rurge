@@ -1,0 +1,30 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `installed`, `local`, `twin`"
+  - "# modules enabled and not applied: `twin` (another module has this name: twin.sgmodule)"
+  - "[Rule]"
+  - "# module `twin`"
+  - "DOMAIN,twin-local.test,DIRECT"
+  - "# module `local`"
+  - "RULE-SET,local.list,DIRECT"
+  - "# module `installed`"
+  - "RULE-SET,local.list,DIRECT"
+  - "# profile"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+  - ""
+  - "[Map Local]"
+  - "# module `local`"
+  - "^http://127\\.0\\.0\\.1/two data-type=file data=\"two.json\""
+  - "# module `installed`"
+  - "^http://127\\.0\\.0\\.1/one data-type=file data=\"one.json\""
+- - "warning[W0043]: module `twin` in installed/twin.sgmodule is not applied: another module has this name: twin.sgmodule\n  hint: give one of the two modules another #!name"
+  - "warning[W0033] installed-and-local/installed/one.sgmodule:3: a downloaded file cannot name a local file as a set; the line is ignored\n  hint: write the line in the local profile to use a local set"
+  - "warning[W0033] installed-and-local/installed/one.sgmodule:5: [Map Local]: a downloaded file cannot name a local file for Map Local; the line is ignored\n  hint: write the line in the local profile to map to a local file"
+- - "local | local | enabled | applied | Map Local 1, Rule 1"
+  - twin | local | enabled | applied | Rule 1
+  - "installed | installed | enabled | applied | Map Local 1, Rule 1"
+  - "twin | installed | enabled | not applied | load-error: another module has this name: twin.sgmodule"

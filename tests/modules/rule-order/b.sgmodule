@@ -1,0 +1,6 @@
+#!name=b
+[Rule]
+DOMAIN,b1.test,DIRECT
+DOMAIN,b2.test,REJECT
+[Host]
+b.test = 127.0.0.1

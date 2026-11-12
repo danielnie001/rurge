@@ -1,0 +1,4 @@
+#!name=ios
+#!system=ios
+[Rule]
+DOMAIN,ios.test,DIRECT

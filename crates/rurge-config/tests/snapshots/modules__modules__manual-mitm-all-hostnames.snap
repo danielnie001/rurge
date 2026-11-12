@@ -1,0 +1,17 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `MitM All Hostnames`"
+  - "[MITM]"
+  - "# module `MitM All Hostnames`"
+  - "hostname = -*.apple.com, -*.icloud.com, -*.mzstatic.com, -*.crashlytics.com, -*.facebook.com, -*.instagram.com, *"
+  - "# profile"
+  - skip-server-cert-verify = true
+  - ""
+  - "[Rule]"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+- []
+- - MitM All Hostnames | local | enabled | applied | MITM 1

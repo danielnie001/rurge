@@ -1,0 +1,3 @@
+#!name=twin
+[Rule]
+DOMAIN,twin-installed.test,DIRECT

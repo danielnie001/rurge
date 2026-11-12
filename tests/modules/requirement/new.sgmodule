@@ -1,0 +1,4 @@
+#!name=new
+#!requirement=CORE_VERSION>=1
+[Rule]
+DOMAIN,new.test,DIRECT

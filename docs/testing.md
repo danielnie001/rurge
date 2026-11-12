@@ -64,6 +64,7 @@ cargo test -p rurge-platform command            # 外部命令（kwriteconfig、
 cargo test -p rurge-external-tests              # external：真实拉起测试辅助程序（socks-helper）——按需拉起、参数顺序与代理变量、再拉起与 2 秒间隔、连接被拒的重试、日志、整棵进程树的停止、经引擎的端到端、检查不拉起、重载沿用与替换
 cargo test -p rurge-interop                     # 对 sing-box 1.14.2（HTTP/2 族、TUIC v4 与 HTTP/3 族之外的全部协议，含 hysteria2 的无混淆 / Salamander / Gecko 与 tuic-v5）、xray（只测 vmess）、shadowsocks-rust ssserver（只测 ss，含九种流式方法）、官方 snell-server v5.0.1（只测 snell，只在 Linux）、TrustTunnel endpoint v1.1.0（测 trust-tunnel 的 HTTP/2 与 h3=true、h2-connect 的 TCP，只在 Linux / macOS）、官方 tuic 0.8.5 的 tuic-server（只测 tuic，只在 Linux；只认环境变量）、masque-server v0.13.0（只测 masque，只在 Linux）、AdGuard dnsproxy v0.86.0 与 CoreDNS v1.14.7（测 DoQ / DoH3 上游）、mihomo v1.19.32（测 snell v1 ～ v3、ss 的 chacha20 与这两种协议前面的 simple-obfs）与 OpenSSH sshd（只测 ssh，只在 Unix）的互操作测试（共 63 个用例需要参照二进制，其余是夹具的单元用例、`Failures` 的 Drop 守卫用例与 `masque.rs` 里节制传送的自测 `the_paced_transfer_ends_with_the_bytes_it_began_with`，不需要）；没装就跳过（RURGE_TEST_SING_BOX / RURGE_TEST_XRAY / RURGE_TEST_SSSERVER / RURGE_TEST_SNELL_SERVER / RURGE_TEST_TRUSTTUNNEL / RURGE_TEST_TUIC_SERVER / RURGE_TEST_MASQUE_SERVER / RURGE_TEST_DNSPROXY / RURGE_TEST_COREDNS / RURGE_TEST_MIHOMO / RURGE_TEST_SSHD / RURGE_INTEROP_REQUIRED=1）
 cargo test -p rurge-config --test secrets       # 凭据不外泄：一份每个凭据字段都带标记的配置，加载后的 Debug、诊断与脱敏输出里都找不到标记（新加的凭据字段或写法写进这份配置）；脱敏输出是一张"藏什么"的清单，尽力而为，这份用例过了不等于没有秘密会出现（见状态一段的 M8c）
+cargo test --workspace --test modules            # 模块的样本：`tests/modules/` 下每个例子载入之后的有效配置、诊断与模块列表的快照
 cargo test -p rurge-config redact               # 脱敏（redact.rs）的单元用例：照节解析器的顺序读一行、整行键与位置凭据、URL 里的用户信息、被注释掉的行与行尾的注释、注释里的链接、不会 panic 的任意文本；已知没有覆盖的写法不在其中（计划「延后事项」第 58 ～ 77 行）
 cargo test -p rurge-rules pre_match             # 预匹配：规则模式下先把带 pre-matching 的规则不解析地评估一遍，命中者的 reason 是 pre-matching 且轨迹里只多一步 pre-match，预匹配里没命中的规则留在自己的位置上（要先解析的 IP 规则在那里命中），直连与全局模式不看；经流水线与 CLI 的用例用同一个过滤词（--test pipeline、--test cli）；阶段 3 / M3c 起，DNS 查询与 SYN 两个阶段的预匹配经新入口 `RuleEngine::pre_match(session, layer)`（取代 `pre_match_domain` / `pre_match_ip`），它的用例也带这个过滤词，单独选见 `engine::tests::pre_match::` 那一行
 cargo test -p rurge-rules sub_rule              # 子规则命中只属于命中的那条规则（AND / OR / NOT 里命中过集合而整条规则没命中时，不留给后面命中的规则）；日志行与请求记录的 notes 用 cargo test -p rurge-engine --test pipeline -- log_line logged_and_noted（捕获 DEBUG 日志，session= 等于记录的 id，并带 rule= 与 policy=）
@@ -639,3 +640,14 @@ CI 运行 41942769682（第 18 次）起另有一条（M6 计划 `docs/superpowe
 CI 运行 42591636752（第 19 次）起另有一条（M6 计划 `docs/superpowers/plans/2026-11-03-phase4-m6-acceptance-plan.md` 的任务 11，下面写「M6 记录第 N 行」指它末尾的「执行期修正记录」）：
 
 **断言「客户端不读，HTTP 引擎就还没走到正文末尾」的用例，正文要大过 hyper 的写缓冲加上两端之间能存的，并且先给引擎一段走到被挡住的时间再断言**（M6 记录第 72 行）：hyper 1.11 的 HTTP/1 服务端发送应答的正文时，只要写缓冲里还不到 `max_buf_size`（缺省 417 792 字节，即 `8192 + 4096 * 100`；引擎建连接时没有改它）就继续向正文要下一帧，所以客户端一个字节也不读，写缓冲加上用例的 `tokio::io::duplex` 就装得下四十多万字节（经真套接字时还要加上内核的发送与接收缓冲），挡住引擎的只有调度。第 19 次运行的 Linux 上，`crates/rurge-http/src/engine.rs` 的 `map_local_streams_a_file` 在客户端只读了应答头时发现 200 KiB 的 Map Local 文件已经读到底、记录已经结束（`#[tokio::test]` 是单线程的运行时：文件的每次读在阻塞线程池里做、读完从别的线程唤醒服务端的任务，用例本身要等队列取空才再被 poll；原因是读 hyper 与 tokio 的源码推断的，CI 的输出证实不了）。这条用例现在用 1 MiB 的文件，读完应答头之后先等 200 毫秒再断言记录没有结束。同一个文件里读 8 MiB 文件的 `a_file_that_becomes_shorter_ends_the_answer_with_an_error` 不靠调度；别的用例没有逐条查。
+
+### 阶段 5 / M1a 起：模块的样本
+
+M1a 起另有一节（M1a 计划 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md` 的任务 4，下面写「M1a 记录第 N 行」指它末尾的「执行期修正记录」）：
+
+**`tests/modules/` 下的样本照这四条写。**
+
+1. 测试用的模块为测试而写，不抄社区的模块（总设计 P5-D25）；手册的两个示例模块照手册的原文。
+2. 一个例子是 `tests/modules/<例子>/` 下的四种文件：`profile.conf`（例子的 Profile，自己没有错误）、本地模块（放在例子目录里的 `*.sgmodule`）、`installed/` 下的已安装模块、`settings.json`（测试自己的格式，不是数据目录里的 `modules.json`：`{"enabled": [名字…], "arguments": {"名字": {"参数": "值"}}}`）。模块的名字是它的 `#!name`，没有时是去掉 `.sgmodule` 的文件名。
+3. 新例子或改过的例子，快照用 `INSTA_UPDATE=always cargo test -j 4 --workspace --test modules` 写出，逐份读过再提交；不用 `INSTA_FORCE_PASS`，不留 `.snap.new`。
+4. 工作树里的样本在 Windows 上是 CRLF（`core.autocrlf`），在 CI 的 Linux 与 macOS 上是 LF：读模块与 Profile 的代码与行尾无关，快照两边相同。

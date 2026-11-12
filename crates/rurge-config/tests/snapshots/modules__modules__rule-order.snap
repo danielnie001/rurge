@@ -1,0 +1,23 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `a`, `b`"
+  - "[Rule]"
+  - "# module `b`"
+  - "DOMAIN,b1.test,DIRECT"
+  - "DOMAIN,b2.test,REJECT"
+  - "# module `a`"
+  - "DOMAIN,a1.test,DIRECT"
+  - "DOMAIN,a2.test,REJECT"
+  - "# profile"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+  - ""
+  - "[Host]"
+  - "# module `b`"
+  - b.test = 127.0.0.1
+- []
+- - a | local | enabled | applied | Rule 2
+  - "b | local | enabled | applied | Host 1, Rule 2"

@@ -1,0 +1,4 @@
+#!name=a
+[Rule]
+DOMAIN,a1.test,DIRECT
+DOMAIN,a2.test,REJECT

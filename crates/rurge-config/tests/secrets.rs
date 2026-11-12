@@ -1547,3 +1547,121 @@ NOT,((DOMAIN-SET,/{MARKER}-d.list)),DIRECT
         assert_eq!(found, Vec::<String>::new(), "{what}");
     }
 }
+
+/// The modules of a test: one of them is on, read from the directory of the
+/// profile, with the arguments given.
+fn module_input(name: &str, arguments: &[(&str, String)]) -> rurge_config::module::ModuleInput {
+    use rurge_config::module::{ModuleInput, ModuleSetting};
+    let setting = ModuleSetting {
+        enabled: true,
+        arguments: arguments
+            .iter()
+            .map(|(argument, value)| (argument.to_string(), value.clone()))
+            .collect(),
+    };
+    ModuleInput {
+        settings: [(name.to_string(), setting)].into_iter().collect(),
+        installed: Vec::new(),
+    }
+}
+
+/// An argument value is a credential (`phase 5 M1 design 14`): a load does not
+/// give it out through the `Debug` of what it returns, through a diagnostic or
+/// through the module list. The profile in effect is where it appears, as if
+/// the user had written it there.
+#[test]
+fn an_argument_value_stays_out_of_what_a_load_gives_out() {
+    use rurge_config::module::render_effective;
+
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("t.conf");
+    std::fs::write(
+        &main,
+        "[MITM]\nhostname = a.test\n[Rule]\nDOMAIN,profile.test,DIRECT\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("m.sgmodule"),
+        "#!name=m\n#!arguments=token,host\n[General]\n#!{{{token}}}\n[MITM]\nhostname = %APPEND% {{{host}}}.test\n[Rule]\nDOMAIN,{{{host}}}.test,DIRECT\n",
+    )
+    .unwrap();
+    let input = module_input(
+        "m",
+        &[
+            ("token", format!("{MARKER}-token")),
+            ("host", format!("{MARKER}-host")),
+        ],
+    );
+    let opts = LoadOptions {
+        modules: Some(Arc::new(input.clone())),
+        ..LoadOptions::for_tests()
+    };
+    let loaded = load_file(&main, &opts).unwrap();
+    assert!(
+        !loaded.diagnostics.has_errors(),
+        "{:#?}",
+        loaded.diagnostics
+    );
+    assert!(loaded.config.modules[0].applied);
+    // the `#!` line the module makes after the substitution is a diagnostic,
+    // and it names the argument and not the value
+    let said: Vec<&str> = loaded
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(said.iter().any(|m| m.contains("{{{token}}}")), "{said:#?}");
+    let mut found = leaks(&format!("{:#?}", loaded.effective));
+    found.extend(leaks(&format!("{:#?}", loaded.config.modules)));
+    found.extend(leaks(&format!("{opts:#?}")));
+    found.extend(leaks(&format!("{input:#?}")));
+    for d in loaded.diagnostics.iter() {
+        found.extend(leaks(&d.message));
+        if let Some(hint) = d.hint {
+            found.extend(leaks(hint));
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+    // and the value does appear where it takes effect: the profile in effect
+    let effective = render_effective(&loaded.effective, &loaded.config.modules, "t.conf");
+    assert!(effective.contains(&format!("{MARKER}-host")), "{effective}");
+}
+
+#[test]
+fn a_module_that_is_not_applied_gives_out_no_argument_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("t.conf");
+    std::fs::write(&main, "[Rule]\nDOMAIN,profile.test,DIRECT\nFINAL,DIRECT\n").unwrap();
+    std::fs::write(
+        dir.path().join("n.sgmodule"),
+        "#!name=n\n#!arguments=token\n[Rule]\nDOMAIN,a.test,{{{token}}}\n",
+    )
+    .unwrap();
+    let input = module_input("n", &[("token", format!("{MARKER}-policy"))]);
+    let opts = LoadOptions {
+        modules: Some(Arc::new(input)),
+        ..LoadOptions::for_tests()
+    };
+    let loaded = load_file(&main, &opts).unwrap();
+    assert!(
+        !loaded.diagnostics.has_errors(),
+        "{:#?}",
+        loaded.diagnostics
+    );
+    assert!(loaded.config.modules.iter().all(|m| !m.applied));
+    let mut found = leaks(&format!("{:#?}", loaded.config.modules));
+    for d in loaded.diagnostics.iter() {
+        found.extend(leaks(&d.message));
+        if let Some(hint) = d.hint {
+            found.extend(leaks(hint));
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+    // the reason quotes the line as the module wrote it
+    let said: Vec<&str> = loaded
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(said.iter().any(|m| m.contains("{{{token}}}")), "{said:#?}");
+}

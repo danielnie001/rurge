@@ -1,0 +1,25 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `whole`"
+  - "[WireGuard home]"
+  - "# module `whole`"
+  - private-key = REVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg=
+  - self-ip = 10.30.0.2
+  - dns-server = 10.30.0.1
+  - mtu = 1400
+  - "peer = (public-key = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=, allowed-ips = \"0.0.0.0/0, ::/0\", endpoint = 127.0.0.1:51820, keepalive = 25)"
+  - ""
+  - "[Rule]"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+  - ""
+  - "[Snell Server]"
+  - "# module `whole`"
+  - interface = 0.0.0.0
+  - port = 6160
+  - psk = example-psk
+- - "warning[W0016]: sections parsed but inactive in this version: [Snell Server]"
+- - "whole | local | enabled | applied | Snell Server 3, WireGuard home 5"

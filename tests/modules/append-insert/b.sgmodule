@@ -1,0 +1,5 @@
+#!name=b
+[General]
+skip-proxy = %APPEND%
+[MITM]
+hostname = %INSERT% n.test

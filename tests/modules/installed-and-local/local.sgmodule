@@ -1,0 +1,5 @@
+#!name=local
+[Rule]
+RULE-SET,local.list,DIRECT
+[Map Local]
+^http://127\.0\.0\.1/two data-type=file data="two.json"

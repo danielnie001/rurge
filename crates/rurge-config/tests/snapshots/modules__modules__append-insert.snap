@@ -1,0 +1,22 @@
+---
+source: crates/rurge-config/tests/modules.rs
+expression: snapshot
+---
+- - "# effective profile of profile.conf"
+  - "# modules applied, in this order: `a`, `b`"
+  - "[General]"
+  - "# module `a`"
+  - "always-real-ip = *.lan, a.test"
+  - "# module `b`"
+  - skip-proxy = s.test
+  - ""
+  - "[MITM]"
+  - "# module `b`"
+  - "hostname = n.test, a.test, m.test"
+  - ""
+  - "[Rule]"
+  - "DOMAIN,profile.test,DIRECT"
+  - "FINAL,DIRECT"
+- []
+- - "a | local | enabled | applied | General 2, MITM 1"
+  - "b | local | enabled | applied | General 1, MITM 1"

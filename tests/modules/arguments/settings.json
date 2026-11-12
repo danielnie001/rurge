@@ -1,0 +1,8 @@
+{
+  "enabled": ["arguments"],
+  "arguments": {
+    "arguments": {
+      "policy": "REJECT"
+    }
+  }
+}
