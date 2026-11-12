@@ -14,6 +14,7 @@ use rurge_config::{RemoteRef, RemoteRole, SourceInfo};
 use rurge_dns::system::StaticSystemDns;
 use rurge_dns::testing::MockDns;
 use rurge_engine::control::{Control, EnhancedStatus, LogLevel, ReloadReport};
+use rurge_engine::modules::ModuleStore;
 use rurge_engine::profile::{ProfileSources, SourcesOptions};
 use rurge_engine::stack::{StackOptions, resource_client};
 use rurge_engine::state::{STATE_FILE, State, StateStore};
@@ -124,6 +125,7 @@ impl Api {
                 control: self.control.clone(),
                 load_options: load_options(),
                 sources: Some(sources),
+                modules: None,
             },
             self.token.clone(),
         )
@@ -146,6 +148,7 @@ impl Api {
                 control: self.control.clone(),
                 load_options: load_options(),
                 sources: None,
+                modules: None,
             },
             token.clone(),
         )
@@ -165,6 +168,7 @@ impl Api {
                 control: self.control.clone(),
                 load_options: load_options(),
                 sources: None,
+                modules: None,
             },
             self.token.clone(),
         )
@@ -286,7 +290,15 @@ Locked = trojan, 1.2.3.4, 443, password=x\n\
         target.url("/").port().unwrap()
     );
     std::fs::write(&conf, &profile).unwrap();
-    let loaded = from_text(&profile, &conf, &load_options());
+    // The data directory is the profile's directory here, so that a case that
+    // installs or lists modules writes both where it reads: the state and the
+    // installed files, and the profile beside them. The store downloads with a
+    // client of its own, which sends nothing until something is installed
+    // (the phase 5 / M1b plan's P5).
+    let modules = ModuleStore::with_client(dir.path().to_path_buf(), resource_client().unwrap());
+    let mut opts = load_options();
+    opts.modules = Some(modules.clone());
+    let loaded = from_text(&profile, &conf, &opts);
     assert!(!loaded.diagnostics.has_errors());
     let runtime = Runtime::build(
         loaded.config,
@@ -332,8 +344,9 @@ Locked = trojan, 1.2.3.4, 443, password=x\n\
         ApiContext {
             engine: engine.clone(),
             control: control.clone(),
-            load_options: load_options(),
+            load_options: opts,
             sources: None,
+            modules: Some(modules),
         },
         token.clone(),
     )
@@ -763,7 +776,7 @@ async fn features_collections_stop_and_unknown_paths() {
     assert_eq!(get(&api, "/v1/features/teleport").await.0, 404);
     assert_eq!(
         get(&api, "/v1/modules").await.1,
-        json!({ "enabled": [], "available": [] })
+        json!({ "enabled": [], "available": [], "modules": [] })
     );
     assert_eq!(get(&api, "/v1/scripting").await.1, json!({ "scripts": [] }));
     assert_eq!(get(&api, "/v1/events").await.1, json!({ "events": [] }));
@@ -4785,4 +4798,280 @@ async fn har_splits_query_strings_and_gives_connect_none() {
     assert_eq!(tunnel["request"]["httpVersion"], "HTTP/1.1", "{doc}");
     assert_eq!(tunnel["response"]["headersSize"], -1, "{doc}");
     assert_eq!(har_entry(&doc, 1)["response"]["headersSize"], -1, "{doc}");
+}
+
+/// `GET /v1/modules`: what the load found, and the shape of an item
+/// (`phase 5 M1 design 11.1`). The value of an argument is a secret and is
+/// in no answer.
+#[tokio::test]
+async fn modules_lists_what_the_load_found() {
+    let api = api_seeded("", "", |dir| {
+        std::fs::write(
+            dir.join("a.sgmodule"),
+            "#!name=A\n#!desc=first\n#!version=1.2\n#!arguments=token\n\
+[Rule]\nDOMAIN,{{{token}}}.test,REJECT\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.sgmodule"), "[General]\nloglevel = notify\n").unwrap();
+        std::fs::write(
+            dir.join(rurge_engine::modules::STATE_FILE),
+            r#"{"version": 1, "modules": {"A": {"enabled": true, "arguments": {"token": "S3CR3T"}}}}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = get(&api, "/v1/modules").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["enabled"], json!(["A"]));
+    assert_eq!(body["available"], json!(["A", "b"]));
+    let modules = body["modules"].as_array().expect("the modules");
+    assert_eq!(modules.len(), 2, "{body}");
+    assert_eq!(
+        modules
+            .iter()
+            .map(|m| m["name"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("A"), json!("b")],
+        "in the order of Config::modules"
+    );
+    let a = &modules[0];
+    assert_eq!(a["enabled"], json!(true));
+    assert_eq!(a["type"], json!("local"));
+    assert_eq!(
+        Path::new(a["path"].as_str().expect("a path")),
+        api.dir.path().join("a.sgmodule")
+    );
+    assert_eq!(a["description"], json!("first"));
+    assert_eq!(a["category"], Value::Null);
+    assert_eq!(
+        a["header"],
+        json!({"arguments": "token", "desc": "first", "name": "A", "version": "1.2"}),
+        "the header, key for key"
+    );
+    assert_eq!(a["arguments"], json!(["token"]));
+    assert!(a["updated-at"].is_u64(), "{a}");
+    assert_eq!(a["sections"], json!({ "Rule": 1 }));
+    assert!(a.get("load-error").is_none(), "{a}");
+    assert!(a.get("applied").is_none(), "{a}");
+    let b = &modules[1];
+    assert_eq!(b["enabled"], json!(false));
+    assert_eq!(b["type"], json!("local"));
+    assert_eq!(b["sections"], json!({ "General": 1 }));
+
+    let (status, _, bytes) = call_text(api.addr, "GET", "/v1/modules", Some(KEY), None).await;
+    assert_eq!(status, 200);
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("S3CR3T"), "{text}");
+}
+
+/// An enabled module the load refused is listed with the reason and without
+/// `sections` (`phase 5 M1 design 11.1`).
+#[tokio::test]
+async fn modules_list_a_load_error() {
+    let api = api_seeded("", "", |dir| {
+        std::fs::write(
+            dir.join("c.sgmodule"),
+            "#!name=C\n#!system=ios\n[Rule]\nDOMAIN,c.test,REJECT\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(rurge_engine::modules::STATE_FILE),
+            r#"{"version": 1, "modules": {"C": {"enabled": true}}}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = get(&api, "/v1/modules").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["enabled"], json!(["C"]));
+    let c = &body["modules"][0];
+    assert_eq!(c["name"], json!("C"));
+    assert_eq!(c["load-error"], json!("for ios only"));
+    assert!(c.get("sections").is_none(), "{c}");
+}
+
+/// `GET /v1/modules/detail`: one item of the list, with its text, redacted
+/// unless `sensitive` is set (`phase 5 M1 design 11.2`).
+#[tokio::test]
+async fn module_detail_gives_the_text_redacted_unless_sensitive() {
+    const TEXT: &str = "#!name=A\n[Rule]\nDOMAIN,a.test,REJECT\n\
+[Proxy]\nLocked = trojan, 1.2.3.4, 443, password=S3CR3T\n";
+    let api = api_seeded("", "", |dir| {
+        std::fs::write(dir.join("a.sgmodule"), TEXT).unwrap();
+        std::fs::write(
+            dir.join(rurge_engine::modules::STATE_FILE),
+            r#"{"version": 1, "modules": {"A": {"enabled": true}}}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = get(&api, "/v1/modules/detail?name=A").await;
+    assert_eq!(status, 200, "{body}");
+    let text = body["text"].as_str().expect("the text");
+    assert!(text.contains("password=***"), "{text}");
+    assert!(!text.contains("S3CR3T"), "{text}");
+    let mut without_text = body.clone();
+    without_text
+        .as_object_mut()
+        .expect("an item")
+        .remove("text");
+    assert_eq!(
+        without_text,
+        get(&api, "/v1/modules").await.1["modules"][0],
+        "the item of the list"
+    );
+    let (status, body) = get(&api, "/v1/modules/detail?name=A&sensitive=1").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["text"], json!(TEXT), "the file as it is");
+
+    let (status, _, bytes) = call_text(
+        api.addr,
+        "GET",
+        "/v1/modules/detail?name=A",
+        Some(KEY),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(!raw.contains("S3CR3T"), "{raw}");
+}
+
+/// A name no module of the load has is a 404, and no name at all is a 400
+/// (`phase 5 M1 design 11.2`).
+#[tokio::test]
+async fn module_detail_of_an_unknown_name_is_404() {
+    let api = api().await;
+    let (status, body) = get(&api, "/v1/modules/detail?name=nope").await;
+    assert_eq!(
+        (status, body),
+        (404, json!({ "error": "no module is named `nope`" }))
+    );
+    let (status, _) = get(&api, "/v1/modules/detail").await;
+    assert_eq!(status, 400);
+}
+
+/// `POST /v1/modules`: the settings are written, then the daemon reloads
+/// (`phase 5 M1 design 11.3`). A stored value of an argument stays where it
+/// was.
+#[tokio::test]
+async fn post_modules_writes_the_settings_and_reloads() {
+    let api = api_seeded("", "", |dir| {
+        std::fs::write(
+            dir.join("a.sgmodule"),
+            "#!name=A\n#!arguments=token\n[Rule]\nDOMAIN,{{{token}}}.test,REJECT\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.sgmodule"), "[General]\nloglevel = notify\n").unwrap();
+        std::fs::write(
+            dir.join(rurge_engine::modules::STATE_FILE),
+            r#"{"version": 1, "modules": {"A": {"enabled": true, "arguments": {"token": "S3CR3T"}}}}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = post(&api, "/v1/modules", json!({ "A": false, "b": true })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({ "ok": true, "errors": 0, "warnings": 1, "listenersRebound": false }),
+        "the reload's result, as /v1/profiles/reload gives it"
+    );
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 1);
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(api.dir.path().join(rurge_engine::modules::STATE_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["modules"]["A"]["enabled"], json!(false));
+    assert_eq!(
+        state["modules"]["A"]["arguments"]["token"],
+        json!("S3CR3T"),
+        "a stored value stays"
+    );
+    assert_eq!(state["modules"]["b"]["enabled"], json!(true));
+}
+
+/// `POST /v1/modules` refuses a name the load did not find and a body that is
+/// not names to booleans, in fixed texts, and changes nothing
+/// (`phase 5 M1 design 11.3`).
+#[tokio::test]
+async fn post_modules_refuses_a_name_it_does_not_list_or_a_value_that_is_not_a_boolean() {
+    const BAD_BODY: &str = "the body must be a JSON object that maps module names to true or false";
+    let api = api_seeded("", "", |dir| {
+        std::fs::write(
+            dir.join("a.sgmodule"),
+            "#!name=A\n[Rule]\nDOMAIN,a.test,REJECT\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(rurge_engine::modules::STATE_FILE),
+            r#"{"version": 1, "modules": {"A": {"enabled": true}}}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    let path = api.dir.path().join(rurge_engine::modules::STATE_FILE);
+    let before = std::fs::read(&path).unwrap();
+
+    let (status, said) = post(&api, "/v1/modules", json!({ "nope": true })).await;
+    assert_eq!(status, 400, "{said}");
+    assert_eq!(said, json!({ "error": "no module is named `nope`" }));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 0);
+
+    for body in [json!({ "A": "yes" }), json!({}), json!([])] {
+        let (status, said) = post(&api, "/v1/modules", body.clone()).await;
+        assert_eq!(status, 400, "{said} for {body}");
+        assert_eq!(said, json!({ "error": BAD_BODY }), "for {body}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "after {body}");
+        assert_eq!(
+            api.control.reloads.load(Ordering::SeqCst),
+            0,
+            "after {body}"
+        );
+    }
+
+    let (status, _, bytes) = call_text(
+        api.addr,
+        "POST",
+        "/v1/modules",
+        Some(KEY),
+        Some("not json".to_string()),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        String::from_utf8_lossy(&bytes),
+        format!(r#"{{"error":"{BAD_BODY}"}}"#)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 0);
+}
+
+/// A daemon that keeps no modules cannot change them: 501, and the list still
+/// answers (`phase 5 M1 plan P5`).
+#[tokio::test]
+async fn module_changes_need_a_store() {
+    let api = api().await;
+    let (addr, server, token) = api.serve_apart().await;
+    tokio::spawn(server);
+    let (status, body) = call(
+        addr,
+        "POST",
+        "/v1/modules",
+        Some(KEY),
+        Some(json!({ "A": true })),
+    )
+    .await;
+    assert_eq!(
+        (status, body),
+        (501, json!({ "error": "this rurge cannot change modules" }))
+    );
+    let (status, body) = call(addr, "GET", "/v1/modules", Some(KEY), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        json!({ "enabled": [], "available": [], "modules": [] })
+    );
+    token.cancel();
 }

@@ -9,6 +9,7 @@ use axum::extract::{Query, State};
 use axum::http::header;
 use axum::response::IntoResponse;
 use rurge_config::Severity;
+use rurge_engine::ReloadReport;
 use rurge_engine::check_profile;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,14 +43,20 @@ pub struct ReloadJson {
     pub listeners_rebound: bool,
 }
 
+impl From<ReloadReport> for ReloadJson {
+    fn from(report: ReloadReport) -> ReloadJson {
+        ReloadJson {
+            ok: report.ok,
+            errors: report.errors,
+            warnings: report.warnings,
+            listeners_rebound: report.listeners_rebound,
+        }
+    }
+}
+
 pub async fn reload(State(app): State<App>) -> Json<ReloadJson> {
     let report = app.control.reload().await;
-    Json(ReloadJson {
-        ok: report.ok,
-        errors: report.errors,
-        warnings: report.warnings,
-        listeners_rebound: report.listeners_rebound,
-    })
+    Json(ReloadJson::from(report))
 }
 
 #[derive(Serialize)]

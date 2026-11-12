@@ -5,6 +5,7 @@ pub mod geoip;
 pub mod log;
 pub mod misc;
 pub mod mitm;
+pub mod modules;
 pub mod outbound;
 pub mod policies;
 pub mod policy_groups;

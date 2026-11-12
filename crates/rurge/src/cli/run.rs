@@ -21,7 +21,7 @@ use rurge_config::rule::PolicyRef;
 use rurge_config::session::ListenerKind;
 use rurge_engine::capture::{CaptureStore, DEFAULT_BODY, DEFAULT_TOTAL, Limits};
 use rurge_engine::control::{Control, EnhancedStatus, LogLevel as ApiLogLevel, Mode, ReloadReport};
-use rurge_engine::modules::disk_modules;
+use rurge_engine::modules::{ModuleStore, disk_modules};
 use rurge_engine::profile::{Boot, BootLimits, ProfileSources, boot_need, disk_remote};
 use rurge_engine::shared::OwnResolve;
 use rurge_engine::stack::{DnsOverride, resource_client, resource_client_with};
@@ -1713,8 +1713,10 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
         // addresses it names, and nothing else is read or made
         remote: Some(disk_remote(&data_dir)),
         // the modules the data directory enables, and the local ones beside
-        // the profile: the daemon's own download client comes with phase 5
-        // M1b, so this side reads the state and the files on the disk only
+        // the profile: this side reads the state and the files on the disk
+        // only, while the main runtime replaces it with the store that
+        // downloads once the profile's sources are built (the phase 5 / M1b
+        // plan's P5)
         modules: Some(disk_modules(&data_dir)),
     };
     // A profile that cannot be read ends the start here, and one that has
@@ -1858,21 +1860,32 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
         // resolver (M4 design 7.2, 7.6) — the runtime's shared ones, so that
         // every generation and every download see the same egress table and
         // the same flag.
+        let client = resource_client_with(
+            rt.sockets.clone(),
+            Arc::new(OwnResolve::new(
+                rt.system_dns.clone(),
+                shared.resolver.clone(),
+                Arc::new(SystemResolve),
+            )),
+        )?;
         let sources = ProfileSources::production(
             &args.config,
             &opts,
             &rt.data_dir,
             rt.no_network,
-            resource_client_with(
-                rt.sockets.clone(),
-                Arc::new(OwnResolve::new(
-                    rt.system_dns.clone(),
-                    shared.resolver.clone(),
-                    Arc::new(SystemResolve),
-                )),
-            )?,
+            client.clone(),
         )?;
+        // The modules of the data directory change through the API and through
+        // `rurge module`, and an install downloads with the same client the
+        // profile's sources do (the phase 5 / M1b plan's P5). A daemon that
+        // downloads nothing keeps the store that only reads.
+        let modules = if rt.no_network {
+            ModuleStore::new(rt.data_dir.clone())
+        } else {
+            ModuleStore::with_client(rt.data_dir.clone(), client)
+        };
         opts.remote = Some(sources.remote());
+        opts.modules = Some(modules.clone());
         sources.track(&cfg.source);
         // The interfaces the network is read without: the virtual adapter
         // while the enhanced mode is on. The manager sets it, and this is the
@@ -1983,6 +1996,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                 control: control.clone(),
                 load_options: opts.clone(),
                 sources: Some(sources.clone()),
+                modules: Some(modules),
             };
             if http_api_tls && engine.api_tls().is_none() {
                 // Never plain HTTP in its place: a command line that expects

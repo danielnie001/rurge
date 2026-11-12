@@ -13,6 +13,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use linger::{Lingering, Peer};
 use rurge_config::config::LoadOptions;
+use rurge_engine::modules::ModuleStore;
 use rurge_engine::profile::ProfileSources;
 use rurge_engine::{Control, Engine};
 use std::future::Future;
@@ -39,6 +40,9 @@ pub struct ApiContext {
     /// lists and updates beside the resources of the generation in use. `None`
     /// for a daemon that has none.
     pub sources: Option<Arc<ProfileSources>>,
+    /// The modules of the data directory, which the module endpoints change.
+    /// `None` for a daemon that keeps none: those endpoints answer 501.
+    pub modules: Option<Arc<ModuleStore>>,
 }
 
 pub(crate) struct Shared {
@@ -46,6 +50,7 @@ pub(crate) struct Shared {
     pub(crate) control: Arc<dyn Control>,
     pub(crate) load_options: LoadOptions,
     pub(crate) sources: Option<Arc<ProfileSources>>,
+    pub(crate) modules: Option<Arc<ModuleStore>>,
     pub(crate) auth: auth::AuthState,
     /// Unix seconds when the API came up (`/v1/traffic` `startTime`).
     pub(crate) started_secs: f64,
@@ -67,6 +72,7 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
         control: ctx.control,
         load_options: ctx.load_options,
         sources: ctx.sources,
+        modules: ctx.modules,
         auth: auth::AuthState::new(key),
         started_secs: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -134,7 +140,11 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
         .route("/v1/profiles/reload", post(routes::profiles::reload))
         .route("/v1/profiles/check", post(routes::profiles::check))
         .route("/v1/log/level", post(routes::log::set_level))
-        .route("/v1/modules", get(routes::misc::modules))
+        .route(
+            "/v1/modules",
+            get(routes::modules::list).post(routes::modules::set_enabled),
+        )
+        .route("/v1/modules/detail", get(routes::modules::detail))
         .route("/v1/scripting", get(routes::misc::scripting))
         .route("/v1/events", get(routes::misc::events))
         .route("/v1/stop", post(routes::misc::stop))

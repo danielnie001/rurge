@@ -1,4 +1,4 @@
-//! Empty phase-1 collections, `POST /v1/stop`, and the 404 fallback.
+//! Phase-1 empty collections, `POST /v1/stop`, and the 404 fallback.
 
 use crate::App;
 use crate::error::ApiError;
@@ -6,10 +6,6 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-
-pub async fn modules() -> Json<Value> {
-    Json(json!({ "enabled": [], "available": [] }))
-}
 
 pub async fn scripting() -> Json<Value> {
     Json(json!({ "scripts": [] }))
