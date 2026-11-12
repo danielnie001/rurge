@@ -667,14 +667,17 @@ whatever = 1
 [General]\n\
 loglevel = notify # an inline comment\n\
 [Rule]\n\
-#!REQUIREMENT CORE_VERSION>=1\n\
-DOMAIN,a.test,DIRECT\n\
+#!REQUIREMENT CORE_VERSION>=1 DOMAIN,a.test,DIRECT\n\
 [Host]\n\
 *.a.test = 127.0.0.1\n";
         let (p, d) = parse(text);
         assert!(d.is_empty(), "{:?}", d.into_vec());
         let lines: Vec<&Entry> = p.sections.iter().flat_map(|s| s.entries.iter()).collect();
         assert_eq!(lines.len(), 3);
+        // the two things the text has to have for the loop below to mean anything
+        assert_eq!(lines[0].raw, "loglevel = notify");
+        assert_eq!(lines[1].requirement, Some("CORE_VERSION>=1".to_string()));
+        assert_eq!(lines[1].raw, "DOMAIN,a.test,DIRECT");
         for entry in lines {
             assert!(entry.template.is_none(), "{entry:?}");
         }
