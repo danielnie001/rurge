@@ -18,6 +18,7 @@ pub mod ip_rewrite;
 pub mod keystore;
 pub mod managed;
 pub mod mitm;
+pub mod module;
 pub mod network;
 pub mod policy;
 pub mod reach;

@@ -289,6 +289,34 @@ pub mod codes {
     /// line is ignored (phase 4 M3 design 13; M3c waits for the owner's
     /// answer to phase 4 design Q4).
     pub const W_JQ_REWRITE_UNAVAILABLE: &str = "W0042";
+    /// An enabled module is not applied: its file cannot be read, `#!system`
+    /// or a `#!requirement` that cannot be read rules it out, another module
+    /// has its name, reading it reported an error, the module state cannot be
+    /// read, or the directory of the profile cannot be listed
+    /// (phase 5 M1 design 8). Every place says its own reason, so this code
+    /// carries no default hint.
+    pub const W_MODULE_NOT_APPLIED: &str = "W0043";
+    /// A module has a section it cannot change: the section is ignored
+    /// (phase 5 M1 design 6).
+    pub const W_MODULE_SECTION_REFUSED: &str = "W0044";
+    /// A line of a module in a section it may change only in part: a key of
+    /// `[MITM]`, or a `FINAL` rule (phase 5 M1 design 6). The two places want
+    /// different fixes, so each carries a hint of its own.
+    pub const W_MODULE_LINE_REFUSED: &str = "W0045";
+    /// An item of `#!arguments` that the module does not declare: its name is
+    /// not letters, digits and underscores, it is declared before, or it has
+    /// no name (phase 5 M1 design 4.3).
+    pub const W_MODULE_ARGUMENT_DECLARATION: &str = "W0046";
+    /// A `{{{name}}}` in a module names no argument the module declares, so it
+    /// stays as it is written (phase 5 M1 design 4.4).
+    pub const W_MODULE_UNDECLARED_ARGUMENT: &str = "W0047";
+    /// `#!include` or `#!MANAGED-CONFIG` in a module, in the header or in a
+    /// section: a module neither includes files nor names a managed profile,
+    /// so the line does nothing (phase 5 M1 design 4.2, 4.5).
+    pub const W_MODULE_DIRECTIVE_IGNORED: &str = "W0048";
+    /// A section of the same name occurs again in a module; the later one is
+    /// ignored (phase 5 M1 design 4.5).
+    pub const W_MODULE_DUPLICATE_SECTION: &str = "W0049";
     pub const I_LEGACY_MIGRATED: &str = "I0001";
     pub const I_LINE_DISABLED: &str = "I0002";
     /// GeoIP / ASN database file not present yet.
@@ -301,6 +329,10 @@ pub mod codes {
     /// a section of key-value lines and no one uses them. Surge Mac 5.4.0
     /// removed the section (phase 4 M3 design 4.4).
     pub const I_REPLICA_REMOVED: &str = "I0005";
+    /// The `#!requirement` of a module is not met, so the module is not
+    /// applied (phase 5 M1 design 4.6). Like `I0002`, a line switched off, it
+    /// informs.
+    pub const I_MODULE_REQUIREMENT_UNMET: &str = "I0006";
 
     /// What to do about a diagnostic of `code`, when there is one thing to say
     /// for every place that emits it. The constructors of `Diagnostic` take
@@ -318,8 +350,13 @@ pub mod codes {
     /// `external` policy) carries one for each kind of text, and `W0034`
     /// because each of its two does, and `W0041` because its two places, a
     /// `[Header Rewrite]` line and (from phase 4 M3b) a `[Map Local]`
-    /// `header`, mean different things and each carries one. The other codes
-    /// without one:
+    /// `header`, mean different things and each carries one. `W0043` has
+    /// none because each of its places — a module that cannot be read, one
+    /// that `#!system` or `#!requirement` rules out, the second module of a
+    /// name, an error the module brings, a module state or a directory that
+    /// cannot be read — carries its own, and `W0045` because its two places, a
+    /// key of `[MITM]` and a `FINAL` rule, want different fixes. The other
+    /// codes without one:
     ///
     /// - `E0009`: no place emits it any more.
     /// - `E0017`: the message is the shape to write, a different one at each
@@ -348,7 +385,7 @@ pub mod codes {
     ///   them says its own remedy in the message.
     /// - `W0042`: the message already says the line has no effect, and nothing
     ///   in the profile but removing the line changes that.
-    /// - `I0001`, `I0002`, `I0003`, `I0004`, `I0005`: they inform.
+    /// - `I0001`, `I0002`, `I0003`, `I0004`, `I0005`, `I0006`: they inform.
     pub fn hint(code: &str) -> Option<&'static str> {
         Some(match code {
             E_SYNTAX => "compare the line with the syntax the Surge manual gives for this section",
@@ -424,6 +461,19 @@ pub mod codes {
                 "use `server:system` to keep real addresses while the enhanced mode is on"
             }
             W_API_TLS_NO_CA => "configure a usable MITM CA, or turn http-api-tls off",
+            W_MODULE_SECTION_REFUSED => {
+                "a module may change only the sections the Surge manual lists for modules"
+            }
+            W_MODULE_ARGUMENT_DECLARATION => {
+                "name each argument once, with letters, digits and underscores only"
+            }
+            W_MODULE_UNDECLARED_ARGUMENT => {
+                "declare the name in the #!arguments line of the module, or remove the placeholder"
+            }
+            W_MODULE_DIRECTIVE_IGNORED => {
+                "a module cannot include files or name a managed profile; remove the line"
+            }
+            W_MODULE_DUPLICATE_SECTION => "move the lines into the first section of that name",
             _ => return None,
         })
     }
@@ -479,6 +529,11 @@ mod tests {
         codes::W_EXCLUDED_RURGE_SPACE,
         codes::W_FORCE_SYSLIB,
         codes::W_API_TLS_NO_CA,
+        codes::W_MODULE_SECTION_REFUSED,
+        codes::W_MODULE_ARGUMENT_DECLARATION,
+        codes::W_MODULE_UNDECLARED_ARGUMENT,
+        codes::W_MODULE_DIRECTIVE_IGNORED,
+        codes::W_MODULE_DUPLICATE_SECTION,
     ];
 
     /// The codes whose every site carries a hint of its own.
@@ -487,6 +542,8 @@ mod tests {
         codes::W_REMOTE_LOCAL_ACCESS,
         codes::W_MANAGED_NOT_UPDATED,
         codes::W_REWRITE_FRAMING,
+        codes::W_MODULE_NOT_APPLIED,
+        codes::W_MODULE_LINE_REFUSED,
     ];
 
     /// The codes without a hint; `codes::hint` says why beside its table.
@@ -520,6 +577,7 @@ mod tests {
         codes::I_GEOIP_DB_MISSING,
         codes::I_MANAGED_SOURCE,
         codes::I_REPLICA_REMOVED,
+        codes::I_MODULE_REQUIREMENT_UNMET,
     ];
 
     /// The codes of `codes`, read off the source, so that a constant added
