@@ -924,6 +924,7 @@ C7，帮助（各自的文档注释）：
 | 6 | 0 | 执行者的裁定：`update` 从 `modules.json` 里读到的 URL 如果解析不了（手改坏了状态），答 `Refused`，文字是 M1 的 `the url cannot be read: <url::ParseError>`；计划没有说这一支。`install` 只存 `Url::parse` 之后的 `as_str()`，正常写下的状态走不到这里。 | 本提交 |
 | 7 | 0 | 执行者的裁定：`spawn_blocking` 交回 `JoinError`（只有任务被取消才会发生，代码里没有这样做的路径）时答 `State`，文字用 M9 的 `the module state cannot be written: <JoinError>`：这一次改没有落下。 | 本提交 |
 | 8 | 0 | 执行者的裁定：判据里 `git grep -n 'resource_client(' crates/*/src` 的结果与开工时差一处——`crates/rurge-engine/src/modules.rs` 的测试模块里多一次（测试要一个真下载的客户端，`store_with_client`）。`crates/rurge/tests/sockets.rs` 的扫描读到第一个 `#[cfg(test)] mod` 为止，`LISTED` 不改、那一条照旧绿；生产代码里没有新调 `resource_client(`，没有新建设套接字，也没有问解析库。 | 本提交 |
+| 9 | 0 | 修正第 1 轮（协调者评审 `6f9dabc` 的意见）。① 以两个 BOM 开头的模块文件：载入是 `read_file` 去掉 BOM 的字节、`read_text` 再去掉一个 `'\u{FEFF}'` 字符，按 `#!name` 叫它；`module_head` 只去字节，读到的第一行以 `'\u{FEFF}'` 开头、不是头，叫它缺省名字，按列表里的名字 `update` 与 `remove` 都是 M7（P3 ③ 要两边的名字一样）。P3 ② 列的读法只有「去掉开头的 BOM 字节」，漏了 `read_text` 开头的那一步，是计划的错。`module_head` 解码之后同 `read_text` 再去一个 BOM 字符；`the_head_of_a_downloaded_module` 加两个 BOM 的断言，先红。② 用例 4 只试了 `set_enabled`、`set_arguments` 与 `remove`，派工单写的是「每一种改法」：补 `install`（不建 `modules/`、不写文件）与 `update`（不发请求）；代码本来就对，用一次改坏验证（`install` 先写模块文件、后读状态）代替先红。③ `remove` 判断「别的已安装模块也叫这个名字」时，文件已经不在的项也算（读不成给缺省名字），设置于是留下，之后再装一个同名的就是启用的、带着旧的参数值；载入与按名字找都不算这样的项（P4 ⑨）。改成只算文件是普通文件的；`remove_deletes_the_file_the_entry_and_the_setting` 加两段断言（另一个有文件的同名模块留下设置；文件不在的不算，设置删掉），后一段先红；同一处说「本地模块留下设置」的注释换成说这里做的事。④ `remove` 在 `spawn_blocking` 交回之后、拿着锁在运行时的线程上删模块文件，挪进闭包（P4 ②）；行为不变，不加用例。用例的条数不变 | 本提交 |
 
 ## 延后事项
 

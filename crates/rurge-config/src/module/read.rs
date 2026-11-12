@@ -311,12 +311,18 @@ pub struct ModuleHead {
 /// Reads `bytes` the way a load reads a module file, substituting nothing
 /// (phase 5 M1 design 10.3, 10.4). `Err`, which quotes nothing of the text,
 /// when a load could not read it either: larger than 4 MiB, or not UTF-8.
+/// Like a load, it drops one BOM as bytes and then one as a character: a
+/// file written with two of them is called by its `#!name` either way.
 pub fn module_head(bytes: &[u8], fallback_name: &str) -> Result<ModuleHead, String> {
     if bytes.len() as u64 > MAX_MODULE_BYTES {
         return Err("the text is larger than 4 MiB".to_string());
     }
     let text = bytes.strip_prefix(&BOM).unwrap_or(bytes);
     let text = String::from_utf8(text.to_vec()).map_err(|_| "the text is not UTF-8".to_string())?;
+    // `read_text` does this too, after `read_file` dropped the bytes: the two
+    // names have to be the same, or an update and a removal look for a module
+    // a load never calls by that name (`the phase 5 / M1b plan's P4`).
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     // The header is read the way a file's is; there is no path to point a
     // diagnostic at, and none of them is kept.
     let file: Arc<Path> = Arc::from(Path::new(""));
@@ -1269,5 +1275,22 @@ mod tests {
             );
             assert_eq!(name_of(text, "fallback.sgmodule"), read.name, "in {text:?}");
         }
+
+        // two BOMs: a load drops one as bytes (`read_file`) and one as a
+        // character (`read_text`), and calls the module by its `#!name`
+        let mut twice = BOM.to_vec();
+        twice.extend_from_slice(&BOM);
+        twice.extend_from_slice(b"#!name=Router\n[Rule]\n");
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = write_module(&dir, &twice);
+        let read = read_module(
+            &path,
+            ModuleKind::Installed,
+            "fallback",
+            &BTreeMap::new(),
+            &Environment::fixed(),
+        );
+        assert_eq!(read.name, "Router");
+        assert_eq!(module_head(&twice, "fallback"), Ok(want("Router", true)));
     }
 }

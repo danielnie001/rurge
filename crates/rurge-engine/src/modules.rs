@@ -274,30 +274,33 @@ impl ModuleStore {
         let data_dir = self.data_dir.clone();
         let asked = name.to_string();
         let setting = name.to_string();
-        let file = tokio::task::spawn_blocking(move || -> Result<PathBuf, ModuleError> {
+        tokio::task::spawn_blocking(move || -> Result<(), ModuleError> {
             let mut state = load_state(&data_dir).map_err(unreadable_state)?;
             let (key, _) = find_installed_in(&state, &data_dir, &asked)?;
             state.installed.remove(&key);
             if !keep_setting {
-                // a local module of the same name keeps the setting: it is
-                // the user's own file, and it is turned on or off by name
+                // the setting stays while another installed module has the
+                // name: one whose file is there, as `find_installed_in` counts
+                // them. A local module of the name is the API's to judge; it
+                // passes `keep_setting`
                 let another = state
                     .installed
                     .iter()
+                    .filter(|(other, _)| is_installed_file(&data_dir, other))
                     .any(|(other, entry)| name_of_installed(&data_dir, other, entry) == setting);
                 if !another {
                     state.modules.remove(&setting);
                 }
             }
             write_state(&data_dir, &mut state)?;
-            Ok(data_dir.join(MODULES_DIR).join(format!("{key}.sgmodule")))
+            // the state no longer names it, so a file that stays is not
+            // listed: failing to remove it is not a failure of the request
+            let _ =
+                std::fs::remove_file(data_dir.join(MODULES_DIR).join(format!("{key}.sgmodule")));
+            Ok(())
         })
         .await
-        .map_err(failed_task)??;
-        // the state no longer names it, so a file that stays is not listed:
-        // failing to remove it is not a failure of the request
-        let _ = std::fs::remove_file(file);
-        Ok(())
+        .map_err(failed_task)?
     }
 }
 
@@ -397,10 +400,8 @@ fn find_installed_in(
     data_dir: &Path,
     name: &str,
 ) -> Result<(String, String), ModuleError> {
-    let modules = data_dir.join(MODULES_DIR);
     for (key, entry) in &state.installed {
-        let path = modules.join(format!("{key}.sgmodule"));
-        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        if !is_installed_file(data_dir, key) {
             continue;
         }
         if name_of_installed(data_dir, key, entry) == name {
@@ -408,6 +409,14 @@ fn find_installed_in(
         }
     }
     Err(no_such_module(name))
+}
+
+/// Whether the file of the installed module `key` is there: what a load lists
+/// and what `find_installed_in` counts. An entry whose file is gone names no
+/// module, so it neither answers to a name nor keeps a setting alive.
+fn is_installed_file(data_dir: &Path, key: &str) -> bool {
+    let path = data_dir.join(MODULES_DIR).join(format!("{key}.sgmodule"));
+    std::fs::metadata(&path).is_ok_and(|meta| meta.is_file())
 }
 
 /// `M7`: the name names no module that is installed.
@@ -968,6 +977,25 @@ mod tests {
         // removing reads the state too, before it deletes anything
         assert_unreadable(store.remove("m", false).await.unwrap_err());
 
+        // installing downloads first and reads the state after: it keeps
+        // nothing; updating reads the state first and asks the server nothing
+        let server = TestServer::spawn().await;
+        server.set("/m.sgmodule", "#!name=m\n[Rule]\nDOMAIN,x.test,DIRECT\n");
+        let downloading = store_with_client(&dir);
+        assert_unreadable(
+            downloading
+                .install(server.url("/m.sgmodule").as_str())
+                .await
+                .unwrap_err(),
+        );
+        assert!(
+            !dir.path().join(MODULES_DIR).exists(),
+            "an install made modules/"
+        );
+        let asked = server.requests().len();
+        assert_unreadable(downloading.update("m").await.unwrap_err());
+        assert_eq!(server.requests().len(), asked, "an update asked the server");
+
         // the bytes are as they were, and nothing new is beside them
         assert_eq!(tree(dir.path()), before);
     }
@@ -1425,7 +1453,7 @@ mod tests {
         // `keep_setting` false: the file, the entry and the setting go
         let (dir, store) = setup();
         store.install(url.as_str()).await.unwrap();
-        let key = key_of(&url);
+        let kept = key_of(&url);
         store
             .set_enabled(&BTreeMap::from([("Router".to_string(), true)]))
             .await
@@ -1438,7 +1466,7 @@ mod tests {
             .await
             .unwrap();
         store.remove("Router", false).await.unwrap();
-        assert!(!file_of(dir.path(), &key).exists(), "the file went");
+        assert!(!file_of(dir.path(), &kept).exists(), "the file went");
         let state = state_file(dir.path());
         assert_eq!(state["installed"], serde_json::json!({}), "{state}");
         assert_eq!(state["modules"], serde_json::json!({}), "{state}");
@@ -1459,11 +1487,47 @@ mod tests {
             .await
             .unwrap();
         store.remove("Router", true).await.unwrap();
-        assert!(!file_of(dir.path(), &key).exists(), "the file went");
+        assert!(!file_of(dir.path(), &kept).exists(), "the file went");
         let input = store.read().unwrap();
         assert!(input.installed.is_empty());
         assert!(input.settings["Router"].enabled);
         assert_eq!(input.settings["Router"].arguments["token"], "S3CR3T");
+
+        // which other installed modules keep the setting of the name: one whose
+        // file is there and gives the name, and not an entry whose file is gone
+        // (a load does not list it, and an update or a removal does not find it)
+        let removing = |second_has_file: bool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let modules = dir.path().join(MODULES_DIR);
+            fs::create_dir_all(&modules).unwrap();
+            let module = "#!name=Router\n[Rule]\n";
+            fs::write(modules.join(format!("{}.sgmodule", key(1))), module).unwrap();
+            if second_has_file {
+                fs::write(modules.join(format!("{}.sgmodule", key(2))), module).unwrap();
+            }
+            fs::write(
+                dir.path().join(STATE_FILE),
+                format!(
+                    r#"{{"version": 1,
+                        "modules": {{"Router": {{"enabled": true}}}},
+                        "installed": {{
+                            "{one}": {{"url": "https://h.test/a/one.sgmodule", "installedAt": 1, "updatedAt": 1}},
+                            "{two}": {{"url": "https://h.test/a/Router.sgmodule", "installedAt": 1, "updatedAt": 1}}
+                        }}}}"#,
+                    one = key(1),
+                    two = key(2),
+                ),
+            )
+            .unwrap();
+            store_in(&dir).remove("Router", false).await.unwrap();
+            state_file(dir.path())
+        };
+        // another installed module of the name keeps the setting
+        let state = removing(true).await;
+        assert_eq!(state["modules"]["Router"]["enabled"], true, "{state}");
+        // an entry whose file is gone names no module: the setting goes
+        let state = removing(false).await;
+        assert!(state["modules"].get("Router").is_none(), "{state}");
     }
 
     #[test]
