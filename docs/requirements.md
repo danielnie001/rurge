@@ -201,7 +201,7 @@ flowchart LR
 | `rurge-inbound` | HTTP / SOCKS5 监听、端口转发、内置 Snell / MTProto 服务器、局域网访问限制 | `rurge-config` |
 | `rurge-tun` | 用户态 TCP/IP 栈、包的去向、UDP 会话表、ICMP 转发、DNS 应答器（fake-IP）、`[IP Rewrite]`、网关模式、DHCP 服务器；平台无关，虚拟网卡设备与路由、系统 DNS 的设置在 `rurge-platform`（阶段 3 设计第 4 节） | `rurge-inbound` `rurge-dns` |
 | `rurge-http` | HTTP 引擎、MITM 与 CA 管理、URL / Header / Body 重写、Map Local、抓包；请求记录仍在 `rurge-engine`，规则、策略与拨号经 `rurge-engine` 实现的 trait 进来（阶段 4 设计第 4 节） | `rurge-config` `rurge-net` `rurge-inbound` `rurge-proto` |
-| `rurge-script` | JavaScript 引擎封装、Surge API 绑定、脚本调度与限制、persistentStore | `rurge-http` `rurge-policy` |
+| `rurge-script` | JavaScript 引擎封装、Surge API 绑定、脚本调度与限制、cron、persistentStore；要拨号、查 GeoIP、读网络、切策略组与开关、发通知的全局 API 经它定义的宿主 trait 由 `rurge-engine` 实现，HTTP、规则与 DNS 经各自的 trait 由 `rurge-engine` 接到脚本上（阶段 5 设计第 4 节） | `rurge-config` |
 | `rurge-engine` | 会话流水线编排、请求记录、流量统计、运行时状态、热重载 | 各领域 crate |
 | `rurge-api` | HTTP API、鉴权与封禁、Prometheus 指标、Web Dashboard 静态资源、事件中心 / Logbook | 全部 |
 | `rurge-platform` | 进程识别、系统代理设置、网络环境探测、虚拟网卡设备、地址 / 路由 / 系统 DNS 的设置与恢复、ICMP 套接字、系统通知、服务安装、数据目录 | 无内部依赖 |
@@ -400,7 +400,7 @@ flowchart LR
 | FR-SCR-01 | 内嵌 JavaScript 引擎（ES2020 及以上）；每次运行独立上下文；超时可中断同步代码；并发上限可配置（默认 3）并排队，排队时间计入超时；内存上限；引擎选型在阶段 5 设计文档确定，`engine` 参数接受但不区分 | P0 | 5 |
 | FR-SCR-02 | `[Script]` 15 个参数与旧声明形式；未知类型拒绝该行；`script-path` 必填；远程脚本下载缓存与 `script-update-interval` | P0 | 5 |
 | FR-SCR-03 | 七种脚本类型的触发条件、输入对象与结果契约与手册一致（详见清单 8.3） | P0 | 5 |
-| FR-SCR-04 | 全局 API：`$environment` `$script` `$network` `$argument` `$trigger` `$input` `$done` `$httpClient`（七方法与全部选项、20 并发、256 MB 上限）`$httpAPI` `$persistentStore`（32 MB、共享规则、磁盘可编辑）`$notification.post`（含选项）`$utils` `$surge`（九方法）`console.log`（512 KB 截断）`setTimeout` / `clearTimeout`（24 小时、64 个） | P0 | 5（`$httpAPI` `$notification` `$input` 6） |
+| FR-SCR-04 | 全局 API：`$environment` `$script` `$network` `$argument` `$trigger` `$input` `$done` `$httpClient`（七方法与全部选项、20 并发、256 MB 上限）`$httpAPI` `$persistentStore`（32 MB、共享规则、磁盘可编辑）`$notification.post`（含选项）`$utils` `$surge`（九方法）`console.log`（512 KB 截断）`setTimeout` / `clearTimeout`（24 小时、64 个） | P0 | 5（`$httpAPI` `$input` 6；`$notification.post` 在桌面上的显示 6，阶段 5 设计第 2.2 节） |
 | FR-SCR-05 | WebAPI 子集：`fetch` `TextEncoder` `TextDecoder` `atob` `btoa` `URL` `URLSearchParams` `crypto.getRandomValues` `crypto.subtle`（SHA、HMAC、AES-GCM） | P1 | 5 |
 | FR-SCR-06 | 脚本日志：每脚本日志文件、`debug` 模式重载与请求备注、会话 ID 前缀 | P0 | 5 |
 | FR-SCR-07 | `SCRIPT` 规则与 `requires-resolve`；`dns` 脚本经 `[Host] script:`；事件 `network-changed` `notification` `engine-started` `profile-reloaded`；cron 5 / 6 段表达式与名字 / 步进 | P0 | 5 |
