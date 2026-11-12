@@ -12,6 +12,7 @@ use rurge_config::rule::PolicyRef;
 use rurge_config::rule::ProtocolKind;
 use rurge_config::session::{ListenerKind, ProcessInfo, SessionInfo, Transport};
 use rurge_config::{Diagnostics, HostName, NetworkCell};
+use rurge_engine::modules::disk_modules;
 use rurge_engine::profile::disk_remote;
 use rurge_rules::engine::{FixedResolve, LazyResolver, NoResolve, TraceStep};
 use rurge_rules::matcher::ResolvedAddrs;
@@ -211,8 +212,9 @@ fn run_match(args: MatchArgs) -> anyhow::Result<ExitCode> {
         capabilities: capabilities::current(),
         // what an earlier run downloaded, as the daemon reads it
         remote: Some(disk_remote(&args.runtime.data_dir())),
-        // a module in the directory of the profile: task 5 gives it the store
-        modules: None,
+        // the modules the data directory enables, and the local ones
+        // beside the profile
+        modules: Some(disk_modules(&args.runtime.data_dir())),
     };
     let loaded = load(&args.config, &opts)?;
     if loaded.diagnostics.has_errors() {

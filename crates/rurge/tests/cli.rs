@@ -205,6 +205,43 @@ fn write(dir: &tempfile::TempDir, name: &str, text: &str) -> std::path::PathBuf 
     p
 }
 
+/// Every file below `root`, by the path it has there and its bytes: what a
+/// command that only reads has to leave exactly as it found it.
+fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.map_while(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let below = path.strip_prefix(root).unwrap().to_path_buf();
+                out.push((below, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A state that turns the modules named in `names` on, and no installed ones.
+fn modules_on(data: &std::path::Path, names: &[&str]) {
+    fs::create_dir_all(data).unwrap();
+    let modules: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|name| (name.to_string(), serde_json::json!({ "enabled": true })))
+        .collect();
+    fs::write(
+        data.join("modules.json"),
+        serde_json::json!({ "version": 1, "modules": modules }).to_string(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn check_exit_codes() {
     let dir = tempfile::tempdir().unwrap();
@@ -242,6 +279,185 @@ fn check_exit_codes() {
         .stderr(predicate::function(|s: &str| {
             s.matches("cannot read").count() == 1
         }));
+}
+
+/// The modules the data directory turns on are laid over the profile `rurge
+/// check` reads, as they are for the daemon (`phase 5 M1 design 5`, the phase
+/// 5 / M1a plan's P8 ⑦). The module's rule names no policy, so it is not
+/// applied; a `W0043` says which module and why, and the exit code stays 0.
+#[test]
+fn check_reads_the_enabled_modules_beside_the_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = write(&dir, "t.conf", "[Rule]\nFINAL,DIRECT\n");
+    write(
+        &dir,
+        "m.sgmodule",
+        "#!name=m\n[Rule]\nDOMAIN,a.test,NoSuchPolicy\n",
+    );
+    let data = dir.path().join("data");
+    modules_on(&data, &["m"]);
+    rurge_command()
+        .args(["check", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(&data)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("W0043"))
+        .stdout(predicate::str::contains("module `m` is not applied"));
+}
+
+/// `rurge check --effective` prints the profile in effect to standard output
+/// and keeps the diagnostics and the summary on standard error, so that the
+/// output is a profile a load can read again (`phase 5 M1 design 9`, the
+/// phase 5 / M1a plan's P8 ⑤).
+#[test]
+fn check_effective_prints_the_profile_in_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = write(
+        &dir,
+        "t.conf",
+        "[General]\nloglevel = notify\n[Rule]\nDOMAIN-SUFFIX,example,REJECT\nFINAL,DIRECT\n",
+    );
+    let data = dir.path().join("data");
+    modules_on(&data, &[]);
+    let expected = format!(
+        "# effective profile of {}\n[General]\nloglevel = notify\n\n[Rule]\nDOMAIN-SUFFIX,example,REJECT\nFINAL,DIRECT\n",
+        conf.display()
+    );
+    let out = rurge_command()
+        .args(["check", "--effective", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("0 error(s)"), "{stderr}");
+    // the code is the one the same file gets without the option
+    let plain = rurge_command()
+        .args(["check", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert_eq!(plain.status.code(), out.status.code());
+}
+
+/// A profile of its own errors has no profile in effect to print: `--effective`
+/// writes nothing to standard output, and the errors are on standard error
+/// with the code they always have (`phase 5 M1 design 9`).
+#[test]
+fn check_effective_prints_nothing_when_the_profile_has_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = write(&dir, "t.conf", ERROR);
+    let out = rurge_command()
+        .args(["check", "--effective", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("E0010"));
+}
+
+/// The profile in effect is what standard output is for, and the JSON report
+/// is all of standard output: the two together are refused by the parser.
+#[test]
+fn check_effective_and_json_are_not_given_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = write(&dir, "t.conf", VALID);
+    rurge_command()
+        .args(["check", "--effective", "--json", "-c"])
+        .arg(&conf)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+/// `rurge check` reads the module state of the data directory and never writes
+/// there (`phase 5 M1 design 10.1`): a state it cannot read is named, its
+/// contents are not quoted, and a directory it is given and does not find is
+/// not made.
+#[test]
+fn check_reads_modules_json_and_never_writes_the_data_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = write(&dir, "t.conf", "[Rule]\nFINAL,DIRECT\n");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("modules.json"),
+        r#"{"version": 1, "modules": {"S3CR3T": tru}}"#,
+    )
+    .unwrap();
+    let before = tree(&data);
+    let out = rurge_command()
+        .args(["check", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(&data)
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        printed.contains("no module is applied: the module state cannot be read: "),
+        "{printed}"
+    );
+    assert!(!printed.contains("S3CR3T"), "{printed}");
+    assert_eq!(tree(&data), before, "the data directory was written to");
+
+    // a directory that is not there is not made
+    let nothing = dir.path().join("nothing");
+    rurge_command()
+        .args(["check", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(&nothing)
+        .assert()
+        .success();
+    assert!(!nothing.exists());
+}
+
+/// The API address is found in the profile in effect, so one an enabled module
+/// sets is the profile's own (`phase 5 M1 design 12`, the phase 5 / M1a plan's
+/// P8 ⑦). Nothing listens at the port the module names, so the command says it
+/// cannot reach the daemon rather than that the profile sets no API.
+#[test]
+fn status_finds_the_api_an_enabled_module_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = write(&dir, "t.conf", "[Rule]\nFINAL,DIRECT\n");
+    let port = rurge_net::testing::closed_tcp_port();
+    write(
+        &dir,
+        "m.sgmodule",
+        &format!("#!name=m\n[General]\nhttp-api = k@127.0.0.1:{port}\n"),
+    );
+    let data = dir.path().join("data");
+    modules_on(&data, &["m"]);
+    rurge_command()
+        .args(["status", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(&data)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "cannot reach rurge at http://127.0.0.1:{port}"
+        )))
+        .stderr(predicate::str::contains("http-api is not configured").not());
 }
 
 /// An unusable `[MITM]` CA is named where a profile is checked: `W0039`, a
@@ -2022,6 +2238,36 @@ FINAL,DIRECT,dns-failed
             .stderr(predicate::str::contains("--no-network"));
     }
 
+    /// The rules an enabled module adds are the profile's, and they come
+    /// before the profile's own (`phase 5 M1 design 6`, the phase 5 / M1a
+    /// plan's P8 ⑦).
+    #[test]
+    fn rule_match_sees_the_rules_of_an_enabled_module() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("t.conf"),
+            "[Proxy]\nP = direct\n[Rule]\nDOMAIN,a.test,DIRECT\nFINAL,REJECT\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("m.sgmodule"),
+            "#!name=m\n[Rule]\nDOMAIN,a.test,P\n",
+        )
+        .unwrap();
+        super::modules_on(&dir.path().join("data"), &["m"]);
+        let out = rule_match(dir.path(), &["a.test", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["policy"], "P", "{v}");
+    }
+
     #[test]
     fn local_rule_set_matches_without_network() {
         let dir = workspace();
@@ -2553,6 +2799,38 @@ mod dns {
         .await;
         let v = json_of(&out);
         assert_eq!(v["addresses"], serde_json::json!(["1.2.3.4"]));
+        assert_eq!(v["source"], "host(ip)");
+        assert!(mock.queries().is_empty());
+    }
+
+    /// A `[Host]` entry an enabled module adds answers a lookup as the
+    /// profile's own does (`phase 5 M1 design 6`, the phase 5 / M1a plan's
+    /// P8 ⑦). The address is on the loopback, so no query leaves it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lookup_answers_from_the_host_section_of_an_enabled_module() {
+        let mock = MockDns::spawn().await;
+        let dir = workspace();
+        std::fs::write(
+            dir.path().join("m.sgmodule"),
+            "#!name=m\n[Host]\nmod.test = 127.0.0.2\n",
+        )
+        .unwrap();
+        super::modules_on(&dir.path().join("data"), &["m"]);
+        let out = output(dns_cmd(
+            dir.path(),
+            "lookup",
+            &mock.addr().to_string(),
+            &["mod.test", "--json"],
+        ))
+        .await;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json_of(&out);
+        assert_eq!(v["addresses"], serde_json::json!(["127.0.0.2"]));
         assert_eq!(v["source"], "host(ip)");
         assert!(mock.queries().is_empty());
     }
@@ -3489,6 +3767,70 @@ mod run {
         .unwrap();
         // What is waited for is the reload, after a quiet half second and a
         // load of the profile; a slow machine takes as long as it takes.
+        let ok = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if http_get(http, &format!("http://127.0.0.1:{tport}/hello")).contains("reloaded") {
+                    return true;
+                }
+                if std::time::Instant::now() > deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })
+        .await
+        .unwrap();
+        drop(daemon);
+        assert!(ok, "reload did not take effect");
+    }
+
+    /// A local module is a file beside the profile, and editing it is worth a
+    /// reload: the watch covers the profile's own directory, and the reload
+    /// lists that directory again (`phase 5 M1 design 15`, the phase 5 / M1a
+    /// plan's P8 ⑥).
+    ///
+    /// Both versions listen on `127.0.0.1:0`, so the listen addresses do not
+    /// change and the ports read at startup stay valid across the reload.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_reloads_when_a_local_module_changes() {
+        let target = TestServer::spawn().await;
+        target.set("/hello", "reloaded");
+        let tport = target.url("/").port().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("t.conf");
+        std::fs::write(
+            &conf,
+            "[General]\nhttp-listen = 127.0.0.1:0\nsocks5-listen = 127.0.0.1:0\nloglevel = warning\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let module = dir.path().join("m.sgmodule");
+        std::fs::write(&module, "#!name=m\n[Rule]\nIP-CIDR,127.0.0.0/8,REJECT\n").unwrap();
+        let data = dir.path().join("data");
+        super::modules_on(&data, &["m"]);
+        let daemon = tokio::task::spawn_blocking({
+            let conf = conf.clone();
+            let data = data.clone();
+            move || spawn_daemon_watching(&conf, &data)
+        })
+        .await
+        .unwrap();
+        // `rurge run` arms the watch after it says where it listens and
+        // before it says it is running: a module written in between is a
+        // change that nothing ever sees.
+        wait_for_line(&daemon, "rurge ");
+        let http = daemon.http;
+        let before = tokio::task::spawn_blocking(move || {
+            http_get(http, &format!("http://127.0.0.1:{tport}/hello"))
+        })
+        .await
+        .unwrap();
+        assert!(
+            !before.contains("reloaded"),
+            "rejected before reload: {before}"
+        );
+        // the module rejects nothing that reaches this server
+        std::fs::write(&module, "#!name=m\n[Rule]\nDOMAIN,never.test,REJECT\n").unwrap();
         let ok = tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             loop {

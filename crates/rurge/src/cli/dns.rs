@@ -10,6 +10,7 @@ use rurge_config::config::{LoadOptions, Platform, load};
 use rurge_config::general::{DnsServer, EncryptedDns};
 use rurge_config::{Config, Diagnostics};
 use rurge_dns::{DnsError, DnsResult, LookupOpts, Resolver};
+use rurge_engine::modules::disk_modules;
 use rurge_engine::profile::disk_remote;
 use rurge_platform::netenv::Backend;
 use serde_json::json;
@@ -126,8 +127,9 @@ fn load_profile(common: &CommonArgs) -> anyhow::Result<Option<(Config, Diagnosti
         capabilities: capabilities::current(),
         // what an earlier run downloaded, as the daemon reads it
         remote: Some(disk_remote(&common.runtime.data_dir())),
-        // a module in the directory of the profile: task 5 gives it the store
-        modules: None,
+        // the modules the data directory enables, and the local ones
+        // beside the profile
+        modules: Some(disk_modules(&common.runtime.data_dir())),
     };
     let loaded = load(&common.config, &opts)?;
     if loaded.diagnostics.has_errors() {

@@ -2,6 +2,8 @@ use crate::capabilities;
 use clap::Args;
 use rurge_config::config::{LoadOptions, Platform};
 use rurge_config::diagnostic::Severity;
+use rurge_config::module::render_effective;
+use rurge_engine::modules::disk_modules;
 use rurge_engine::profile::disk_remote;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -15,6 +17,10 @@ pub struct CheckArgs {
     /// Print diagnostics as JSON
     #[arg(long)]
     pub json: bool,
+    /// Print the profile in effect, with the enabled modules applied, to
+    /// stdout; the diagnostics go to stderr
+    #[arg(long, conflicts_with = "json")]
+    pub effective: bool,
     /// Exit with code 1 when there are warnings
     #[arg(long)]
     pub strict: bool,
@@ -24,9 +30,9 @@ pub struct CheckArgs {
     /// Override the CORE_VERSION reported to requirement expressions
     #[arg(long)]
     pub core_version: Option<u64>,
-    /// Data directory whose cached subscriptions and downloaded profile
-    /// sources are checked too (default: the platform data dir); nothing is
-    /// downloaded
+    /// Data directory whose cached subscriptions, downloaded profile sources
+    /// and module state are checked too (default: the platform data dir);
+    /// nothing is downloaded
     #[arg(long, env = "RURGE_DATA_DIR", value_name = "DIR")]
     pub data_dir: Option<PathBuf>,
 }
@@ -61,8 +67,9 @@ pub fn run(args: CheckArgs) -> anyhow::Result<ExitCode> {
         capabilities: capabilities::current(),
         // what an earlier run downloaded, as the daemon reads it
         remote: Some(disk_remote(&data_dir)),
-        // a module in the directory of the profile: task 5 gives it the store
-        modules: None,
+        // the modules the data directory enables, and the local ones
+        // beside the profile
+        modules: Some(disk_modules(&data_dir)),
     };
     let loaded = rurge_engine::check_profile(&args.config, &opts, &data_dir)?;
     let diags = loaded.diagnostics.sorted();
@@ -73,7 +80,29 @@ pub fn run(args: CheckArgs) -> anyhow::Result<ExitCode> {
         count(Severity::Info),
     );
 
-    if args.json {
+    if args.effective {
+        // The profile in effect is what standard output is for; what says how
+        // it came about is standard error's, so that the output is a profile
+        // a load can read again (phase 5 M1 design 9).
+        for d in diags.iter() {
+            eprintln!("{d}");
+        }
+        eprintln!(
+            "{}: {errors} error(s), {warnings} warning(s), {infos} note(s)",
+            args.config.display()
+        );
+        // A profile of its own errors has no profile in effect to print.
+        if errors == 0 {
+            print!(
+                "{}",
+                render_effective(
+                    &loaded.effective,
+                    &loaded.config.modules,
+                    &args.config.display().to_string()
+                )
+            );
+        }
+    } else if args.json {
         let report = Report {
             file: args.config.display().to_string(),
             ok: errors == 0,

@@ -10,6 +10,7 @@ mod external_resources;
 mod fake_address;
 mod http;
 pub mod mitm;
+pub mod modules;
 pub mod observe;
 pub mod outbounds;
 pub mod owner;

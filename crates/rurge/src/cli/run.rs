@@ -21,6 +21,7 @@ use rurge_config::rule::PolicyRef;
 use rurge_config::session::ListenerKind;
 use rurge_engine::capture::{CaptureStore, DEFAULT_BODY, DEFAULT_TOTAL, Limits};
 use rurge_engine::control::{Control, EnhancedStatus, LogLevel as ApiLogLevel, Mode, ReloadReport};
+use rurge_engine::modules::disk_modules;
 use rurge_engine::profile::{Boot, BootLimits, ProfileSources, boot_need, disk_remote};
 use rurge_engine::shared::OwnResolve;
 use rurge_engine::stack::{DnsOverride, resource_client, resource_client_with};
@@ -1242,6 +1243,7 @@ fn spawn_watcher(
             let _ = raw_tx.send(());
         }
     })?;
+    let mut dirs = std::collections::BTreeSet::new();
     for p in paths {
         // Watch the parent directory: editors replace files rather than modify
         // them. Canonicalize first, a relative `-c t.conf` has an empty parent.
@@ -1251,6 +1253,16 @@ fn spawn_watcher(
             .filter(|d| !d.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        dirs.insert(dir);
+    }
+    // Each directory once. Watching one twice is not harmless under notify 8.2
+    // on Windows: it opens a handle for the second watch, its table keeps only
+    // the last, and the watcher has no `Drop` that would close the first — so
+    // every file in that directory would arrive twice, and one handle would
+    // stay open for the life of the process. A profile and the local modules
+    // beside it live in one directory, and every module would add another
+    // watch without this.
+    for dir in dirs {
         if let Err(e) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
             eprintln!("warning: cannot watch {}: {e}", dir.display());
         }
@@ -1700,8 +1712,10 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
         // what an earlier run downloaded: a profile asks the disk about the
         // addresses it names, and nothing else is read or made
         remote: Some(disk_remote(&data_dir)),
-        // a module in the directory of the profile: task 5 gives it the store
-        modules: None,
+        // the modules the data directory enables, and the local ones beside
+        // the profile: the daemon's own download client comes with phase 5
+        // M1b, so this side reads the state and the files on the disk only
+        modules: Some(disk_modules(&data_dir)),
     };
     // A profile that cannot be read ends the start here, and one that has
     // errors ends it below, once what it lacks has been waited for; in both,
@@ -1773,13 +1787,24 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
     let http_api = cfg.general.http_api.clone();
     let http_api_tls = cfg.general.http_api_tls;
     // `cfg` is moved into the runtime below, so collect the watch list first.
-    // It is the files the user wrote: what is downloaded is kept in the data
-    // directory and followed by the sources. The list is made now, so a file
-    // added to the profile's own includes is watched from the next start on;
-    // while the downloaded copy of a managed profile is in effect the list is
-    // the local file alone, for the copy includes no local file.
+    // It is the files the user wrote, and the local modules found beside them:
+    // what is downloaded is kept in the data directory and followed by the
+    // sources. The list is made now, so a file added to the profile's own
+    // includes is watched from the next start on; while the downloaded copy of
+    // a managed profile is in effect the list is the local file alone, for the
+    // copy includes no local file.
+    //
+    // A local module needs no entry of its own to be watched: `spawn_watcher`
+    // watches the directory a file is in, and a local module is in the
+    // profile's own directory, which is watched for `main`. Changing, adding
+    // or removing one there is a change like any other, and the reload it
+    // brings lists that directory again. Listing them here is so that this
+    // list says in full which files the run follows.
+    let mut listed = std::collections::HashSet::new();
     let cfg_paths: Vec<PathBuf> = std::iter::once(cfg.source.main.clone())
         .chain(cfg.source.includes.iter().cloned())
+        .chain(cfg.source.modules.iter().cloned())
+        .filter(|path| listed.insert(path.clone()))
         .collect();
     let explicit_mode = args.outbound_mode.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
