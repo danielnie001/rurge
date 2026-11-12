@@ -33,4 +33,6 @@ impl std::fmt::Debug for ModuleSetting {
 }
 
 #[allow(dead_code)] // used by the load from task 3 of the phase 5 / M1a plan on
+pub(crate) mod overlay;
+#[allow(dead_code)] // used by the load from task 3 of the phase 5 / M1a plan on
 pub(crate) mod read;
