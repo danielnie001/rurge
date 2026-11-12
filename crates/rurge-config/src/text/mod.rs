@@ -12,13 +12,32 @@ use std::sync::Arc;
 pub enum Origin {
     Main,
     Include(Arc<Path>),
-    Module(String),
+    Module(Arc<ModuleOrigin>),
     /// A line of a text that was downloaded: the file that holds it.
     Remote(Arc<Path>),
     /// A line of the downloaded copy of the managed profile, and the file that
     /// holds it. While the copy is in effect it is the profile itself, unlike
     /// the text of a remote include, and it is downloaded text all the same.
     Managed(Arc<Path>),
+}
+
+/// A module a line came from: the name it goes by in the stored settings and
+/// in the API, and which of the two places its text was read from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleOrigin {
+    pub name: String,
+    pub kind: ModuleKind,
+}
+
+/// The two places a module's text comes from (`phase 5 M1 design 3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleKind {
+    /// A file in the directory of the profile: the user's own text, like an
+    /// included local file.
+    Local,
+    /// A file rurge downloaded and keeps in the data directory: downloaded
+    /// text.
+    Installed,
 }
 
 impl Origin {
@@ -28,9 +47,14 @@ impl Origin {
         match self {
             Origin::Main | Origin::Include(_) => Reach::Anywhere,
             Origin::Managed(_) => Reach::ManagedCopy,
-            // nothing loads modules yet; the answer that does no harm is the
-            // one for text of no known origin
-            Origin::Module(_) | Origin::Remote(_) => Reach::Nowhere,
+            // A local module is a file in the user's own directory, like an
+            // included local file; an installed one is text rurge downloaded
+            // (phase 5 M1 design 3).
+            Origin::Module(m) => match m.kind {
+                ModuleKind::Local => Reach::Anywhere,
+                ModuleKind::Installed => Reach::Nowhere,
+            },
+            Origin::Remote(_) => Reach::Nowhere,
         }
     }
 }
@@ -43,7 +67,9 @@ pub enum SectionKind {
 }
 
 /// The line as the redacted profile shows it: a section rurge does not
-/// read yet keeps its lines as written, secrets included.
+/// read yet keeps its lines as written, secrets included. A line of a module
+/// shows the text it had before its arguments were substituted in, so a
+/// value substituted in does not go out through this (`phase 5 M1 design 14`).
 impl std::fmt::Debug for Entry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Entry {
@@ -52,13 +78,18 @@ impl std::fmt::Debug for Entry {
             origin,
             requirement,
             disabled,
+            template,
         } = self;
         f.debug_struct("Entry")
-            .field("raw", &crate::redact::redact_line(raw))
+            .field(
+                "raw",
+                &crate::redact::redact_line(template.as_deref().unwrap_or(raw)),
+            )
             .field("span", span)
             .field("origin", origin)
             .field("requirement", requirement)
             .field("disabled", disabled)
+            .field("has_template", &template.is_some())
             .finish()
     }
 }
@@ -73,6 +104,11 @@ pub struct Entry {
     pub requirement: Option<String>,
     /// Set by requirement evaluation when the expression is not satisfied.
     pub disabled: bool,
+    /// The line before the arguments of a module were substituted into it, in
+    /// the form `raw` has: trimmed, without inline comment and without the
+    /// requirement directive. `Some` only when the substitution changed this
+    /// line (`phase 5 M1 design 3`).
+    pub template: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,7 +298,7 @@ pub fn strip_inline_comment(line: &str) -> &str {
     line
 }
 
-fn section_header(line: &str) -> Option<&str> {
+pub(crate) fn section_header(line: &str) -> Option<&str> {
     let inner = line.strip_prefix('[')?.strip_suffix(']')?.trim();
     (!inner.is_empty()).then_some(inner)
 }
@@ -337,6 +373,7 @@ pub fn parse_str(text: &str, file: Arc<Path>, origin: Origin) -> (Profile, Diagn
                     origin: origin.clone(),
                     requirement,
                     disabled: false,
+                    template: None,
                 });
             }
             Err(e) => {
@@ -576,18 +613,70 @@ whatever = 1
 
     /// What a line may make rurge do on this machine follows from where its
     /// text came from: the user's own text anything, downloaded text (the copy
-    /// of a managed profile as much as a remote include) nothing.
+    /// of a managed profile as much as a remote include) nothing. A module is
+    /// the user's own text when it is a file in the user's own directory, and
+    /// downloaded text when rurge installed it.
     #[test]
     fn an_origin_decides_what_its_lines_may_do() {
         let file: Arc<Path> = Arc::from(Path::new("f.conf"));
+        let module = |kind| {
+            Origin::Module(Arc::new(ModuleOrigin {
+                name: "m".to_string(),
+                kind,
+            }))
+        };
         for (origin, reach) in [
             (Origin::Main, Reach::Anywhere),
             (Origin::Include(file.clone()), Reach::Anywhere),
             (Origin::Managed(file.clone()), Reach::ManagedCopy),
             (Origin::Remote(file), Reach::Nowhere),
-            (Origin::Module("m".to_string()), Reach::Nowhere),
+            (module(ModuleKind::Local), Reach::Anywhere),
+            (module(ModuleKind::Installed), Reach::Nowhere),
         ] {
             assert_eq!(origin.reach(), reach, "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn the_debug_of_an_entry_shows_its_template_and_not_its_text() {
+        let entry = Entry {
+            raw: "DOMAIN,S3CR3T.test,DIRECT".to_string(),
+            span: Span::new(Arc::from(Path::new("m.sgmodule")), 3),
+            origin: Origin::Main,
+            requirement: None,
+            disabled: false,
+            template: Some("DOMAIN,{{{host}}}.test,DIRECT".to_string()),
+        };
+        let shown = format!("{entry:?}");
+        assert!(
+            shown.contains("{{{host}}}") && !shown.contains("S3CR3T"),
+            "{shown}"
+        );
+        let plain = Entry {
+            template: None,
+            ..entry
+        };
+        assert!(format!("{plain:?}").contains("DOMAIN,S3CR3T.test,DIRECT"));
+    }
+
+    /// Only reading a module sets the text of a line before its arguments were
+    /// substituted in (`phase 5 M1 design 3`).
+    #[test]
+    fn the_lines_parse_str_reads_have_no_template() {
+        let text = "\
+[General]\n\
+loglevel = notify # an inline comment\n\
+[Rule]\n\
+#!REQUIREMENT CORE_VERSION>=1\n\
+DOMAIN,a.test,DIRECT\n\
+[Host]\n\
+*.a.test = 127.0.0.1\n";
+        let (p, d) = parse(text);
+        assert!(d.is_empty(), "{:?}", d.into_vec());
+        let lines: Vec<&Entry> = p.sections.iter().flat_map(|s| s.entries.iter()).collect();
+        assert_eq!(lines.len(), 3);
+        for entry in lines {
+            assert!(entry.template.is_none(), "{entry:?}");
         }
     }
 }
