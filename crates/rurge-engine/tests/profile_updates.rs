@@ -1683,6 +1683,7 @@ async fn the_copy_of_a_managed_profile_builds_nothing_from_a_local_file() {
     let Loaded {
         config,
         diagnostics,
+        ..
     } = w.loaded(disk_remote(&w.data()));
     assert_ne!(
         config.source.main_text, config.source.main,
@@ -2005,6 +2006,7 @@ async fn following_a_source_leaves_the_generation_in_use_as_it_was() {
             strict: true,
             lacks_section: false,
         }],
+        modules: Vec::new(),
     };
     assert_eq!(sources.follow_missing(&elsewhere), 1);
     assert_eq!((sources.outdated(), sources.strict_due()), before);
@@ -2044,6 +2046,7 @@ async fn only_a_source_without_a_copy_is_followed() {
             remote("/on-the-way", RemoteRole::ManagedHop, false),
             remote("/never", RemoteRole::Include, false),
         ],
+        modules: Vec::new(),
     };
     assert_eq!(sources.follow_missing(&info), 1);
     let keys: Vec<_> = sources.statuses().into_iter().map(|s| s.key).collect();

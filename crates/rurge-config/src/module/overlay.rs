@@ -268,7 +268,7 @@ fn lay_key_values(
         let at = keys.get(&lower).cloned().unwrap_or_default();
         let Some(first) = at.first().copied() else {
             // A line written as it is goes in as it is, template and all
-            // (`phase 5 M1 design 22.9`).
+            // (`phase 5 M1 design 6`).
             let entry = match marker {
                 None => (*entry).clone(),
                 Some(_) => {

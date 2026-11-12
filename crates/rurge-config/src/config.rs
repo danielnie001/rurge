@@ -8,6 +8,7 @@ use crate::ip_rewrite::{self, IpRewrite};
 use crate::keystore::{KeystoreItem, parse_keystore_item, unknown_field};
 use crate::managed::{self, ManagedConfig, parse_managed};
 use crate::mitm::{MitmConfig, parse_mitm};
+use crate::module::{ModuleInfo, ModuleSource};
 use crate::network::NetworkFacts;
 use crate::policy::{
     Builtin, GroupKind, PolicyGroup, PolicyKind, ProxyPolicy, is_name, named, parse_group,
@@ -166,9 +167,13 @@ pub struct LoadOptions {
     /// remote `#!include` is then not read, and the local file is the profile
     /// even when it is a managed one.
     pub remote: Option<Arc<dyn RemoteSource>>,
+    /// The settings and the installed modules. `None` for a caller that knows
+    /// of no data directory: no module is found and a load is as it was
+    /// before there were modules (`phase 5 M1 design 5.1`).
+    pub modules: Option<Arc<dyn ModuleSource>>,
 }
 
-/// The source of downloaded text is not shown, only whether there is one.
+/// Neither source of text is shown, only whether there is one.
 impl fmt::Debug for LoadOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let LoadOptions {
@@ -176,12 +181,14 @@ impl fmt::Debug for LoadOptions {
             platform,
             capabilities,
             remote,
+            modules,
         } = self;
         f.debug_struct("LoadOptions")
             .field("environment", environment)
             .field("platform", platform)
             .field("capabilities", capabilities)
             .field("remote", &remote.as_ref().map(|_| ".."))
+            .field("modules", &modules.as_ref().map(|_| ".."))
             .finish()
     }
 }
@@ -193,6 +200,7 @@ impl LoadOptions {
             platform: Platform::Linux,
             capabilities: Capabilities::all(),
             remote: None,
+            modules: None,
         }
     }
 }
@@ -218,6 +226,9 @@ pub struct SourceInfo {
     /// first came to them: the addresses a managed profile leads through
     /// come first.
     pub remote: Vec<RemoteRef>,
+    /// Every local module file the load found, read or not, in the order it
+    /// found them: a change to one of them is worth a reload (design 7.5).
+    pub modules: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,6 +267,8 @@ pub struct Config {
     /// downloaded copy that carries no line.
     pub managed: Option<ManagedConfig>,
     pub unknown_sections: Vec<String>,
+    /// Every module the load found, in the order it found them (design 7.3).
+    pub modules: Vec<ModuleInfo>,
     pub source: SourceInfo,
 }
 
@@ -431,10 +444,30 @@ impl Config {
     }
 }
 
-#[derive(Debug)]
 pub struct Loaded {
     pub config: Config,
     pub diagnostics: Diagnostics,
+    /// The text the config was typed from, with the modules laid: what
+    /// `rurge check --effective` prints (design 7.5).
+    pub effective: Profile,
+}
+
+/// The text in effect is not shown: it is what the redacted profile shows,
+/// and a path a downloaded text names may stand in a line of it. `Debug`
+/// here is the shape of a load.
+impl fmt::Debug for Loaded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Loaded {
+            config,
+            diagnostics,
+            effective,
+        } = self;
+        f.debug_struct("Loaded")
+            .field("config", config)
+            .field("diagnostics", diagnostics)
+            .field("effective", &effective.sections.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -558,7 +591,10 @@ fn finish(
         }
     }
     requirement::apply(&mut profile, &opts.environment, &mut diags);
-    let mut loaded = from_profile(profile, &base_dir, opts, remote);
+    let mut loaded = match &opts.modules {
+        None => from_profile(profile, &base_dir, opts, remote),
+        Some(source) => crate::module::load::lay(profile, source.as_ref(), &base_dir, opts, remote),
+    };
     let mut said = additions.diagnostics;
     said.extend(diags);
     said.extend(loaded.diagnostics);
@@ -1064,11 +1100,13 @@ pub fn from_profile(
         deferred,
         managed,
         unknown_sections,
+        modules: Vec::new(),
         source: SourceInfo {
             main_text: main.clone(),
             main,
             includes,
             remote,
+            modules: Vec::new(),
         },
     };
     validate(
@@ -1082,6 +1120,7 @@ pub fn from_profile(
     Loaded {
         config,
         diagnostics: diags,
+        effective: profile,
     }
 }
 

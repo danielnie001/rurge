@@ -1700,6 +1700,8 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
         // what an earlier run downloaded: a profile asks the disk about the
         // addresses it names, and nothing else is read or made
         remote: Some(disk_remote(&data_dir)),
+        // a module in the directory of the profile: task 5 gives it the store
+        modules: None,
     };
     // A profile that cannot be read ends the start here, and one that has
     // errors ends it below, once what it lacks has been waited for; in both,

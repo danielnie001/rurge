@@ -126,6 +126,8 @@ fn load_profile(common: &CommonArgs) -> anyhow::Result<Option<(Config, Diagnosti
         capabilities: capabilities::current(),
         // what an earlier run downloaded, as the daemon reads it
         remote: Some(disk_remote(&common.runtime.data_dir())),
+        // a module in the directory of the profile: task 5 gives it the store
+        modules: None,
     };
     let loaded = load(&common.config, &opts)?;
     if loaded.diagnostics.has_errors() {

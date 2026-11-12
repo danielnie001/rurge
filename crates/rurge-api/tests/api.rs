@@ -2686,6 +2686,7 @@ fn profile_sources(api: &Api, served: &TestServer) -> Arc<ProfileSources> {
             remote(managed_link(served), RemoteRole::Managed),
             remote(included_link(served), RemoteRole::Include),
         ],
+        modules: Vec::new(),
     });
     sources
 }

@@ -83,6 +83,8 @@ pub(crate) fn load_profile(
         // what the daemon runs on, which is the copy of a managed profile
         // while there is one
         remote: Some(disk_remote(&data_dir)),
+        // a module in the directory of the profile: task 5 gives it the store
+        modules: None,
     };
     load(config, &opts).with_context(|| format!("cannot read {}", config.display()))
 }

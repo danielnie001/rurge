@@ -471,6 +471,7 @@ async fn the_managed_profile_is_first_whatever_order_the_sources_are_in() {
             remote("/inc", RemoteRole::Include),
             remote("/managed", RemoteRole::Managed),
         ],
+        modules: Vec::new(),
     });
     let tracked: Vec<_> = sources.statuses().iter().map(|s| s.kind).collect();
     assert_eq!(
@@ -594,6 +595,7 @@ async fn a_managed_profile_that_is_only_followed_is_not_flagged() {
             strict: true,
             lacks_section: false,
         }],
+        modules: Vec::new(),
     };
     assert_eq!(sources.follow_missing(&named), 1);
     let why = "the update has not finished";

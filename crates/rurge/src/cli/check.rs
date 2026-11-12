@@ -61,6 +61,8 @@ pub fn run(args: CheckArgs) -> anyhow::Result<ExitCode> {
         capabilities: capabilities::current(),
         // what an earlier run downloaded, as the daemon reads it
         remote: Some(disk_remote(&data_dir)),
+        // a module in the directory of the profile: task 5 gives it the store
+        modules: None,
     };
     let loaded = rurge_engine::check_profile(&args.config, &opts, &data_dir)?;
     let diags = loaded.diagnostics.sorted();

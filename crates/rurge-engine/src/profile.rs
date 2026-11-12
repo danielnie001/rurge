@@ -832,6 +832,7 @@ mod tests {
                     lacks_section: false,
                 })
                 .collect(),
+            modules: Vec::new(),
         }
     }
 
