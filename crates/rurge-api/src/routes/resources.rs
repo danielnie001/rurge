@@ -40,9 +40,11 @@ pub struct ResourceJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_at: Option<u64>,
     updating: bool,
-    /// The module that refers to the resource; rurge has no modules yet, so
-    /// every resource is the profile's and this is `null`.
-    from_module: (),
+    /// The module the resource comes from: a string, the name of the module
+    /// when modules only are what refers to the resource, and the name of the
+    /// first of them; `null` when the profile or another source of it refers
+    /// to the resource too (`phase 5 M1 design 13`).
+    from_module: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -81,7 +83,7 @@ impl From<ExternalResource> for ResourceJson {
             ready: resource.ready,
             updated_at: resource.updated_at,
             updating: resource.updating,
-            from_module: (),
+            from_module: resource.from_module,
             error: resource.error,
             suspended: resource.suspended,
             unused: resource.unused.map(UnusedJson::from),
@@ -160,6 +162,7 @@ mod tests {
             ready: true,
             updated_at: Some(1),
             updating: false,
+            from_module: None,
             error: None,
             suspended: false,
             unused: Some(UnusedLines {
@@ -173,5 +176,35 @@ mod tests {
             (&json["skipped"], &json["truncated"], &json["unknownParams"]),
             (&Value::from(1), &Value::from(2), &Value::from(3))
         );
+    }
+
+    /// The module a resource comes from goes out as its name, and as `null`
+    /// when no module is what refers to it (`phase 5 M1 design 13`).
+    #[test]
+    fn from_module_goes_out_as_a_string_or_null() {
+        let resource = |from_module| ExternalResource {
+            path: "http://sets.example/a.list".to_string(),
+            kind: "ruleset",
+            key: "k".to_string(),
+            local: false,
+            ready: true,
+            updated_at: Some(1),
+            updating: false,
+            from_module,
+            error: None,
+            suspended: false,
+            unused: None,
+        };
+        let named =
+            serde_json::to_value(ResourceJson::from(resource(Some("m".to_string())))).unwrap();
+        assert_eq!(named["fromModule"], Value::from("m"));
+        assert!(
+            serde_json::to_string(&named)
+                .unwrap()
+                .contains("\"fromModule\":\"m\""),
+            "{named}"
+        );
+        let anonymous = serde_json::to_value(ResourceJson::from(resource(None))).unwrap();
+        assert_eq!(anonymous["fromModule"], Value::Null);
     }
 }

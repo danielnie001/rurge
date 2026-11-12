@@ -11,9 +11,14 @@
 use crate::engine::Engine;
 use crate::profile::ProfileSources;
 use crate::reload::catch_up;
-use rurge_net::resource::{ResourceKind, ResourceManager, ResourceStatus};
+use rurge_config::Config;
+use rurge_net::resource::{
+    ResourceKind, ResourceManager, ResourceSource, ResourceStatus, resource_key,
+};
 use rurge_rules::SetStatus;
 use rurge_rules::set_format::SetKind;
+use std::collections::{HashMap, hash_map::Entry};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::task::JoinSet;
@@ -52,6 +57,13 @@ pub struct ExternalResource {
     /// The engine refuses sessions on account of this resource: the managed
     /// profile whose line says `strict`, and no other source.
     pub suspended: bool,
+    /// The module the resource comes from: its name when every use of the
+    /// resource in the configuration in effect is in one of the modules
+    /// laid over the profile, the name of the module of the first use
+    /// (`phase 5 M1 design 13`). `None` when the profile names the resource
+    /// itself, or when it names none of it: a source of the profile,
+    /// GeoIP, and every resource no line names at all.
+    pub from_module: Option<String>,
     /// What the last load of the file could not use. Only a rule set and a
     /// domain set have it, which are read line by line. The numbers are those
     /// of the content the set was last compiled from: after an update they
@@ -176,6 +188,42 @@ async fn update_in(
     own.and(held)
 }
 
+/// The module each URL a line of the configuration names comes from, by
+/// resource key (`phase 5 M1 design 13`): the name of the module when every
+/// line that names the URL is in one of the modules laid over the profile —
+/// the name of the module of the first such line in `Config::url_uses`'s
+/// order —, and `None` when a line outside those modules, the profile's own
+/// among them, names the URL too. A URL no line names is not in it. A key is
+/// built from a URL as the runtime builds one when it makes the resource, and
+/// a text that is no URL names no resource.
+fn from_modules(config: &Config) -> HashMap<String, Option<String>> {
+    let laid: HashMap<&Path, &str> = config
+        .modules
+        .iter()
+        .filter(|module| module.applied)
+        .map(|module| (module.path.as_path(), module.name.as_str()))
+        .collect();
+    let mut modules: HashMap<String, Option<String>> = HashMap::new();
+    for (url, span) in config.url_uses() {
+        let Ok(url) = url::Url::parse(url) else {
+            continue;
+        };
+        let key = resource_key(&ResourceSource::Url(url));
+        let module = laid.get(span.file.as_ref()).map(|name| name.to_string());
+        match modules.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(module);
+            }
+            Entry::Occupied(mut slot) => {
+                if module.is_none() {
+                    slot.insert(None);
+                }
+            }
+        }
+    }
+    modules
+}
+
 impl Engine {
     /// Every external resource there is, in the order the control plane lists
     /// them: the sources of the profile (`sources`, `None` for a caller that
@@ -199,6 +247,8 @@ impl Engine {
         let strict = refused
             .as_ref()
             .and_then(|_| sources.and_then(ProfileSources::strict_key));
+        // the modules of this generation's configuration, once for the listing
+        let modules = from_modules(&runtime.config);
         in_listing_order(&own, &held)
             .into_iter()
             .map(|(kind, status)| {
@@ -206,6 +256,7 @@ impl Engine {
                     status.kind == ResourceKind::Profile
                         && strict.as_deref() == Some(status.key.as_str())
                 });
+                let of_module = modules.get(&status.key).cloned().flatten();
                 ExternalResource {
                     path: status.shown(),
                     kind,
@@ -221,6 +272,12 @@ impl Engine {
                     updating: status.updating,
                     error: status.last_error.clone().or_else(|| refused.cloned()),
                     suspended: refused.is_some(),
+                    // a source of the profile is not a module's even when an
+                    // address is both (design 13)
+                    from_module: match kind {
+                        "profile" | "include" => None,
+                        _ => of_module,
+                    },
                     unused: set_kind(status.kind)
                         .map(|kind| unused_lines(&sets, &status.key, kind)),
                 }

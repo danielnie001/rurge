@@ -152,8 +152,29 @@ pub async fn online_runtime_with(
     shared: EngineShared,
     edit: impl FnOnce(&mut StackOptions),
 ) -> Runtime {
+    online_runtime_loading(
+        dir,
+        profile,
+        server,
+        shared,
+        &LoadOptions::for_tests(),
+        edit,
+    )
+    .await
+}
+
+/// As `online_runtime_with`, with `load` as what the load is given: for what
+/// the text of the profile cannot say either (the modules to lay over it).
+pub async fn online_runtime_loading(
+    dir: &std::path::Path,
+    profile: &str,
+    server: &TestServer,
+    shared: EngineShared,
+    load: &LoadOptions,
+    edit: impl FnOnce(&mut StackOptions),
+) -> Runtime {
     std::fs::write(dir.join("t.conf"), profile).unwrap();
-    let loaded = from_text(profile, &dir.join("t.conf"), &LoadOptions::for_tests());
+    let loaded = from_text(profile, &dir.join("t.conf"), load);
     assert!(!loaded.diagnostics.has_errors());
     let mut stack = stack_options(dir);
     stack.no_network = false;

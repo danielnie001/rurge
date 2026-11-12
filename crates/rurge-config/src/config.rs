@@ -424,6 +424,49 @@ impl Config {
             .position(|r| matches!(r.kind, RuleKind::Final))
     }
 
+    /// Every URL the profile in effect names for a set or for `[Map Local]`
+    /// data, with the span of the line that names it (phase 5 M1 design 13),
+    /// in this order: `[Rule]` (a set inside `AND`, `OR` or `NOT` by the
+    /// rule's span), `[Host]`, the inline rule sets (by the section's span),
+    /// `[Map Local]`.
+    pub fn url_uses(&self) -> Vec<(&str, &Span)> {
+        let mut uses: Vec<SetUse<'_>> = Vec::new();
+        for rule in &self.rules {
+            collect_set_uses(&rule.kind, &rule.span, &mut uses);
+        }
+        for host in &self.hosts {
+            match &host.key {
+                HostKey::RuleSet(r) => uses.push((r, "RULE-SET", &host.span)),
+                HostKey::DomainSet(r) => uses.push((r, "DOMAIN-SET", &host.span)),
+                HostKey::Pattern(_) => {}
+            }
+        }
+        // a line of an inline set has no line of its own: the set's stands for it
+        for set in &self.rulesets {
+            for line in &set.rules {
+                collect_set_uses(&line.kind, &set.span, &mut uses);
+            }
+        }
+        let mut named: Vec<(&str, &Span)> = uses
+            .into_iter()
+            .filter_map(|(resource, _, span)| match resource {
+                ResourceRef::Url(url) => Some((url.as_str(), span)),
+                _ => None,
+            })
+            .collect();
+        // the data of `[Map Local]` is not a set: it comes after every set
+        named.extend(
+            self.rewrite
+                .map_local
+                .iter()
+                .filter_map(|line| match &line.data {
+                    rewrite::MapData::Url(url) => Some((url.as_str(), &line.span)),
+                    _ => None,
+                }),
+        );
+        named
+    }
+
     /// Lowercase hostnames of every proxy server — WireGuard peers' endpoints
     /// among them; `[Host]` never applies to them. A server written in
     /// Unicode is here as its A-labels too: its spec holds that form, and it
@@ -6696,5 +6739,48 @@ DOMAIN-SET,../{PATH_MARK}-up.list,DIRECT\nRULE-SET,https://example.com/e.list,DI
         );
         assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics.into_vec());
         assert_eq!(l.config.group_specs[0].members, ["A", "B"]);
+    }
+
+    /// The URLs the profile names for a set or for `[Map Local]` data, in the
+    /// order `Config::url_uses` says (phase 5 M1 design 13), each with the
+    /// line that names it: a set inside `AND` stands on its rule's line and a
+    /// set of an inline rule set on its section's header. A local file is no
+    /// URL and is not there.
+    #[test]
+    fn url_uses_follows_the_order_of_design_13() {
+        let l = load_text(
+            "[Rule]\n\
+RULE-SET,https://sets.example/rules.list,DIRECT\n\
+AND,((DOMAIN-SET,https://sets.example/and.txt),(DEST-PORT,443)),DIRECT\n\
+RULE-SET,local.list,DIRECT\n\
+FINAL,DIRECT\n\
+[Host]\n\
+DOMAIN-SET:https://sets.example/host-domains.txt = 1.2.3.4\n\
+[Ruleset inner]\n\
+RULE-SET,https://sets.example/inline.list\n\
+[Map Local]\n\
+^http://m\\.test/x data=\"https://sets.example/data.json\"\n",
+        );
+        assert!(
+            !l.diagnostics.has_errors(),
+            "{:?}",
+            l.diagnostics.iter().collect::<Vec<_>>()
+        );
+        let uses: Vec<(&str, u32)> = l
+            .config
+            .url_uses()
+            .into_iter()
+            .map(|(url, span)| (url, span.line))
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                ("https://sets.example/rules.list", 2),
+                ("https://sets.example/and.txt", 3),
+                ("https://sets.example/host-domains.txt", 7),
+                ("https://sets.example/inline.list", 8),
+                ("https://sets.example/data.json", 11),
+            ]
+        );
     }
 }

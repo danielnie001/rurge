@@ -1791,8 +1791,8 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
     // what is downloaded is kept in the data directory and followed by the
     // sources. The list is made now, so a file added to the profile's own
     // includes is watched from the next start on; while the downloaded copy of
-    // a managed profile is in effect the list is the local file alone, for the
-    // copy includes no local file.
+    // a managed profile is in effect the list is the local file and the local
+    // modules beside it, for the copy includes no local file.
     //
     // A local module needs no entry of its own to be watched: `spawn_watcher`
     // watches the directory a file is in, and a local module is in the

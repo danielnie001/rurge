@@ -8,6 +8,7 @@
 mod common;
 
 use common::*;
+use rurge_config::module::{ModuleInput, ModuleSetting};
 use rurge_config::{RemoteRef, RemoteRole, SourceInfo};
 use rurge_engine::profile::ProfileSources;
 use rurge_engine::{ExternalResource, UnusedLines};
@@ -25,6 +26,9 @@ const NODES: &str = "N1 = http, n1.test, 80\n";
 const LOCAL: &str = "DOMAIN,local.example\n";
 /// The file the profile includes, which is also a rule set where a test says so.
 const INCLUDED: &str = "[Rule]\nDOMAIN,included.example,DIRECT\n";
+
+/// The rule set only the module of `generation_with_module` names.
+const MODULE_ONLY: &str = "DOMAIN,module.example\n";
 
 /// What a captive portal or an error page answers.
 const HTML: &str =
@@ -198,6 +202,55 @@ async fn offline_generation(w: &World) -> Generation {
     }
 }
 
+/// A generation whose profile has the local module `m` laid over it when
+/// `enabled` says so: `m` names the set at `/module-only.list`, which the
+/// profile does not, and the one at `/rules.list`, which it does.
+async fn generation_with_module(w: &World, enabled: bool) -> Generation {
+    let dir = tempfile::tempdir().unwrap();
+    let seeded = seed_generation(w, dir.path());
+    let (text, dns) = profile_text(w, "").await;
+    w.server.set("/module-only.list", MODULE_ONLY);
+    std::fs::write(
+        dir.path().join("m.sgmodule"),
+        format!(
+            "#!name=m\n[Rule]\nRULE-SET,{},DIRECT\nRULE-SET,{},DIRECT\n",
+            w.url("/module-only.list"),
+            w.url("/rules.list")
+        ),
+    )
+    .unwrap();
+    let mut input = ModuleInput::default();
+    if enabled {
+        input.settings.insert(
+            "m".to_string(),
+            ModuleSetting {
+                enabled: true,
+                ..ModuleSetting::default()
+            },
+        );
+    }
+    let load = LoadOptions {
+        modules: Some(Arc::new(input)),
+        ..LoadOptions::for_tests()
+    };
+    let runtime = online_runtime_loading(
+        dir.path(),
+        &text,
+        &w.server,
+        EngineShared::default(),
+        &load,
+        watching(seeded.hosts.clone()),
+    )
+    .await;
+    Generation {
+        engine: Engine::new(runtime),
+        seeded,
+        text,
+        dir,
+        _dns: dns,
+    }
+}
+
 /// The text of the managed profile `/managed` as the server gives it.
 fn managed_copy(w: &World) -> String {
     w.managed_copy("/managed", "interval=3600")
@@ -272,6 +325,50 @@ fn read_by_the_sources(sources: &Arc<ProfileSources>, w: &World, path: &str) -> 
 
 // ---------------------------------------------------------------------------
 // the listing
+
+/// Where a resource comes from: the name of the module that is the only thing
+/// to name it, and `null` for what the profile names as well, for the sets of
+/// the profile itself and for a local file (phase 5 M1 design 13).
+#[tokio::test]
+async fn the_listing_says_which_module_a_resource_comes_from() {
+    let w = World::new().await;
+    let g = generation_with_module(&w, true).await;
+    let listing = g.engine.external_resources(None);
+    let only = item(&listing, &w.key("/module-only.list"));
+    assert_eq!(only.from_module.as_deref(), Some("m"), "{listing:?}");
+    // the module names the set at `/rules.list`, and so does the profile
+    let both = item(&listing, &w.key("/rules.list"));
+    assert_eq!(both.from_module, None, "{listing:?}");
+    let domains = item(&listing, &w.key("/domains.txt"));
+    assert_eq!(domains.from_module, None, "{listing:?}");
+    let local = item(
+        &listing,
+        &resource_key(&ResourceSource::File(g.dir.path().join("local.list"))),
+    );
+    assert_eq!(local.from_module, None, "{listing:?}");
+    // nothing else comes from a module
+    let named = w.key("/module-only.list");
+    for resource in &listing {
+        assert!(
+            resource.from_module.is_none() || resource.key == named,
+            "{resource:?}"
+        );
+    }
+
+    // a module that is not enabled names nothing
+    let off = generation_with_module(&w, false).await;
+    let listing = off.engine.external_resources(None);
+    assert!(
+        listing.iter().all(|resource| resource.key != named),
+        "{listing:?}"
+    );
+    assert!(
+        listing
+            .iter()
+            .all(|resource| resource.from_module.is_none()),
+        "{listing:?}"
+    );
+}
 
 /// One item for each kind of resource, named as the control plane names them.
 /// The hosts file is a resource of the manager and is not listed.
