@@ -1152,6 +1152,7 @@ Print the profile in effect, with the enabled modules applied, to stdout; the di
 | 29 | 3 | 与计划有出入的一处：任务 3 的「用例」写"节里有一行 `#!REQUIREMENT CORE_VERSION>=`"，但这样的行正文是空的，`parse_str` 在 `split_line` 之后见正文为空就 `continue`（`text/mod.rs:362`），表达式没有被解析，不会给 `E0003`。用例里改成 `#!REQUIREMENT CORE_VERSION>= DOMAIN,bad.test,DIRECT`（同一个表达式，带一条正文），`requirement::apply` 解析它时给 `E0003`，模块因此不叠、D5 带 `(E0003)`。 | 本提交 |
 | 30 | 3 | 执行者的裁定：`Loaded` 的 `Debug` 改成手写的，`effective` 一栏只显示节的个数，不打印 Profile。`#[derive(Debug)]` 加上 `effective: Profile` 之后，`crates/rurge-config/tests/secrets.rs` 的 `a_downloaded_text_that_names_local_files_shows_none_of_the_paths` 红了（它不在 P10 的表里）：`format!("{loaded:#?}")` 里出现了下载到的文本里的路径（`DOMAIN-SET:<标记>-hosts.list = 10.0.0.1` 一类），而 `Entry` 的 `Debug` 只过 `redact_line`、不认这类路径。没有改用例的期望：`Loaded` 的 `Debug` 不打印 Profile 就把那条用例原来钉住的东西保住了，`rurge check --effective` 走的是 `effective` 本身。 | 本提交 |
 | 31 | 3 | 执行者的裁定：状态读不了时 `config.modules` 每一项的 `enabled` 都是 `false`、`outcome` 都是 L8（第 ⑨ 项的第 1 条），读不成的模块也一样；`config.modules` 与 `source.modules` 在同一次载入里照样填。计划第 ⑤、⑨ 条只说"状态读不了时都是 `false`"，没有说 L8 管不管读不成的模块。 | 本提交 |
+| 32 | 3 | 修正第 1 轮（协调者评审 `7f51d1e` 的意见）。设计第 7.2 节的第 3 项（叠上了的模块的叠加告警）收进结果时没有遮（P6 ⑩："2、3、5 收进结果时遮"）：`overlay` 的告警引的是代换之后的文字，`W0045` 引模块写的键、`W0044` 引节名，参数的值会原样进诊断。`substituted_values_are_masked_in_diagnostics` 的模块 `m` 加一节 `[MITM]` 与一行 `{{{t}}} = x`，断言那条 `W0045` 的消息是 `` module `m` cannot change `{{{t}}}` in `[MITM]`; the line is ignored ``，先红；`lay` 收叠加告警时逐条 `masked`，同第 2 项。用例数不变 | 本提交 |
 
 ## 延后事项
 

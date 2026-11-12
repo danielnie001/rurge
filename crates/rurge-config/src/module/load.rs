@@ -199,7 +199,9 @@ pub(crate) fn lay(
         }
         for &index in &wanted {
             if let Some(Laid::Applied { warnings, .. }) = laid.get(&index) {
-                said.extend(warnings.clone());
+                for one in warnings.iter() {
+                    said.push(masked(one.clone(), &masking));
+                }
             }
         }
         for (index, read) in reads.iter().enumerate() {
@@ -1013,7 +1015,7 @@ mod tests {
         write(
             dir.path(),
             "m.sgmodule",
-            "#!name=m\n#!arguments=t\n[General]\n#!{{{t}}}\n[Rule]\nDOMAIN,m.test,DIRECT\n",
+            "#!name=m\n#!arguments=t\n[General]\n#!{{{t}}}\n[MITM]\n{{{t}}} = x\n[Rule]\nDOMAIN,m.test,DIRECT\n",
         );
         write(
             dir.path(),
@@ -1040,6 +1042,10 @@ mod tests {
             .collect();
         assert!(
             said.contains(&"unknown directive ignored: #!{{{t}}}"),
+            "{said:?}"
+        );
+        assert!(
+            said.contains(&"module `m` cannot change `{{{t}}}` in `[MITM]`; the line is ignored"),
             "{said:?}"
         );
         let n = loaded
