@@ -9,7 +9,7 @@ use crate::span::Span;
 use crate::text::{
     Origin, Profile, directive_name, parse_str, section_header, strip_inline_comment,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -118,6 +118,7 @@ fn header_of(lines: &[&str], file: &Arc<Path>) -> Header {
 /// without a name are not declared and get `W0046`.
 fn arguments_of(header: &Header, file: &Arc<Path>) -> (Vec<Argument>, Diagnostics) {
     let mut arguments: Vec<Argument> = Vec::new();
+    let mut declared: BTreeSet<&str> = BTreeSet::new();
     let mut diagnostics = Diagnostics::default();
     let Some(value) = header.fields.get("arguments") else {
         return (arguments, diagnostics);
@@ -138,7 +139,7 @@ fn arguments_of(header: &Header, file: &Arc<Path>) -> (Vec<Argument>, Diagnostic
             Some(format!(
                 "argument `{name}` in `#!arguments` is ignored: a name has letters, digits and underscores only"
             ))
-        } else if arguments.iter().any(|a| a.name == name) {
+        } else if !declared.insert(name) {
             Some(format!(
                 "argument `{name}` in `#!arguments` is ignored: the name is declared before"
             ))
@@ -174,12 +175,14 @@ fn is_argument_name(text: &str) -> bool {
 /// first appear on it.
 fn substitute(
     line: &str,
-    arguments: &[Argument],
+    declarations: &BTreeMap<&str, &Argument>,
     stored: Option<&BTreeMap<String, String>>,
 ) -> (String, Vec<(String, String)>, Vec<String>) {
     let mut out = String::with_capacity(line.len());
     let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut recorded: BTreeSet<String> = BTreeSet::new();
     let mut undeclared: Vec<String> = Vec::new();
+    let mut named: BTreeSet<String> = BTreeSet::new();
     let mut from = 0;
     while let Some(open_at) = line[from..].find("{{{") {
         let open = from + open_at;
@@ -189,9 +192,9 @@ fn substitute(
         };
         let close = inner_from + close_at;
         let inner = &line[inner_from..close];
-        let Some(argument) = arguments.iter().find(|a| a.name == inner) else {
+        let Some(argument) = declarations.get(inner).copied() else {
             out.push_str(&line[from..close + 3]);
-            if is_argument_name(inner) && !undeclared.iter().any(|name| name == inner) {
+            if is_argument_name(inner) && named.insert(inner.to_string()) {
                 undeclared.push(inner.to_string());
             }
             from = close + 3;
@@ -205,7 +208,7 @@ fn substitute(
             .unwrap_or_default();
         out.push_str(&line[from..open]);
         out.push_str(&value);
-        if !pairs.iter().any(|(name, _)| *name == argument.name) {
+        if recorded.insert(argument.name.clone()) {
             pairs.push((argument.name.clone(), value));
         }
         from = close + 3;
@@ -240,14 +243,14 @@ fn refusal_of(
             .get(key)
             .map(|line| Span::new(file.clone(), *line))
     };
+    // `#!system` and `#!requirement` must both hold, so a system rurge runs
+    // on goes on to its requirement; when both are unmet, this one is what the
+    // module is refused for (`phase 5 M1 design 4.6`).
     if let Some(system) = header
         .fields
         .get("system")
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("mac"))
     {
-        if system.eq_ignore_ascii_case("mac") {
-            return None;
-        }
         let reason = if system.chars().count() > 32 {
             "for another system only".to_string()
         } else {
@@ -337,27 +340,27 @@ pub(crate) fn read_text(
 
     let mut substituted = String::with_capacity(text.len());
     let mut values: BTreeMap<u32, Vec<(String, String)>> = BTreeMap::new();
-    let mut reported: Vec<String> = Vec::new();
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+    let declarations: BTreeMap<&str, &Argument> = arguments
+        .iter()
+        .map(|argument| (argument.name.as_str(), argument))
+        .collect();
     for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
             substituted.push('\n');
         }
-        if idx < first_section {
+        if idx < first_section && line.trim().starts_with("#!") {
             // A header line does not substitute anything and becomes an empty
-            // line, so that the lines after it keep their numbers
-            // (`phase 5 M1 design 4.5`).
-            if line.trim().starts_with("#!") {
-                continue;
-            }
-            substituted.push_str(line);
+            // line, so that the lines after it keep their numbers; the other
+            // lines before the first section substitute like any other line
+            // (`phase 5 M1 design 4.4`, 4.5).
             continue;
         }
-        let (out, pairs, undeclared) = substitute(line, &arguments, stored);
+        let (out, pairs, undeclared) = substitute(line, &declarations, stored);
         for missing in undeclared {
-            if reported.contains(&missing) {
+            if !reported.insert(missing.clone()) {
                 continue;
             }
-            reported.push(missing.clone());
             let shown = ["{{{", missing.as_str(), "}}}"].concat();
             diagnostics.push(
                 Diagnostic::warning(
@@ -390,10 +393,10 @@ pub(crate) fn read_text(
     // The cleaning of design 4.5: the `#!include` lines of a section are
     // dropped, and a section written a second time is dropped whole.
     let mut sections = Vec::with_capacity(profile.sections.len());
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for mut section in profile.sections.drain(..) {
         let key = section.name.to_ascii_lowercase();
-        if seen.contains(&key) {
+        if !seen.insert(key) {
             diagnostics.push(
                 Diagnostic::warning(
                     codes::W_MODULE_DUPLICATE_SECTION,
@@ -406,7 +409,6 @@ pub(crate) fn read_text(
             );
             continue;
         }
-        seen.push(key);
         section.entries.retain(|entry| {
             if !entry.raw.trim().starts_with("#!include") {
                 return true;
@@ -424,16 +426,14 @@ pub(crate) fn read_text(
     }
     profile.sections = sections;
 
-    for line_number in values.keys().copied() {
-        let template = lines
-            .get(line_number as usize - 1)
-            .and_then(|line| body_of(line));
-        for section in &mut profile.sections {
-            for entry in &mut section.entries {
-                if entry.span.line == line_number {
-                    entry.template = template.clone();
-                }
+    for section in &mut profile.sections {
+        for entry in &mut section.entries {
+            if !values.contains_key(&entry.span.line) {
+                continue;
             }
+            entry.template = lines
+                .get(entry.span.line as usize - 1)
+                .and_then(|line| body_of(line));
         }
     }
 
@@ -685,6 +685,23 @@ mod tests {
                 "placeholder `{{{nope}}}` names no argument the module declares; it is left as it is"
                     .to_string(),
             ]
+        );
+
+        // A line before the first section substitutes too, like a comment in a
+        // section: only the header `#!` lines are left out
+        // (`phase 5 M1 design 4.4`, 4.5).
+        let read = read_text(
+            "#!arguments=a\n// {{{early}}} and {{{a}}}\n[Rule]\n",
+            Path::new(PATH),
+            ModuleKind::Local,
+            "m",
+            &BTreeMap::new(),
+            &Environment::fixed(),
+        );
+        assert_eq!(said(&read), [(codes::W_MODULE_UNDECLARED_ARGUMENT, 2)]);
+        assert_eq!(
+            text_of(&read).values,
+            BTreeMap::from([(2, vec![("a".to_string(), String::new())])])
         );
     }
 
@@ -946,6 +963,45 @@ mod tests {
         assert_eq!(
             hint,
             Some("write the #!requirement line of the module as the Surge manual does")
+        );
+
+        // `#!system` and `#!requirement` must both hold: a module written for
+        // this system still has its requirement read.
+        let read = read_text(
+            "#!system=mac\n#!requirement=CORE_VERSION>=999\n[Rule]\n",
+            Path::new(PATH),
+            ModuleKind::Local,
+            "m",
+            &BTreeMap::new(),
+            &Environment::fixed(),
+        );
+        assert_eq!(
+            refusal_of(&read),
+            Some((
+                "requirement `CORE_VERSION>=999` not met".to_string(),
+                codes::I_MODULE_REQUIREMENT_UNMET,
+                2,
+                None,
+            ))
+        );
+
+        // When both are unmet, `#!system` is the one reported.
+        let read = read_text(
+            "#!system=ios\n#!requirement=CORE_VERSION>=999\n[Rule]\n",
+            Path::new(PATH),
+            ModuleKind::Local,
+            "m",
+            &BTreeMap::new(),
+            &Environment::fixed(),
+        );
+        assert_eq!(
+            refusal_of(&read),
+            Some((
+                "for ios only".to_string(),
+                codes::W_MODULE_NOT_APPLIED,
+                1,
+                Some("this module is written for another system; disable it"),
+            ))
         );
     }
 
