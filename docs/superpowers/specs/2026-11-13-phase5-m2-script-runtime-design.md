@@ -619,4 +619,13 @@ pub struct ScriptJob {
 
 ## 20. 写计划与执行时对正文的订正
 
-还没有。写计划与执行时改了本文正文的地方从第 1 条往下编号，计划里标着"订正设计"的指到这里。
+写计划与执行时改了本文正文意思的地方从第 1 条往下编号，计划里标着"订正设计第 20 节第 N 条"的指到这里。第 1 ～ 8 条是写 M2a 的计划（`docs/superpowers/plans/2026-11-13-phase5-m2a-script-no-engine-plan.md`）时改的。
+
+1. 第 15.1 节的任务切法：cron 的读法提到参数之前（计划的任务 1），因为类型化 `cron` 的一行与 `I0007` 都要它；原来的任务 4（新 crate、下一次与时间表、存放、日志文件）拆成计划的任务 4、5，各自一个评审的关口，运行器随之是任务 6；收尾多 `docs/requirements.md` 与两份 README（计划 P10）。
+2. 第 3.3 节"本机路径取文件名"：改成取最后一个 `/` 或 `\` 之后的部分，两种分隔符在三个平台上都认。`Path::file_name` 在 Linux 与 macOS 上不认 `\`，同一行在三个平台上会得到不同的名字（计划 P3 ③）。
+3. 第 4 节的 `ScriptSource::Local { path, text }` 与第 6.1 节"载入时读"：`ScriptSource::Local` 不带文字，只带这一行写的 `script-path` 与解析之后的路径；本机脚本的文字放进 `Config` 里一张按路径的表，在一次载入的类型化都做完之后、每个不同的路径读一次。M1a 之后一次载入要类型化好几遍（每叠一个模块一遍），在类型化时读，同一个文件会被读好几遍、`W0052` 会说好几次（计划 P6 ①）。
+4. 第 4、6.1、12 节的 `Missing` 多一种 `NotAFile`：`script-path` 指到一个目录时，三个平台上读文件的错误说明各不相同，先看是不是文件，统一成这一种（`{why}` 是 `it is not a file`，计划 P6 ③）。
+5. 第 9.1 节 `Runner::new` 交回 `std::io::Result<Runner<J>>`，不是 `Runner<J>`：系统不给线程时起工作线程会失败，失败时先把已经起了的关掉，再交回这个错误（计划 P8 ①）。
+6. 第 9.1 节说 `Failed` 写 ``script `{name}` failed inside rurge``，第 9.4 节说 WARN 的几种另写 ``script `{name}` ({kind}) ended without effect: {outcome}``，两句合起来 `Failed` 会有两行 WARN：`Failed` 只写前一行（计划 P8 ⑦）。
+7. 第 8 节的日志文件：一条记录的 512 KiB 量在文字上（不含 `[{sessionID}] ` 与换行）；"写到 2 MiB 时改名"改成写之前看——现有的文件不空、加上这一条会超过 2 MiB，就先改名再写，于是每个文件不大于 2 MiB（一条记录本身不大于它时）（计划 P7 ④）。
+8. 第 10.1 节 `POST /v1/features/scripting` "答新的状态"：同已经生效的五个开关，答 `{}`（计划 P9 ④）。
