@@ -281,10 +281,25 @@ fn hide_comment_text(comment: &str) -> String {
 /// What the line parsers get: a `#!` line by its shape, any other by its key.
 fn redact_core(core: &str) -> String {
     if core.starts_with("#!") {
-        redact_directive(core)
-    } else {
-        redact_entry(core)
+        return redact_directive(core);
     }
+    // A `[Script]` line in the legacy form stands its parameters behind a
+    // value, so the first `=` of the line can be the one of `argument=` and
+    // nothing in front of it is a parameter of a definition. Such a line is
+    // redacted as the legacy form first — the type and the value as written,
+    // what follows them as a definition — and the whole of what that gives as
+    // the definition it also is; both readings only hide more, as
+    // `redact_both_ways` does for a comma in front of the `=` (the phase 5 /
+    // M2a plan's P3 ④). The reading of the legacy form is `script.rs`'s, not
+    // one of its own (`CLAUDE.md`, a line cut into its items).
+    let core = match crate::script::legacy_params_at(core) {
+        Some(parts) => {
+            let (head, params) = core.split_at(parts.params_at);
+            format!("{head}{}", redact_definition(params))
+        }
+        None => return redact_entry(core),
+    };
+    redact_entry(&core)
 }
 
 /// A `#!` line is read by its shape and not by what a parser makes of it: a

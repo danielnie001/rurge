@@ -354,6 +354,60 @@ fn the_redacted_profile_holds_no_secret() {
     assert_eq!(shown.lines().count(), profile().lines().count());
 }
 
+/// A `[Script]` line carries its `argument` whichever of the two ways of
+/// writing one it uses, and the redaction finds it in both (phase 5 M2 design
+/// 3.5, the phase 5 / M2a plan's P3 ④). The legacy form puts the parameters
+/// behind a value, so the first `=` of the line can be the `argument=` itself:
+/// a reading that stops there hides nothing.
+#[test]
+fn a_script_argument_is_redacted_in_both_forms() {
+    let text = format!(
+        "[Script]
+A = type=generic, script-path=a.js, argument=\"token={MARKER},x=1\"
+B = type=generic, argument={MARKER}-b, script-path=b.js
+http-response ^http://x\\.test/ script-path=c.js,argument={MARKER}-c
+generic d argument={MARKER}-d,script-path=d.js
+http-request ^http://x\\.test/\\?a=b argument={MARKER}-e,script-path=e.js
+cron \"0 9 * * *\" argument=\"{MARKER}-f,x\",script-path=f.js
+
+[Proxy]
+event proxy hk = http, 127.0.0.1, 80, user, {MARKER}-p
+"
+    );
+    let shown = redact_profile(&text);
+    assert_eq!(leaks(&shown), Vec::<String>::new());
+    // only the arguments are hidden: the line count and the scripts' names
+    // stay
+    assert_eq!(shown.lines().count(), text.lines().count());
+    for name in ["a.js", "b.js", "c.js", "d.js", "e.js", "f.js"] {
+        assert!(shown.contains(name), "{name}: {shown}");
+    }
+    // the lines the redaction already found when this task began stay byte
+    // for byte: only the fourth and the sixth change (design 3.5, P3 ④)
+    let lines: Vec<&str> = shown.lines().collect();
+    assert_eq!(
+        lines[1], "A = type=generic, script-path=a.js, argument=***",
+        "{shown}"
+    );
+    assert_eq!(
+        lines[2], "B = type=generic, argument=***, script-path=b.js",
+        "{shown}"
+    );
+    assert_eq!(
+        lines[3], r"http-response ^http://x\.test/ script-path=c.js,argument=***",
+        "{shown}"
+    );
+    assert_eq!(
+        lines[5], r"http-request ^http://x\.test/\?a=b argument=***,script-path=e.js",
+        "{shown}"
+    );
+    // the `[Proxy]` line reads as the legacy form too, and its password is
+    // hidden by the reading the line is a definition of; that it is hidden at
+    // all is what matters here, not how the line reads after both passes
+    assert!(shown.contains("[Proxy]\nevent proxy hk = "), "{shown}");
+    assert!(!shown.contains("S3CR3T-p"), "{shown}");
+}
+
 /// Values that are wrong the way a typing mistake makes them: the
 /// diagnostic may say which key and which server, never the credential.
 #[test]

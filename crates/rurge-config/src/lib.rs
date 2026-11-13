@@ -27,6 +27,7 @@ pub mod remote;
 pub mod requirement;
 pub mod rewrite;
 pub mod rule;
+pub mod script;
 pub mod session;
 pub mod span;
 pub mod spec;

@@ -1397,6 +1397,8 @@ pub const LATE_LIMIT: Duration = Duration::from_secs(60);
 | # | 任务 | 内容 | 提交 |
 | - | ---- | ---- | ---- |
 | 1 | 0 | 开工前的全量门禁（动代码之前，`f582bb3`）：fmt 与 clippy 退出 0，测试 95 个结果行、5606 通过、0 失败、33 忽略（一台 Windows 11 x86-64 开发机上的一次运行，不是 CI；需要参照服务端的互操作用例在本机立刻返回、算在通过的数里），与 P1 ② 写的基线一个数也不差，所以它就是 M2a 的基线。同一时点的数照旧：`Cargo.lock` 520 个包、`unsafe_functions.rs` 的 `LISTED` 23 项、`sockets.rs` 的 `LISTED` 26 行、带本机账户名的文件 26 个；`crates/rurge-config/src/script.rs`、`crates/rurge-config/src/cron.rs`、`crates/rurge-script/`、`crates/rurge-engine/src/scripting.rs` 都还不存在。日志是工作区的 `gate-task-0-fmt.log`、`gate-task-0-clippy.log` 与 `gate-task-0.log`，核对逐条的结果在报告第 1 ～ 5 节。 | 本提交 |
+| 2 | 0 | 核对与改坏验证：P3 ④ 说只照旧形式脱敏时 `[Proxy]` 那一行（`event proxy hk = http, 127.0.0.1, 80, user, S3CR3T-p`）位置上的口令会漏、挡的正是这个改法。实测不是：只走旧形式一遍（去掉紧跟的 `redact_entry`）时那一条用例也不红——`redact_definition` 里 `redact_positional_credentials` 经 `words_of_type_field` 从 `hk = http` 这一项认出了类型 `http`，第 4、5 项照样遮住，`S3CR3T-p` 不漏（日志 `broken-task-0-proxy.log`；第一遍把整条 `redact_entry` 都去掉了，那样连现代形式也不遮，不是这一处要验的改法，日志另存 `broken-task-0-proxy-strong.log`）。第二遍照 P3 ④ 留着：照源码读，它读的那一段都在第一遍已经读过的参数里，只会多遮；但这条用例分辨不出有没有它（另试的探针也不行：值里带 `&argument=S3CR3T-q` 的旧形式行两遍都遮不住，`redact_by_name` 不认 `&` 之后的边界，改前也一样，探针已删，日志 `probe-task-0-value.log`）。 | 本提交 |
+| 3 | 0 | 执行者的裁定：`legacy_params_at` 只认旧形式的形状——第一个词是七种类型之一、值非空、余下是空的或第一项是带空键名的参数——不要求一行有 `=`；`split_line` 自己先经 `split_definition` 判它是不是一行定义（P3 ① 第 1 步），而 `redact.rs` 要它在一行没有 `=` 时也交出参数从哪里开始（那一支只会多遮）。可见性按接口用 `pub(crate)`；`LegacyParts` 多派生了 `Clone, PartialEq, Eq`（接口里说可以照实际调整）。 | 本提交 |
 
 ## 延后事项
 
