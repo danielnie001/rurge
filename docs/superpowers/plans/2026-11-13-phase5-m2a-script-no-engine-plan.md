@@ -1396,6 +1396,7 @@ pub const LATE_LIMIT: Duration = Duration::from_secs(60);
 
 | # | 任务 | 内容 | 提交 |
 | - | ---- | ---- | ---- |
+| 1 | 0 | 开工前的全量门禁（动代码之前，`f582bb3`）：fmt 与 clippy 退出 0，测试 95 个结果行、5606 通过、0 失败、33 忽略（一台 Windows 11 x86-64 开发机上的一次运行，不是 CI；需要参照服务端的互操作用例在本机立刻返回、算在通过的数里），与 P1 ② 写的基线一个数也不差，所以它就是 M2a 的基线。同一时点的数照旧：`Cargo.lock` 520 个包、`unsafe_functions.rs` 的 `LISTED` 23 项、`sockets.rs` 的 `LISTED` 26 行、带本机账户名的文件 26 个；`crates/rurge-config/src/script.rs`、`crates/rurge-config/src/cron.rs`、`crates/rurge-script/`、`crates/rurge-engine/src/scripting.rs` 都还不存在。日志是工作区的 `gate-task-0-fmt.log`、`gate-task-0-clippy.log` 与 `gate-task-0.log`，核对逐条的结果在报告第 1 ～ 5 节。 | 本提交 |
 
 ## 延后事项
 
