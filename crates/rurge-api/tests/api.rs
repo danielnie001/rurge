@@ -5603,7 +5603,8 @@ async fn a_broken_state_answers_500_and_is_left_as_it_is() {
 
 /// Updating a module refreshes the external resources only that module uses,
 /// in the background, and not one the profile uses too: `fromModule` is what
-/// tells them apart (`phase 5 M1 design 13`).
+/// tells them apart. Installing the same URL again is an update and refreshes
+/// them the same way (`phase 5 M1 design 13`).
 #[tokio::test]
 async fn an_update_refreshes_the_resources_only_the_module_uses() {
     let server = TestServer::spawn().await;
@@ -5697,5 +5698,38 @@ async fn an_update_refreshes_the_resources_only_the_module_uses() {
         server.hits("/both.list"),
         0,
         "a resource the profile uses too is left to the profile"
+    );
+
+    // The same URL installed again is an update of that module: the store
+    // says it replaced the install, and the endpoint refreshes the same
+    // resources an update does (`phase 5 M1 design 13`).
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/install",
+        json!({ "url": module_url.as_str() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["name"], json!("Router"));
+    assert_eq!(
+        server.hits("/m.sgmodule"),
+        2,
+        "the module was downloaded again"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while server.hits("/only.list") < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "/only.list was not updated in time after the install"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(server.hits("/only.list"), 2, "updated once more");
+    // As above: this waits for `/both.list` not to be updated.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        server.hits("/both.list"),
+        0,
+        "the install leaves to the profile what the profile uses too"
     );
 }
