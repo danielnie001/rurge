@@ -4,4 +4,9 @@
 //! knows JavaScript: the engine is M2b's (it waits for the owner's answer to
 //! the phase 5 design's Q1), and the runner takes it as an `Executor`.
 
+mod files;
+#[cfg(test)]
+mod log_capture;
+pub mod logs;
 pub mod schedule;
+pub mod store;
