@@ -1,12 +1,12 @@
 # rurge HTTP API（阶段 5）
 
-阶段 5 / M1（模块）的 API 参考。设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——给 `GET /v1/external_resources` 的每一项加了 `fromModule`，加了命令行 `rurge module`，并给 `rurge check` 加了 `--effective`。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
+阶段 5 / M1（模块）的 API 参考。设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
 
-**这一份写的是本地提交的行为：M1 的提交都在本地，CI 没有见过。** 下面每一处行为都只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI），没有手工验收。`modules/` 与 `modules.json` 在 Unix 上的权限（`0o700` 与 `0o600`）本机编译不到，只在 CI 上编译运行。
+**这一份写的是本地提交的行为：M1 的提交都在本地，CI 没有见过。** 下面每一处行为都只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI），没有手工验收。`modules/` 与 `modules.json` 在 Unix 上的权限（`0o700` 与 `0o600`）本机编译不到，CI 也还没有编译过。
 
 ## M1 模块
 
-模块是 Surge 的 `.sgmodule`：一段带 `#!name`、`#!version`、`#!arguments` 一类的头、下面按节写行的文字。rurge 从两处找到它们，两处的名字用同一个算法（`#!name`，没有时看文件的名字）：
+模块是 Surge 的 `.sgmodule`：一段带 `#!name`、`#!version`、`#!arguments` 一类的头、下面按节写行的文字。rurge 从两处找到它们。名字是 `#!name` 的值（去掉首尾空白之后不为空时）；没有时，本地模块用文件名去掉末尾的 `.sgmodule`（不分大小写；文件名就是 `.sgmodule` 时用整个文件名），已安装的模块用来源 URL 路径的最后一段：百分号解码之后以 `.sgmodule` 结尾（不分大小写）、去掉它之后不为空也没有控制字符时是去掉它之后的那一段，否则是 `module-<key 的前 8 个字符>`——路径的最后一段可能就是令牌，不拿来当名字（设计第 4.2、5.2、10.3 节）：
 
 - **本地模块**：`-c` 那个 Profile 文件所在目录里文件名以 `.sgmodule` 结尾（ASCII 不分大小写）的普通文件，不进子目录，按文件名的字节序。它们是使用者的文件，rurge 只读，权限与兜底同 include 进来的本地文件（`Origin::Module` + `ModuleKind::Local` 是 `Reach::Anywhere`）。
 - **已安装模块**：数据目录的 `modules/<key>.sgmodule`，由 `modules.json` 的 `installed` 列出。它们是下载到的文字，`Reach::Nowhere`：这些行不能把本机路径或程序写进配置（`W0033`）。
@@ -46,11 +46,11 @@
 - `enabled`：存下的设置。名字在 `modules.json` 里没有一项时是 `false`。
 - `type`：`local` 或 `installed`。
 - `path`：文件的路径，`Path::display()` 的写法。
-- `description`、`category`：头的 `#!desc` 与 `#!category`，没有时 `null`。
-- `header`：整张头（`#!` 开头的那些行），键是头里的字段名。
+- `description`、`category`：头的 `#!desc` 与 `#!category`，没有或是空的时 `null`。
+- `header`：整张头：`#!` 开头、带 `=` 的行，键是 `=` 之前的字段名（去掉首尾空白、转成小写），值去掉首尾空白；同一个字段写了两次时第一次的算数；`#!include` 与 `#!MANAGED-CONFIG` 不在内（`W0048`）。
 - `arguments`：这个模块声明过的参数名（`#!arguments` 的次序，只有名字），**从没有值**。
 - `updated-at`：这个文件的修改时间，距 Unix 纪元的整秒；取不到（或早于纪元）是 `null`。它不是 `modules.json` 里安装时记的 `updatedAt`。
-- `sections` 或 `load-error` 二选一：叠上了是 `sections`（模块里每个节叠进去的行数，键是模块写的节名，值是行数）；没有叠上是 `load-error`，一句为什么（见「诊断」一节的 `load-error` 表）。
+- `sections` 或 `load-error` 二选一（设计第 7.3 节）。`sections` 是模块里每个节的行数，键是模块写的节名：叠上了的是叠进去的行数；没有启用、读得成的是启用之后要叠进去的行数（照同一张表数出来，不叠也不类型化，所以启用之后还可能因为类型化出了错误而叠不上）。`load-error` 是一句为什么不叠（见「诊断」一节的 `load-error` 表）：读不成、`#!system` 或 `#!requirement` 不合、同名的后一个、状态读不了、读模块时就有的错误，这几种不管启用与否都有；叠上之后类型化才出的错误只在启用、试着叠过之后才有。
 - 没有 `applied`：要判断它叠没叠上，看 `enabled` 与有没有 `load-error`。
 
 顶上的两个名字表：`available` 是找到的每个名字一次，按名字排；`enabled` 是其中存下的设置启用了的那些，也按名字排。`modules.json` 里有设置、而目录里没有这个模块的名字不进这两个表（`modules` 里当然也没有）。`modules` 的次序是载入时 `Config::modules` 的次序（本地模块按文件名，已安装的按 key）。
@@ -102,7 +102,7 @@
 - 守护进程以 `--no-network` 起（没有下载的客户端）400，`rurge was started with --no-network and downloads no module`；不管理模块时 501（同上面那一句）。
 - 同一个 URL 再装一次是更新：`installed` 里那一项不动 `installedAt`、换成新的 `updatedAt`，名字与文件都换成新的，并照下面「更新之后的资源」刷新一次。
 - 下载到的字节原样写进 `modules/<key>.sgmodule`（含 BOM）；`modules.json` 写不成时，这次原来没有装过的文件被删掉，答 500。
-- 失败时什么也不写：没有 `modules.json`、没有 `modules/`。
+- 下载或检查失败时什么也不写，原来没有的 `modules.json` 与 `modules/` 也不建。`modules.json` 读不了：500（同 `POST /v1/modules` 的那一句），什么也不写。`modules/` 建不成或模块文件写不成：500，`the module file cannot be written: <io 错误>`，`modules.json` 不动。
 
 用例：`install_downloads_the_module_and_reloads`、`install_refuses_what_is_not_a_module_and_keeps_nothing`、`an_install_url_with_a_token_never_comes_back`。
 
@@ -110,7 +110,7 @@
 
 用存下的 URL 重新下载一个已安装的模块，然后重载。请求 `{"name": "<名字>"}`（别的形状 400，`the body must be a JSON object with a string "name"`）。
 
-- 名字按文件给的名字找（`#!name`，没有时是 URL 给的名字），区分大小写；找的是 `modules.json` 的 `installed` 与 `modules/` 下的文件，不看上一次载入。刚装上、还没进列表的模块照样找得到。
+- 名字按文件给的名字找（`#!name`，没有或文件读不成时是上面说的已安装模块的缺省名字），区分大小写；找的是 `modules.json` 的 `installed` 与 `modules/` 下的文件，不看上一次载入。刚装上、还没进列表的模块照样找得到。
 - 找不到 400，``no installed module is named `<名字>` ``。下载与检查同 `install`。
 - 答复：`{"name": "<新文字现在给的名字>", "reload": <重载的结果>}`。文字改了 `#!name` 时名字跟着变，原来那个名字的设置不跟过去（设计第 19 节第 3 条）。
 - 重载之后，只由这个模块引用的外部资源立刻更新（见「更新之后的资源」）；答复不等那些下载。
@@ -146,13 +146,13 @@
   - 值里有 `\r` 或 `\n`：``the value of `<参数>` has a line break``；
   - 值长于 4096 字节（`MAX_ARGUMENT_BYTES`）：``the value of `<参数>` is longer than 4096 bytes``。
 - 一句错误里只有模块名与参数名，**从不带值**。
-- 值只在 `modules.json` 里，以及它被代换进去之后正在用的配置里（写进一条规则的文字、`[MITM]` 的名单等，同使用者直接把这个值写进 Profile 一样：请求记录的 `rule`、会话日志、`GET /v1/rules` 看得到）。API 的答复、错误文本、`Debug`、日志与 `rurge module` 的输出里都没有它。
+- 值存在 `modules.json` 里（设计第 14 节）。它出现在代换之后生效的配置里——一条规则的文字（请求记录的 `rule`、会话日志、`GET /v1/rules`）、`[MITM]` 的名单等，同使用者直接把这个值写进 Profile 一样，只受那个字段自己的脱敏保护——以及 `rurge check --effective` 的标准输出。它不出现在：模块的七个端点的答复与错误文本；诊断的消息与提示（遮回 `{{{名字}}}`）与模块载入时的日志（载入的问题都是诊断）；`Entry`、`ModuleSetting` 与 `ModuleInput` 的 `Debug`；`rurge module` 的输出。
 
 用例：`arguments_refuse_what_the_module_does_not_declare_or_cannot_keep`（四种拒绝、4096 字节整好收下）、`module_set_and_unset_never_print_a_value`（命令行，值不进输出）。
 
 ### `GET /v1/external_resources` 的 `fromModule`
 
-这是阶段 1 补遗的端点（`docs/api/phase1.md`），M1 给每一项多一个键 `fromModule`（设计第 13 节）：
+这是阶段 1 补遗的端点（`docs/api/phase1.md`）。每一项的 `fromModule` 阶段 1 起就有、恒为 `null`，M1a 起有值（设计第 13 节）：
 
 - 字符串：只有模块引用这个资源，是那些模块里的第一个（按配置的次序）的名字；`null`：Profile（或 include、托管配置）也引用它，或者没有模块引用它。
 - 看的是正在用的配置里引用它的项：规则的 `RULE-SET` / `DOMAIN-SET` 的 URL（含 `AND` / `OR` / `NOT` 里的）、内联规则集里的、`[Host]` 的、`[Map Local]` 的 URL 数据。本地文件与内置集合不在内。
@@ -188,9 +188,9 @@
 - 装下的模块文件是 `modules/<key>.sgmodule`，`<key>` 是 `resource_key(&ResourceSource::Url(url))`（64 个小写十六进制字符），与资源管理器给外部资源的 key 同一个算法。
 - `installedAt` 与 `updatedAt` 是距 Unix 纪元的整秒；早于纪元时是 0。
 - 值的写法是 `serde_json::to_string_pretty` 加一个换行；先写同目录的 `modules.json.tmp` 再改名，读的人看到的总是某一份完整的版本。不认识的键原样写回（以后的版本可能加）。
-- Unix 上 `modules.json` 与模块文件是 `0o600`、`modules/` 是 `0o700`（先写临时文件再改名，留着的旧临时文件先改成 `0o600`）；别的平台照数据目录的权限。**这一段本机编译不到**，只在 CI 上编译。
+- Unix 上 `modules.json` 与模块文件是 `0o600`、`modules/` 是 `0o700`（先写临时文件再改名，留着的旧临时文件先改成 `0o600`）；别的平台照数据目录的权限。**这一段本机编译不到，CI 也还没有编译过**。
 - 读不了、不是这个格式、`version` 不是 1、`installed` 的键不是 64 个小写十六进制：这一次载入不叠任何模块，给一条没有位置的 `W0043`（见「诊断」）；守护进程的每一次改状态都答 500（`the module state cannot be read: <原因>; fix or remove modules.json`）。**文件不动**：不改名成 `.broken`、不删、不另存一份——参数值在里面，悄悄丢掉使用者看不出来。
-- 只有守护进程写它；`rurge check`、`rurge reload`、`rurge status`、`rurge dns`、`rurge rule` 都只读。`rurge run --watch` 监视读过的本地模块文件：改一个就重载；新放进目录的文件要等下一次重载（它不监视目录）。
+- 只有守护进程写它；`rurge check`、`rurge reload`、`rurge status`、`rurge dns`、`rurge rule` 都只读。`rurge run --watch` 监视的是 Profile 与 include 进来的文件所在的目录（不进子目录），本地模块就在 Profile 自己的目录里：在那里改、新放、删掉一个本地模块都触发一次重载，重载时重新列这个目录（设计第 22 节第 21 条订正了第 15 节的那一句）。
 
 ### 命令行 `rurge module`
 
@@ -202,7 +202,7 @@
 <名字> (<local|installed>, <enabled|disabled>[, version <#!version>], modified <时间>): <结局>
 ```
 
-`<结局>` 有三种：`<节> <行数>, <节> <行数>`（节名按名字排，同 API 的 `sections`）、一节也没有时 `no line`、没叠上时 `not applied: <load-error>`。`<时间>` 是 `YYYY-MM-DD HH:MM:SS UTC`（UTC，不是本机时区），`updated-at` 是 `null` 时是 `unknown`。例子：
+`<结局>` 有三种：`<节> <行数>, <节> <行数>`（节名按名字排，同 API 的 `sections`）、一节也没有时 `no line`、有 `load-error` 时 `not applied: <load-error>`（没有启用、读得成的模块列的是启用之后要叠的行数，同 API 的 `sections`）。`<时间>` 是 `YYYY-MM-DD HH:MM:SS UTC`（UTC，不是本机时区），`updated-at` 是 `null` 时是 `unknown`。例子：
 
 ```text
 A (local, enabled, version 1.2, modified 2026-10-26 07:33:20 UTC): Rule 1
@@ -248,7 +248,7 @@ unset the arguments of `A`: `token`
 
 - 重载成功时第二行是 `reloaded: <N> error(s), <M> warning(s)`，退出码 0。
 - 重载失败时第二行在标准错误，退出码 1：`the change is saved, but the reload failed: <N> error(s); the running configuration is unchanged`。
-- `enable` / `disable` 的名字按给的次序、每个一次；`set` / `unset` 只打参数名，**从不出值**；`install` 只打模块名（URL 是凭据，输出里连 `origin` 也不出现）。
+- `enable` / `disable` 的名字按给的次序、每个一次；`set` / `unset` 只打参数名，**从不出值**；`install` 成功时只打模块名（URL 是凭据，成功的输出里连 `origin` 也没有）；失败时同别的命令，打 API 答的那一句错误，下载失败的那一句最多到 `origin`。
 - `set <名字> <参数>=<值>…` 的一项没有 `=`：不发请求，`error: an item has no "=": write each as <argument>=<value>`，退出码 2。同一个参数写两次，后写的胜。
 - `unset` 给的值是 `null`，参数回到模块自己的缺省值。
 
@@ -317,13 +317,14 @@ Print the profile in effect, with the enabled modules applied, to stdout; the di
 | `#!requirement` 为假 | ``requirement `<表达式>` not met`` |
 | 与另一个模块同名（本地的排在前面） | `another module has this name: <第一个的路径>` |
 | 状态读不了 | `the module state cannot be read: <原因>` |
+| 带错误：读模块时的错误，或叠上之后类型化出的错误 | 第一条错误的消息（不带码），代换进去的值遮回 `{{{名字}}}` |
 
 `<原因>` 是 `modules.json` 读不了的四句之一：`` `modules.json` cannot be read: <io 错误> ``、`` `modules.json` is not a module state this rurge can read (line <行>, column <列>) ``、`` `modules.json` has version <N>; this rurge reads version 1 ``、`` `modules.json` names an installed module by a key that is not 64 lowercase hexadecimal digits ``。
 
 ### 没有覆盖的
 
 - 没有手工验收；**M1 的提交都在本地，CI 没有见过**，上面每一条只在一台 Windows 11 x86-64 开发机上的一次运行里证明过。
-- Unix 上的权限（`0o600` 的文件与 `0o700` 的 `modules/`）本机编译不到，只在 CI 上编译运行，没有在真机上 `ls -l` 过。
+- Unix 上的权限（`0o600` 的文件与 `0o700` 的 `modules/`）本机编译不到，CI 也还没有编译过，没有在真机上 `ls -l` 过。
 - Dashboard 的模块页、`profile diff`、守护进程不在时用命令行管理模块、`rule match` / `rule explain` 报规则出自哪个模块、内部模块：都不在 M1（设计第 1 节「不做」一栏）。
 - `[Script]` 不生效：模块的 `[Script]` 行照样叠上去，也照样是 `W0016`，到阶段 5 / M2 才跑。`[Ponte]`、`[DHCP]`、`[Tailscale *]`、`[Panel]` 的行同样叠上而不生效。
 - `rurge module` 的九个命令都要一个运行中的守护进程；本机没有离线的模块管理（设计第 1 节）。

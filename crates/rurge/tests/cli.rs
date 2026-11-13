@@ -3849,6 +3849,75 @@ mod run {
         assert!(ok, "reload did not take effect");
     }
 
+    /// A local module put beside the profile while rurge runs is picked up
+    /// too: the watch is on the directory of the profile, not on a list of
+    /// files, and the reload lists that directory again (`phase 5 M1 design
+    /// 15`, corrected by item 21 of its section 22).
+    ///
+    /// Both versions listen on `127.0.0.1:0`, so the listen addresses do not
+    /// change and the ports read at startup stay valid across the reload.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_reloads_when_a_local_module_is_added() {
+        let target = TestServer::spawn().await;
+        target.set("/hello", "reloaded");
+        let tport = target.url("/").port().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("t.conf");
+        std::fs::write(
+            &conf,
+            "[General]\nhttp-listen = 127.0.0.1:0\nsocks5-listen = 127.0.0.1:0\nloglevel = warning\n[Rule]\nIP-CIDR,127.0.0.0/8,REJECT\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let data = dir.path().join("data");
+        // the module is turned on before it is there: the state holds only
+        // its name
+        super::modules_on(&data, &["m"]);
+        let daemon = tokio::task::spawn_blocking({
+            let conf = conf.clone();
+            let data = data.clone();
+            move || spawn_daemon_watching(&conf, &data)
+        })
+        .await
+        .unwrap();
+        // `rurge run` arms the watch after it says where it listens and
+        // before it says it is running: a module written in between is a
+        // change that nothing ever sees.
+        wait_for_line(&daemon, "rurge ");
+        let http = daemon.http;
+        let before = tokio::task::spawn_blocking(move || {
+            http_get(http, &format!("http://127.0.0.1:{tport}/hello"))
+        })
+        .await
+        .unwrap();
+        assert!(
+            !before.contains("reloaded"),
+            "rejected before the module is there: {before}"
+        );
+        // A module's lines go before the profile's in `[Rule]`: this one lets
+        // through what the profile rejects.
+        std::fs::write(
+            dir.path().join("m.sgmodule"),
+            "#!name=m\n[Rule]\nIP-CIDR,127.0.0.0/8,DIRECT\n",
+        )
+        .unwrap();
+        let ok = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if http_get(http, &format!("http://127.0.0.1:{tport}/hello")).contains("reloaded") {
+                    return true;
+                }
+                if std::time::Instant::now() > deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })
+        .await
+        .unwrap();
+        drop(daemon);
+        assert!(ok, "the module put beside the profile was not picked up");
+    }
+
     /// SIGHUP makes the daemon load its profile again: with no `--watch` and
     /// no call to the API, a rule added to the file shows among the rules the
     /// daemon serves.
