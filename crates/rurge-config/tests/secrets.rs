@@ -371,7 +371,7 @@ http-request ^http://x\\.test/\\?a=b argument={MARKER}-e,script-path=e.js
 cron \"0 9 * * *\" argument=\"{MARKER}-f,x\",script-path=f.js
 
 [Proxy]
-event proxy hk = http, 127.0.0.1, 80, user, {MARKER}-p
+event proxy hk = http 127.0.0.1, 80, user, {MARKER}-p
 "
     );
     let shown = redact_profile(&text);
@@ -401,11 +401,17 @@ event proxy hk = http, 127.0.0.1, 80, user, {MARKER}-p
         lines[5], r"http-request ^http://x\.test/\?a=b argument=***,script-path=e.js",
         "{shown}"
     );
-    // the `[Proxy]` line reads as the legacy form too, and its password is
-    // hidden by the reading the line is a definition of; that it is hidden at
-    // all is what matters here, not how the line reads after both passes
-    assert!(shown.contains("[Proxy]\nevent proxy hk = "), "{shown}");
-    assert!(!shown.contains("S3CR3T-p"), "{shown}");
+    // the `[Proxy]` line reads as the legacy form too (`event`, `proxy`, then
+    // `hk = …`), and the comma after its type is missing. Read as the legacy
+    // form only, its first field is `hk = http 127.0.0.1`: no type, and no
+    // port number third, so nothing of it is hidden. The reading every line
+    // gets (`redact_entry`) takes `http 127.0.0.1` for a type and a server and
+    // hides the fourth and the fifth field: the second pass of P3 ④ is what
+    // hides the password, and the line reads as that reading alone made it
+    assert_eq!(
+        lines[9], "event proxy hk = http 127.0.0.1, 80, ***, ***",
+        "{shown}"
+    );
 }
 
 /// Values that are wrong the way a typing mistake makes them: the
