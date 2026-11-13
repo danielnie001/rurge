@@ -9809,6 +9809,118 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
                 )
             );
         }
+
+        /// The finished requests of the daemon, the newest first: the reading
+        /// `mod processes` does with its own helper.
+        fn recent(api: u16) -> Vec<serde_json::Value> {
+            let (status, body) = api_call(api, "GET", "/v1/requests/recent", "k", None);
+            assert_eq!(status, 200, "{body}");
+            let listed: serde_json::Value =
+                serde_json::from_str(&body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"));
+            listed["requests"].as_array().unwrap().clone()
+        }
+
+        /// The finished requests that went to `127.0.0.1:<port>`, the newest
+        /// first.
+        fn records_to(api: u16, port: u16) -> Vec<serde_json::Value> {
+            let prefix = format!("127.0.0.1:{port}");
+            recent(api)
+                .into_iter()
+                .filter(|record| {
+                    record["dst"]
+                        .as_str()
+                        .is_some_and(|dst| dst.starts_with(&prefix))
+                })
+                .collect()
+        }
+
+        /// A module changes where a request goes, end to end (`the phase 5 /
+        /// M1b plan's P8 ①`): installed, it does nothing until it is enabled;
+        /// enabled, its rule turns the request back and the record says which
+        /// rule did it; removed, the server answers again.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_module_installed_and_enabled_changes_where_a_request_goes() {
+            let target = TestServer::spawn().await;
+            target.set("/x", "ok");
+            let server = TestServer::spawn().await;
+            server.set(
+                "/block.sgmodule",
+                "#!name=Block\n[Rule]\nIP-CIDR,127.0.0.1/32,REJECT,no-resolve\n",
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let conf = write_conf(dir.path(), API_GENERAL);
+            let data = dir.path().join("data");
+            let geo = TestServer::spawn().await;
+            let daemon = start_online(&conf, &data, &geo);
+            let port = api_port(&daemon);
+            let url = target.url("/x").to_string();
+            let target_port = target.url("/").port().unwrap();
+
+            // 1. before it is installed the server answers
+            assert!(
+                http_get(daemon.http, &url).ends_with("ok"),
+                "the server should have answered"
+            );
+            assert_eq!(target.hits("/x"), 1, "the server was asked once");
+
+            // 2. installed and not enabled: still the server
+            let from = server.url("/block.sgmodule").to_string();
+            let out = module(port, &["install", from.as_str()]).assert().success();
+            done(&out.get_output().stdout, "installed `Block`");
+            assert!(
+                http_get(daemon.http, &url).ends_with("ok"),
+                "a module that is not enabled changes nothing"
+            );
+            assert_eq!(target.hits("/x"), 2, "the server was asked twice");
+
+            // 3. enabled: its rule turns the request back
+            let out = module(port, &["enable", "Block"]).assert().success();
+            done(&out.get_output().stdout, "enabled: `Block`");
+            let turned_back = http_get(daemon.http, &url);
+            assert!(
+                turned_back.is_empty(),
+                "a rejected request is answered with nothing: {turned_back:?}"
+            );
+            assert_eq!(
+                target.hits("/x"),
+                2,
+                "the rejected request reached the server"
+            );
+            // the record says which rule turned it back; a finished request
+            // is listed a moment after its client sees the connection close
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let record = loop {
+                if let Some(record) = records_to(port, target_port)
+                    .into_iter()
+                    .find(|record| record["status"] == "rejected")
+                {
+                    break record;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the record of the rejected request never came"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(
+                record["rule"], "IP-CIDR,127.0.0.1/32,REJECT,no-resolve",
+                "{record:#}"
+            );
+            assert_eq!(
+                record["policy"],
+                serde_json::json!(["REJECT"]),
+                "{record:#}"
+            );
+
+            // 4. removed: the server answers again
+            let out = module(port, &["remove", "Block"]).assert().success();
+            done(&out.get_output().stdout, "removed `Block`");
+            assert!(
+                http_get(daemon.http, &url).ends_with("ok"),
+                "removing the module should let the request through again"
+            );
+            assert_eq!(target.hits("/x"), 3, "the server was asked once more");
+        }
     }
 }
 
