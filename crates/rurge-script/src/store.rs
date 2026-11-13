@@ -267,6 +267,7 @@ mod tests {
             .join("scripts/store")
             .join(files::file_name("big", "key:big"));
 
+        let capture = LogCapture::start();
         let value = "a".repeat(VALUE_MAX);
         assert!(store.write(&id, Some(&value)), "{VALUE_MAX} bytes are kept");
         assert_eq!(store.read(&id).map(|v| v.len()), Some(VALUE_MAX));
@@ -279,6 +280,16 @@ mod tests {
         assert_eq!(store.read(&id), None, "a file larger than 32 MiB");
         std::fs::write(&file, [0xff, 0xfe]).unwrap();
         assert_eq!(store.read(&id), None, "a file that is not UTF-8");
+
+        // what the two reads say, and nothing for the value that was refused
+        // (P7 ③: a value over the limit is `false` without a line)
+        assert_eq!(
+            capture.lines(),
+            [
+                "DEBUG cannot read the persistent store item 7ad22831c5a00e1a: it is larger than 32 MiB",
+                "DEBUG cannot read the persistent store item 7ad22831c5a00e1a: it is not UTF-8",
+            ]
+        );
     }
 
     /// Two writes of one item never mix: a reader finds one value or the next,
@@ -358,6 +369,48 @@ mod tests {
         );
         assert!(!lines[0].contains("S3CR3T"), "{lines:?}");
         assert_eq!(format!("{id:?}"), "Identity(0fa88726d9e51ede)");
+
+        // the item's file is a directory with something in it: the read
+        // fails (L4); the write's rename fails and the temporary file it
+        // wrote is taken away again (L1, the execution record row 22); the
+        // removal fails (L1); none of the three says the key
+        drop(capture);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let items = dir.path().join("scripts/store");
+        std::fs::create_dir_all(
+            items
+                .join(files::file_name("S3CR3T-key", "key:S3CR3T-key"))
+                .join("inside"),
+        )
+        .unwrap();
+        let capture = LogCapture::start();
+        assert_eq!(store.read(&id), None, "a directory is no value");
+        assert!(
+            !store.write(&id, Some("S3CR3T-value")),
+            "nor is it replaced"
+        );
+        assert!(!store.write(&id, None), "nor removed as a file");
+        let lines = capture.lines();
+
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for (line, start) in lines.iter().zip([
+            "DEBUG cannot read the persistent store item 0fa88726d9e51ede: ",
+            "DEBUG cannot write the persistent store item 0fa88726d9e51ede: ",
+            "DEBUG cannot write the persistent store item 0fa88726d9e51ede: ",
+        ]) {
+            assert!(line.starts_with(start), "{lines:?}");
+        }
+        assert!(
+            !lines.iter().any(|line| line.contains("S3CR3T")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            names_in(&items).len(),
+            1,
+            "no temporary file is left: {:?}",
+            names_in(&items)
+        );
     }
 
     /// What a script keeps there is often a token or a cookie: on Unix only

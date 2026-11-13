@@ -117,6 +117,29 @@ fn write_temporary(temporary: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::write(temporary, bytes)
 }
 
+/// Opens `path` to append to it, making it if it is not there: on Unix as
+/// its owner's alone, since a script's log is often a cookie (phase 5 M2
+/// design 8).
+#[cfg(unix)]
+pub(crate) fn open_append(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// `open_append` on a platform without mode bits: the permissions of the
+/// log's directory are the file's (Windows).
+#[cfg(not(unix))]
+pub(crate) fn open_append(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -77,10 +77,7 @@ impl Logs {
         if size > 0 && size + record.len() as u64 > LOG_MAX {
             std::fs::rename(&current, self.dir.join(format!("{file}.log.1")))?;
         }
-        let mut log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&current)?;
+        let mut log = files::open_append(&current)?;
         log.write_all(&record)
     }
 
