@@ -635,3 +635,4 @@ setter 都返回布尔（手册）。
 各里程碑的细化设计改了本文正文意思的地方列在那份设计里，这里只指过去：
 
 - M1（模块）：[`2026-11-12-phase5-m1-modules-design.md`](2026-11-12-phase5-m1-modules-design.md) 第 20 节，九条：第 5.4 节（一整行只有一个占位时，值能让它成为节头；声明了而没有值也没有缺省时代换成空串）、第 5.11 节与 P5-D11（参数值不进模块的端点、`Debug` 与诊断，作为配置的内容出现时同写在 Profile 里的值）、第 5.8 节（下载用 Profile 来源的客户端，不多一种 `ResourceKind`）、第 5.5 节（`[MITM]` 叠手册的五个键、模块里的 `FINAL` 不叠、`dry_build` 与 `mitm::check` 的错误不归给模块）、第 2.3 节第 3 条（已安装模块的缺省名字）、第 5.3 节（状态文件坏了不动）。
+- M2（脚本的运行时与调度）：[`2026-11-13-phase5-m2-script-runtime-design.md`](2026-11-13-phase5-m2-script-runtime-design.md) 第 18 节，四条：第 1.4 节（M2 按要不要 JavaScript 引擎拆，M2a 不等 Q1）、第 4 节（cron 表达式的读法在 `rurge-config`，`rurge-script` 算下一次与时间表）、第 8.6 节（一小时多于 10 次是提示 `I0007`，不是告警）、第 6.1、7.7、9.3、9.4 节（写的 KB、MB 按 KiB、MiB 算）。
