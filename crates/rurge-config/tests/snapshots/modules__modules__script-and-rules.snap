@@ -23,5 +23,4 @@ expression: snapshot
   - "warning[W0049] script-and-rules/script-and-rules.sgmodule:21: section `[Rule]` appears again in the module; this one is ignored\n  hint: move the lines into the first section of that name"
   - "warning[W0044] script-and-rules/script-and-rules.sgmodule:13: module `script and rules` cannot change `[Proxy]`; the section is ignored\n  hint: a module may change only the sections the Surge manual lists for modules"
   - "warning[W0045] script-and-rules/script-and-rules.sgmodule:19: module `script and rules` cannot add a `FINAL` rule; the line is ignored\n  hint: the FINAL rule of the profile stays the last rule; remove the line from the module"
-  - "warning[W0016]: sections parsed but inactive in this version: [Script]"
 - - "script and rules | local | enabled | applied | MITM 1, Rule 1, Script 2"

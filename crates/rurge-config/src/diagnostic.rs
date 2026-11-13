@@ -317,6 +317,14 @@ pub mod codes {
     /// A section of the same name occurs again in a module; the later one is
     /// ignored (phase 5 M1 design 4.5).
     pub const W_MODULE_DUPLICATE_SECTION: &str = "W0049";
+    /// A `[Script]` line that cannot be kept: it has no name, no
+    /// `script-path`, a type that is not one of the seven, or it misses the
+    /// parameter its type needs (phase 5 M2 design 3.4). Each of the four
+    /// places says what to add, so each carries a hint of its own.
+    pub const W_SCRIPT_LINE_REJECTED: &str = "W0050";
+    /// A `[Script]` line whose name an earlier line already took; the later
+    /// one is ignored (phase 5 M2 design 3.3).
+    pub const W_SCRIPT_DUPLICATE_NAME: &str = "W0051";
     pub const I_LEGACY_MIGRATED: &str = "I0001";
     pub const I_LINE_DISABLED: &str = "I0002";
     /// GeoIP / ASN database file not present yet.
@@ -333,6 +341,9 @@ pub mod codes {
     /// applied (phase 5 M1 design 4.6). Like `I0002`, a line switched off, it
     /// informs.
     pub const I_MODULE_REQUIREMENT_UNMET: &str = "I0006";
+    /// A `cron` script whose expression fires more than 10 times an hour
+    /// (phase 5 M2 design 5.2). It runs as written.
+    pub const I_SCRIPT_CRON_FREQUENT: &str = "I0007";
 
     /// What to do about a diagnostic of `code`, when there is one thing to say
     /// for every place that emits it. The constructors of `Diagnostic` take
@@ -355,8 +366,9 @@ pub mod codes {
     /// that `#!system` or `#!requirement` rules out, the second module of a
     /// name, an error the module brings, a module state or a directory that
     /// cannot be read — carries its own, and `W0045` because its two places, a
-    /// key of `[MITM]` and a `FINAL` rule, want different fixes. The other
-    /// codes without one:
+    /// key of `[MITM]` and a `FINAL` rule, want different fixes. `W0050` has
+    /// none either: each of its four places says what its line misses. The
+    /// other codes without one:
     ///
     /// - `E0009`: no place emits it any more.
     /// - `E0017`: the message is the shape to write, a different one at each
@@ -474,6 +486,10 @@ pub mod codes {
                 "a module cannot include files or name a managed profile; remove the line"
             }
             W_MODULE_DUPLICATE_SECTION => "move the lines into the first section of that name",
+            W_SCRIPT_DUPLICATE_NAME => "give each script a name of its own",
+            I_SCRIPT_CRON_FREQUENT => {
+                "rurge runs it as written; on iOS, Surge warns that it costs battery"
+            }
             _ => return None,
         })
     }
@@ -534,6 +550,8 @@ mod tests {
         codes::W_MODULE_UNDECLARED_ARGUMENT,
         codes::W_MODULE_DIRECTIVE_IGNORED,
         codes::W_MODULE_DUPLICATE_SECTION,
+        codes::W_SCRIPT_DUPLICATE_NAME,
+        codes::I_SCRIPT_CRON_FREQUENT,
     ];
 
     /// The codes whose every site carries a hint of its own.
@@ -544,6 +562,7 @@ mod tests {
         codes::W_REWRITE_FRAMING,
         codes::W_MODULE_NOT_APPLIED,
         codes::W_MODULE_LINE_REFUSED,
+        codes::W_SCRIPT_LINE_REJECTED,
     ];
 
     /// The codes without a hint; `codes::hint` says why beside its table.

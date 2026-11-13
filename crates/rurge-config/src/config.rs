@@ -21,6 +21,7 @@ use crate::rewrite::{self, RewriteConfig};
 use crate::rule::{
     ParseCtx, PolicyRef, ResourceRef, Rule, RuleKind, SubRule, parse_rule, parse_subrule,
 };
+use crate::script::{self, Script};
 use crate::span::Span;
 use crate::spec::{
     GroupSpec, NameKind, NotImplemented, PolicySpec, ProtoSpec, Remark, SpecEnv, SpecOutcome,
@@ -262,6 +263,9 @@ pub struct Config {
     /// Local]`: the lines that can be read, in the order written (phase 4 M3
     /// design 6.1, 7.1, 9.1 and 10.1).
     pub rewrite: RewriteConfig,
+    /// `[Script]`: the lines that were kept, in the order of the section
+    /// after the modules are laid (phase 5 M2 design 4).
+    pub scripts: Vec<Script>,
     pub deferred: DeferredSections,
     /// The `#!MANAGED-CONFIG` line of the text in effect: none when it is a
     /// downloaded copy that carries no line.
@@ -1063,6 +1067,17 @@ pub fn from_profile(
         ),
     };
 
+    // [Script]: the lines that were kept, read as the section has them after
+    // the modules are laid.
+    let scripts = script::parse(
+        profile
+            .section("Script")
+            .into_iter()
+            .flat_map(Section::active_entries),
+        base_dir,
+        &mut diags,
+    );
+
     // Deferred and unknown sections.
     let deferred = DeferredSections::collect(&profile);
     if !deferred.sections.is_empty() {
@@ -1140,6 +1155,7 @@ pub fn from_profile(
         ssid_settings,
         ip_rewrite,
         rewrite,
+        scripts,
         deferred,
         managed,
         unknown_sections,
@@ -2310,7 +2326,7 @@ G = select, A, S\n[Rule]\nFINAL,DIRECT\n",
     fn a_load_gives_each_diagnostic_the_hint_of_its_code() {
         let l = load_text(
             "stray line\n[General]\nmystery = 1\nvif-mode = on\ncompatibility-mode = true\n\
-[Nowhere]\nx = 1\n[Script]\nx = 1\n\
+[Nowhere]\nx = 1\n[Panel]\nx = 1\n\
 [Proxy]\nA = nope, h.test, 1\nB = http, h.test, 80, alice, pw, bogus=1\nB = http, h.test, 81\n\
 [Rule]\nDOMAIN,a,Missing\nFOO,a,DIRECT\nFINAL,DIRECT\nFINAL,DIRECT\nDOMAIN,z,DIRECT\n",
         );
@@ -2757,7 +2773,7 @@ G = select, A, S\n[Rule]\nFINAL,DIRECT\n",
     #[test]
     fn warnings() {
         let l = load_text(
-            "[General]\nloglevel = notify\n[Weird]\nx = 1\n[MITM]\nhostname = *\n[Script]\ns = type=generic, script-path=a.js\n[Ruleset Inline]\nDOMAIN,a.com\nBOGUS,b\nFINAL,DIRECT\nDOMAIN-SUFFIX,b.com,extended-matching\n[Rule]\nRULE-SET,Inline,DIRECT,mystery\nDOMAIN,a,CELLULAR\nDOMAIN,b,DEVICE:Home\nDOMAIN,c,HYBRID\nFINAL,DIRECT\n",
+            "[General]\nloglevel = notify\n[Weird]\nx = 1\n[MITM]\nhostname = *\n[Panel]\ns = type=generic, script-path=a.js\n[Ruleset Inline]\nDOMAIN,a.com\nBOGUS,b\nFINAL,DIRECT\nDOMAIN-SUFFIX,b.com,extended-matching\n[Rule]\nRULE-SET,Inline,DIRECT,mystery\nDOMAIN,a,CELLULAR\nDOMAIN,b,DEVICE:Home\nDOMAIN,c,HYBRID\nFINAL,DIRECT\n",
         );
         assert!(
             !l.diagnostics.has_errors(),
@@ -6660,7 +6676,7 @@ DOMAIN-SET,../{PATH_MARK}-up.list,DIRECT\nRULE-SET,https://example.com/e.list,DI
     #[test]
     fn an_ssid_setting_section_is_read_and_no_longer_inactive() {
         let l = load_text(
-            "[SSID Setting]\n#!IOS-ONLY SSID:Home suspend=true\nSSID:Office suspend=true\n[Script]\nx = 1\n[Rule]\nFINAL,DIRECT\n",
+            "[SSID Setting]\n#!IOS-ONLY SSID:Home suspend=true\nSSID:Office suspend=true\n[Panel]\nx = 1\n[Rule]\nFINAL,DIRECT\n",
         );
         let inactive: Vec<&str> = l
             .diagnostics
@@ -6670,7 +6686,7 @@ DOMAIN-SET,../{PATH_MARK}-up.list,DIRECT\nRULE-SET,https://example.com/e.list,DI
             .collect();
         assert_eq!(
             inactive,
-            ["sections parsed but inactive in this version: [Script]"]
+            ["sections parsed but inactive in this version: [Panel]"]
         );
         assert!(l.config.deferred.get("SSID Setting").is_none());
         let lines: Vec<u32> = l.config.ssid_settings.iter().map(|s| s.span.line).collect();

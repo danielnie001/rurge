@@ -1725,3 +1725,57 @@ fn a_module_that_is_not_applied_gives_out_no_argument_value() {
         .collect();
     assert!(said.iter().any(|m| m.contains("{{{token}}}")), "{said:#?}");
 }
+
+/// The `argument` of a `[Script]` line is a secret in the type as well as in
+/// the text: no `Debug` and no diagnostic shows it, whether the line was kept
+/// or not (design 3.5, review point 1).
+#[test]
+fn a_script_argument_is_never_shown() {
+    let text = format!(
+        "[Script]
+Modern = type=generic, script-path=m.js, argument=\"token={MARKER},x=1\"
+generic legacy argument={MARKER}-g,script-path=g.js
+unquoted = type=generic, script-path=u.js, argument={MARKER}-u,x
+rejected = type=generic, script-path=r.js, argument={MARKER}-t, timeout=0
+[Rule]
+FINAL,DIRECT
+"
+    );
+    let loaded = load(&text);
+    assert_eq!(
+        leaks(&format!("{:#?}", loaded.config)),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        leaks(&format!("{:#?}", loaded.diagnostics)),
+        Vec::<String>::new()
+    );
+    // the three lines that were kept are there, with the argument as written
+    let scripts = &loaded.config.scripts;
+    let names: Vec<&str> = scripts.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Modern", "legacy", "unquoted"]);
+    let arguments: Vec<String> = scripts
+        .iter()
+        .map(|script| match &script.argument {
+            Some(argument) => argument.expose().clone(),
+            None => String::new(),
+        })
+        .collect();
+    assert_eq!(
+        arguments,
+        [
+            format!("token={MARKER},x=1"),
+            format!("{MARKER}-g"),
+            format!("{MARKER}-u")
+        ]
+    );
+    // the fourth line is a `W0012` for its `timeout`, and its argument is not
+    // in what the load says either
+    assert_eq!(scripts.len(), 3);
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.code == rurge_config::codes::W_INVALID_VALUE)
+    );
+}
