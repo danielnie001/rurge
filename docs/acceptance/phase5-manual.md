@@ -1,0 +1,63 @@
+# 阶段 5 手工验收清单
+
+需要真实的平台、真实的社区模块与真实的站点的项目。自动化测试只用回环地址：装与更新的是测试自己的 `TestServer`，模块、Profile 与 `modules.json` 都写在用例的临时目录里，端到端用例让模块的一条规则改变一个发往 `127.0.0.1` 的请求的去向。所以下面这些覆盖不了：真实的社区模块（它的写法、它引用的规则集与 `[MITM]` 名单都是别人写的）、从真实站点取一个 `.sgmodule`、真实的浏览器经代理发出的请求、Windows、Linux 与 macOS 上数据目录与文件的权限与属主（Unix 上的 `0o600` 与 `0o700` 带 `#[cfg(unix)]`，只在 CI 上编译、运行过用例，本机没有验证过）、真实的使用者对 `rurge module` 输出的观感。由项目所有者在自己的机器上验收；每一项记下日期、系统版本与结果。**一项也没有做过。**
+
+清单随里程碑逐节增加：下面是 M1（模块），M2 ～ M5 的项随各自的里程碑加。阶段 5 的总设计是 `docs/superpowers/specs/2026-11-12-phase5-scripting-modules-design.md`，M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`（先读它第 22 节：第 1 ～ 21 条是写计划与执行时对正文的订正），两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（管理）；API、`modules.json` 的格式、`rurge module` 的输出与每一句诊断见 `docs/api/phase5.md`，与 Surge 的差异登记在 `docs/surge-compatibility-matrix.md` 的 1.5 节。**每一项都要在 Windows、Linux 与 macOS 上各做一遍。**
+
+## 怎么用
+
+**先做哪一节。** 只有 M1 一节，从上往下做：1 ～ 8 只动 Profile 的目录与数据目录里的文件；9 只看文件的权限；10 手改坏一份状态文件（做完改回来）；11 要 `rurge run --watch`；12 要另起一次带 `--no-network` 的守护进程。每一项做完把加进去的模块删掉、把改过的文件改回来。
+
+**引用怎么写。** 这一份里引用清单的项一律写 `节/编号`（如 `M1/3`），同一节之内可以只写编号。
+
+**共用的前置条件。**
+
+- `cargo build --release`，用得到的二进制（`target/release/rurge`，Windows 下是 `target\release\rurge.exe`）。下文按平台写作 `rurge.exe`（Windows）或 `./rurge`（macOS / Linux）。
+- 一份测试用 Profile（下文的 `<conf>`）：
+
+  ```ini
+  [General]
+  http-listen = 127.0.0.1:6152
+  socks5-listen = 127.0.0.1:6153
+  http-api = testkey@127.0.0.1:6171
+  loglevel = debug
+
+  [Rule]
+  FINAL,DIRECT
+  ```
+
+  本地模块放在这份文件所在的目录里（文件名以 `.sgmodule` 结尾；不往子目录里找）。新放进去的模块要下一次载入才看得到，照每一项的说明重启 `rurge run` 或让它重载（11 那一条用 `--watch`）。每一项要加的规则写在 `[Rule]` 里 `FINAL,DIRECT` 的前面。
+- 数据目录用一个专门的空目录，下文的命令都写 `--data-dir <数据目录>`；`modules.json` 与 `modules/` 由守护进程建在它里面。
+- 上面那份 Profile 里的 `loglevel = debug` 不是 rurge 认的取值（认的是 `verbose`、`info`、`notify`、`warning` 四个，不分大小写）：`rurge check` 对它给一条 `W0012`（`` invalid value `debug` for `loglevel`, using default ``），`rurge run` 起来时也打这一条，`loglevel` 用缺省的 `notify`；`rurge run` 带着 `--log-level` 时日志的级别由命令行定，所以照清单带 `--log-level debug` 做的项不受影响。要一份没有这条告警的 Profile，把那一行删掉，或改写成 `loglevel = info`（rurge 把它映到 DEBUG 一级）。
+- 守护进程：`rurge.exe run -c <conf> --data-dir <数据目录> --log-level debug`（macOS / Linux 是 `./rurge run …`）。日志行写在标准输出，`rurge run` 打的诊断（`warning[W…]: …`，不带位置）与 `error: …` 在标准错误；`rurge check` 的输出在**标准输出**：每条诊断一行，有 `hint` 的下面另起一行。下文「日志」都指这里。
+- `rurge module` 的命令按两种写法之一找守护进程：带 `-c <conf> --data-dir <数据目录>`（与 `rurge status` 一样），或带 `--remote 127.0.0.1:6171 --key testkey`。下文写作 `rurge module …`。改状态的子命令成功时先打一行（例如 `` enabled `Router` ``、`` installed `Router` ``），再一行为 `reloaded: N error(s), N warning(s)`；重载失败时标准错误是 `the change is saved, but the reload failed: N error(s); the running configuration is unchanged`，退出码 1。
+- 让浏览器或 `curl` 走 rurge 的代理（不改系统设置）：`curl.exe -x http://127.0.0.1:6152 …`；Edge、Chrome 与 Chromium 带 `--user-data-dir=<一个新的空目录>` 与 `--proxy-server="http://127.0.0.1:6152"` 另起一个实例。Windows 的 `curl` 写 `curl.exe`（`curl` 是 PowerShell 的别名），`-o NUL` 在 macOS 与 Linux 上写 `-o /dev/null`。
+- `rurge check` 读的目录里也有模块：`rurge check -c <conf> --data-dir <数据目录>` 会读 `modules.json` 与本地模块，`--effective` 打印叠加之后的配置。它不联网，也不创建或写数据目录。
+- 每一步执行后，在对应行填写「结果」（通过 / 不通过，附简要说明）、「日期」与「系统版本」三栏；三个平台各填一次（标 W、L、M）。
+
+---
+
+## M1　模块
+
+自动化里证明过的是：本地与已安装模块的读、参数的代换与叠加、`{{{名字}}}` 与 `%APPEND%` / `%INSERT%`、带错误与不适用（`#!system`、`#!requirement`）的模块不叠、诊断的次序与遮挡、`modules.json` 的读与写（含坏的文件不动）、安装与更新只经回环上的 `TestServer`、七个端点的答复与固定的错误文字、`rurge module` 九个子命令的输出与退出码，以及一条端到端（装一个模块、启用它，它的 `[Rule]` 一条规则让一个回环请求被拒）。上面这些都只在**一台 Windows 11 x86-64 开发机**上跑过，不是 CI，CI 也没有见过 M1 的提交。下面是回环与一台机器验不了的：真实的社区模块、从真实站点下载、真实浏览器经代理看规则有没有生效、三个平台上文件的权限与属主、`--watch` 在真实的编辑器写文件之后的行为。**一项也没有做过。**
+
+### 前置条件
+
+- 同「怎么用」：`cargo build --release`；一份 `http-listen`、`socks5-listen`、`http-api` 与 `loglevel` 的 `<conf>`；`--data-dir` 给一个专门的空目录；日志；`rurge module` 的两种写法。
+- 1 ～ 8 与 11 要在 Profile 的目录里放 `.sgmodule` 文件，都是自己写的（不要用社区的模块做自己写的这几项）；3 与 4 要一个公开的社区模块的 URL（下文写作 `<模块 URL>`）与一个真实的站点（下文写作 `<站点>`）。
+- 每一项做完，`rurge module remove <名字>` 或者删掉放进去的文件；`disable` 过的模块把状态改回去。
+
+| # | 操作 | 期望 | 怎么看 | 结果 | 日期 | 系统版本 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M1/1 | **本地模块与启用。** 在 Profile 的目录里放 `block.sgmodule`，内容是 `#!name=Block` 与一行 `[Rule]` 的 `DOMAIN,<站点>,REJECT`；重启 `rurge run`。先 `curl.exe -x http://127.0.0.1:6152 -sS -o NUL -w "%{http_code}\n" http://<站点>/`，再 `rurge module list`；然后 `rurge module enable Block`，再做一次同样的请求；最后 `rurge module disable Block`，再做一次 | 启用之前：请求打得开（`200` 一类），`list` 里有一行 `Block (local, disabled, modified <时间>): Rule 1`（没有 `#!version` 时没有 `, version …` 那一段）。`enable` 打一行 `` enabled `Block` `` 与 `reloaded: …`，之后同一个请求被拒（`curl` 以错误结束，记下它的原话），`GET /v1/requests/recent` 里这个请求的 `rule` 是 `DOMAIN,<站点>,REJECT`、`policy` 是 `["REJECT"]`、`status` 是 `rejected`。`disable` 之后又打得开 | `rurge module list` 的输出；`curl` 的输出与退出码；`curl.exe -s -H "X-Key: testkey" "http://127.0.0.1:6171/v1/requests/recent?limit=1000"` | | | |
+| M1/2 | **参数。** 在 Profile 的目录里放 `param.sgmodule`：`#!name=Param`、`#!arguments=host`、`[MITM]` 一行 `hostname = {{{host}}}`，再写一行 `[Rule]` 的 `DOMAIN,{{{host}}},DIRECT`；重启 `rurge run`，`rurge module enable Param`，`rurge module set Param host=example.com`。然后 `rurge check -c <conf> --data-dir <数据目录> --effective`、`rurge module list`、`rurge module show Param`，并读 `GET /v1/modules` 与 `GET /v1/modules/detail?name=Param` 的答复，看日志 | 叠加之后的配置里 `[MITM]` 的那一行是 `hostname = example.com`、`[Rule]` 里是 `DOMAIN,example.com,DIRECT`（`--effective` 的输出里有它，因为代换进去的值进了配置本身）。值出现在这三处之外的地方就是不合期望：`list`、`show`、两个端点的答复里只有参数名 `host`、没有 `example.com`；日志里没有它；`modules.json` 里有（它在数据目录里，Unix 上只有属主能读）。`show` 的 `text` 是代换之前的原文，里面是 `{{{host}}}` | `--effective` 的输出；`list` 与 `show` 的输出；两个端点的 JSON；日志；`modules.json` | | | |
+| M1/3 | **装一个公开的社区模块。** `rurge module install <模块 URL>`，再 `rurge module list`；`rurge module enable <它列表里的名字>`，再 `rurge check -c <conf> --data-dir <数据目录> --effective`。做完 `rurge module remove <名字>` | `install` 打 `installed` 那一行与 `reloaded: …`，`list` 里这一行是 `<名字> (installed, disabled, …)`——新装的不启用；`modules/` 里多一个以 64 个十六进制字符命名的 `.sgmodule`，它的字节与下载到的一样。`enable` 之后 `--effective` 里出现它的 `[MITM]` 主机名或它的规则（按它写的是哪一种）；它写了不能改的节时 `rurge check` 打出 `W0044`（那是它自己的问题，不算不通过） | `rurge module list` 的输出；数据目录里 `modules/` 与 `modules.json`；`--effective` 的输出；`rurge check` 的诊断 | | | |
+| M1/4 | **带令牌的 URL。** 用 `<模块 URL>` 加一个查询串（`?token=S3CR3T`，或链接里写用户名口令）再装一次同一个模块，记下 `install` 的标准输出与标准错误；再 `rurge module show <名字>`、`rurge module list`，并读 `GET /v1/modules` 的答复与日志。做完 `rurge module remove <名字>` | 输出里没有 `S3CR3T` 与链接里的用户名口令，最多到 `scheme://host[:port]/…`（下载失败时 `error:` 那一行里的 `origin` 也是这个样子）；`show`、`list` 与端点的答复里没有它；日志里没有它。它只在数据目录的 `modules.json` 里 | `install` 的两条流；`show` 与 `list` 的输出；端点的 JSON；日志；`modules.json`（只在 Unix 上看权限，不必打印内容） | | | |
+| M1/5 | **更新。** 让 `<模块 URL>` 那份文件改掉 `#!version=` 的值（自己托管的站点上改；别人的模块就把这一步记成「没有条件」），`rurge module update <名字>`，再 `rurge module list`；如果那个模块引用了规则集，读 `GET /v1/external_resources` 里那个资源那一项 | `update` 打 `` updated `<名字>` `` 与 `reloaded: …`；`list` 里是新版本；`modules/` 里那个文件的字节换了。它引用的资源在后台重新下载：`GET /v1/external_resources` 里那一项的 `fromModule` 是这个模块的名字，`updatedAt`（更新时刻）变新；只有这个模块引用的才重新下载，Profile 也引用的那一项 `fromModule` 是 `null`、不动 | `list` 的输出；`modules/` 里那个文件；`external_resources` 那一项的 `fromModule` 与 `updatedAt` | | | |
+| M1/6 | **删除与同名的本地模块。** 同时有本地的 `Block`（1 那一条放的）与一个装下来的、也叫 `Block` 的模块（装一个 `#!name=Block` 的模块，用自己托管的文件即可）：`rurge module enable Block`、`rurge module remove Block`，再 `rurge module list`；然后 `rurge module disable Block` 再 `enable Block`，看 1 的那条规则是不是还生效 | `remove` 打 `` removed `Block` `` 与 `reloaded: …`；已安装的那一份的文件与 `modules.json` 里 `installed` 的那一项都没了；`modules` 里 `Block` 的设置**还在**（本地那个模块也叫这个名字：设置按名字存，删一个已安装的同名模块不拿掉它）：`list` 里本地那一行仍是 `enabled`，1 的规则照旧生效。删除只删已安装的模块，本地模块的文件不动 | `list` 的输出；`modules/` 与 `modules.json`；1 的那条规则还生不生效（同一个请求） | | | |
+| M1/7 | **`#!system` 不适用。** 在 Profile 的目录里放 `ios.sgmodule`：`#!name=For iOS`、`#!system=ios`，一行 `[Rule]` 的 `DOMAIN,<站点>,REJECT`；重启 `rurge run`，`rurge module enable "For iOS"`，再 `rurge module list`，并做 1 的那个请求 | `enable` 成功（它不在 `available` 之外），`list` 里这一行是 `For iOS (local, enabled, …): not applied: for ios only`；那个请求照旧打得开（它的规则没生效）；日志里有一条 `W0043`：`` module `For iOS` is not applied: for ios only `` | `list` 的输出；`curl` 的结果；日志 | | | |
+| M1/8 | **写了不能改的节。** 在 Profile 的目录里放 `proxy.sgmodule`：`#!name=With Proxy`、一个 `[Proxy]` 节（照手册的写法写一行）、一行 `[Rule]` 的 `DOMAIN,<站点>,REJECT`；重启 `rurge run`，`rurge module enable "With Proxy"`，再 `rurge check -c <conf> --data-dir <数据目录>`，并做 1 的那个请求 | `rurge check` 给一条 `W0044`：`` module `With Proxy` cannot change `[Proxy]`; the section is ignored ``（退出码 0，那不是错误）；`[Proxy]` 那一节的行没有进配置（`--effective` 里看不到它），`[Rule]` 那一行照叠，所以 1 的请求被拒。`list` 里这一行的结局是 `Rule 1`（被拒的节不算进去） | `rurge check` 的输出；`--effective` 的输出；`list` 的输出；`curl` 的结果 | | | |
+| M1/9 | **数据目录的权限。** 装一个模块、设一个参数之后，在 Linux 与 macOS 上 `ls -l <数据目录>/modules.json` 与 `ls -ld <数据目录>/modules`；Windows 上用 `icacls <数据目录>\modules.json` 与图形界面的「安全」页看 | Linux 与 macOS：`modules.json` 是 `-rw-------`、`modules/` 是 `drwx------`（只属主可读、可进）。Windows：与数据目录里的别的文件相同（没有另设 ACL） | `ls -l` / `ls -ld`；`icacls` | | | |
+| M1/10 | **坏掉的 `modules.json`。** 先停掉守护进程，用编辑器把 `modules.json` 改坏（例如删掉一个 `}`），记下它的字节；`rurge.exe run -c <conf> --data-dir <数据目录> --log-level debug` 起来，看标准输出与 `rurge module list`；再 `rurge module enable Block`；最后把文件改回原样、重启 | 起来时一条 `W0043`：`no module is applied: the module state cannot be read: …`（读不了的那一句）；一个模块也不叠（1 的规则不生效），`list` 里每个模块的结局是 `not applied: the module state cannot be read: …`。`rurge module enable` 失败：标准错误是 `error: rurge at … answered 500: the module state cannot be read: …; fix or remove modules.json`，退出码 1；文件的字节一个也没有变，也没有多出 `.broken` 一类的文件。改回之后一切照旧 | 标准输出里的 `W0043`；`list` 的输出；`enable` 的标准错误与退出码；文件的字节 | | | |
+| M1/11 | **`--watch`。** 用 `rurge.exe run -c <conf> --data-dir <数据目录> --watch --log-level debug` 起（Profile 的目录里先放着 1 的 `block.sgmodule`），`rurge module enable Block`，做一次 1 的请求；然后把 `block.sgmodule` 里那一行改成 `DOMAIN,<另一个站点>,REJECT`，再做一次；再把 `block.sgmodule` 删掉，做一次；最后往同一个目录里新放 `block.sgmodule`（内容同 1），做一次 | 改文件之前那个请求被拒；改了文件之后重载一次（日志里有一条载入的行，`list` 里这一行还是 `Rule 1`），同一个请求又打得开（规则换了）。删掉之后重载，`list` 里没有它、请求照旧打得开。新放进去的那一个在重载之后出现在 `list` 里、是 `disabled`（新发现的不启用），请求照旧打得开，`enable` 之后又被拒——`--watch` 监视的是目录，不只是清单上的文件。每一次都等重载之后（日志里有载入的那一行）再发请求 | `list` 的输出；日志；`curl` 的结果 | | | |
+| M1/12 | **不联网时安装。** 停掉守护进程，用 `rurge.exe run -c <conf> --data-dir <数据目录> --no-network` 起（`1` 的 `block.sgmodule` 在不在都可以），执行 `rurge module install <模块 URL>`，记下标准输出与标准错误、退出码；再 `rurge module list` 与 `ls <数据目录>` | 安装失败：标准错误是 `error: rurge at http://127.0.0.1:6171 answered 400: rurge was started with --no-network and downloads no module`，退出码 1，它不发任何请求（站点的访问日志里没有那一次）；`list` 与数据目录都没有变（没有 `modules.json` 时也没有多出来） | `install` 的两条流与退出码；`list` 的输出；数据目录的内容；站点的访问日志（有条件就看） | | | |

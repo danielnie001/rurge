@@ -536,6 +536,7 @@ flowchart LR
 - **范围**：FR-CFG-13；FR-SCR-01 ～ 07、09、10；FR-MOD-01；FR-RULE-01（SCRIPT）；FR-DNS-05（`script:`）。
 - **交付物**：JavaScript 引擎集成、API 绑定、脚本调度、模块叠加引擎。
 - **验收标准**：脚本样本集（覆盖七种类型与主要 API）运行结果与预期一致；模块样本叠加后的有效配置与快照一致；`{{{参数}}}` 与 `%APPEND%` / `%INSERT%` 用例通过；超时与并发限制生效。
+- **状态（2026-11-13）**：M1（模块）做完了，M1a（读与叠加）与 M1b（管理）两份计划的任务都做完了（设计 [`docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`](superpowers/specs/2026-11-12-phase5-m1-modules-design.md)，计划 [`docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`](superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md) 与 [`docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`](superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md)）：M1a 的提交是 `44511a0` ～ `1c20445`，M1b 的从 `601c884` 到 M1b 的收尾（任务 5 的文档提交）。交付物里的「模块叠加引擎」有了：本地与 URL 安装的 `.sgmodule` 按名字逐个叠到 Profile 上，参数值存在数据目录的 `modules.json` 里，`rurge check --effective` 打印叠加之后的配置；验收标准里的「模块样本叠加后的有效配置与快照一致」与 `{{{参数}}}`、`%APPEND%` / `%INSERT%` 的用例有了（`tests/modules/` 的十二个例子），超时与并发限制、脚本样本集与其余各条还没有开始（M2 起等所有者回答总设计 Q1：rquickjs 的三个包要从 crates.io 下载）。**验收没有做**：M1 的提交都在本地、CI 没有见过（远端 `main` 停在 `74b13bd`），门禁 95 / 5606 / 0 / 33 是一台 Windows 11 x86-64 开发机上的一次运行、不是 CI；`#[cfg(unix)]` 的文件权限本机编译不到；手工验收一项也没有做（[`docs/acceptance/phase5-manual.md`](acceptance/phase5-manual.md) 十二项）。细节与交接在 [`docs/status.md`](status.md) 的阶段 5 / M1 一节。
 
 ### 阶段 6：API、Dashboard 与工具
 
