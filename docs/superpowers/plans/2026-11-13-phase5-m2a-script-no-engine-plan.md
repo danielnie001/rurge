@@ -251,13 +251,14 @@ pub fn name_of_path(script_path: &str) -> Option<String>;
   http-request ^http://x\.test/\?a=b argument=S3CR3T-e,script-path=e.js
   cron "0 9 * * *" argument="S3CR3T-f,x",script-path=f.js
   ```
-  断言：`leaks(&redact_profile(&text))` 是空的；行数不变；`a.js` ～ `f.js` 六个名字都还在（脱敏只遮 `argument` 的值，不多遮）；第 1、2、3、5 行与开工时 `redact_profile` 的结果逐字节相同（只有第 4、6 行变，P3 ④）。
+  之后另有一段 `[Proxy]`，一行 `event proxy hk = http, 127.0.0.1, 80, user, S3CR3T-p`（它照旧形式也读得通，P3 ④）。
+  断言：`leaks(&redact_profile(&text))` 是空的；行数不变；`a.js` ～ `f.js` 六个名字都还在（脱敏只遮 `argument` 的值，不多遮）；`[Script]` 的第 1、2、3、5 行与开工时 `redact_profile` 的结果逐字节相同（只有第 4、6 行变，P3 ④）；`[Proxy]` 那一行不漏（`S3CR3T-p` 不在，已含在 `leaks` 里；它开工时就不漏，挡的是只照旧形式脱敏的改法，不要求与开工时逐字节相同）。
   - 照代码读，开工时漏的是第 4、6 行（P3 ④ 说为什么）：用例先红在这两行上。照代码读错了、六行都已经遮住：不改 `redact.rs`，把实际结果记进修正记录（写"核对"），用例照样留着。
 
 **判据**：
 
 - 上面的三条用例绿；`redact.rs` 的现有用例不改一个字照旧绿（`cargo test -j 4 --workspace --lib -- redact::`），`secrets` 的其余用例照旧绿。
-- `redact.rs` 的改动只有 P3 ④ 那一处，经 `script::legacy_params_at` 找参数部分。
+- `redact.rs` 的改动只有 P3 ④ 那一处，经 `script::legacy_params_at` 找参数部分；旧形式脱敏之后再走一遍 `redact_entry`。
 - 门禁过，结果行数同基线，通过的数比基线多 3。
 
 **提交**：先是核对的 `docs:` 提交；之后 `feat(config): [Script] 一行的两种写法怎样分、旧形式的名字，脱敏照同一种分法`。
@@ -1029,7 +1030,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 
 ③ **`name_of_path`**（订正设计第 20 节第 2 条：设计第 3.3 节写"本机路径取文件名"，`Path::file_name` 在 Linux 与 macOS 上不认 `\`，同一行在三个平台上会得到不同的名字）：`script-path` 去掉首尾空白之后，以 `http://` 或 `https://`（ASCII 不分大小写）开头的，先截掉第一个 `?` 或 `#` 及其后，再取最后一个 `/` 之后的部分；别的取最后一个 `/` 或 `\` 之后的部分。取出来是空的 → `None`。不解百分号编码、不去扩展名（`a%20b.js` 的名字就是 `a%20b.js`）。
 
-④ **脱敏**：照代码读，开工时的 `redact_entry` 在第一个 `=` 处把一行切成"键"与"定义"。旧形式里参数部分以 `argument=` 开头时，第一个 `=` 就是 `argument=` 的那一个：`generic d argument=S3CR3T-d,script-path=d.js` 的"键"是 `generic d argument`、"定义"是 `S3CR3T-d,script-path=d.js`，定义的第一项是一个位置值，`redact_by_name` 在里面找不到名字，于是不遮；`cron "0 9 * * *" argument="S3CR3T-f,x",…` 同理（引号里的值）。参数部分以别的键开头的（用例的第 3 行）由 `redact_definition` 遮；值里带 `=` 的（第 5 行）由 `redact_by_name` 在 `b argument=…` 里找到名字遮。改法：`redact_core` 里、交给 `redact_entry` 之前，`script::legacy_params_at(core)` 有值时，这一行照旧形式脱敏——`core[..params_at]`（类型与值）原样，`core[params_at..]` 交给 `redact_definition`；别的行照旧。`redact.rs` 不另写一份旧形式的读法（`CLAUDE.md`「一行怎样拆成各项」）。这一改只会多遮：照旧形式读得通的行，参数部分本来就是 `key=value` 的列表。
+④ **脱敏**：照代码读，开工时的 `redact_entry` 在第一个 `=` 处把一行切成"键"与"定义"。旧形式里参数部分以 `argument=` 开头时，第一个 `=` 就是 `argument=` 的那一个：`generic d argument=S3CR3T-d,script-path=d.js` 的"键"是 `generic d argument`、"定义"是 `S3CR3T-d,script-path=d.js`，定义的第一项是一个位置值，`redact_by_name` 在里面找不到名字，于是不遮；`cron "0 9 * * *" argument="S3CR3T-f,x",…` 同理（引号里的值）。参数部分以别的键开头的（用例的第 3 行）由 `redact_definition` 遮；值里带 `=` 的（第 5 行）由 `redact_by_name` 在 `b argument=…` 里找到名字遮。改法：`redact_core` 里、交给 `redact_entry` 之前，`script::legacy_params_at(core)` 有值时，这一行先照旧形式脱敏一遍——`core[..params_at]`（类型与值）原样，`core[params_at..]` 交给 `redact_definition`——再把得到的整行照旧交给 `redact_entry`；别的行照旧。两种读法都走一遍，是因为 `redact.rs` 逐行读、不知道一行在哪一节：别的节里也有照旧形式读得通的行，例如 `[Proxy]` 里名字有三个词、头一个词是类型名的 `event proxy hk = http, 127.0.0.1, 80, user, S3CR3T-p`（旧形式的值是 `proxy`，余下 `hk = http, …` 的第一项有键）；只照旧形式脱敏，它位置上的口令就不再经 `redact_entry`。两种都走只会多遮（同 `redact_both_ways`）。`redact.rs` 不另写一份旧形式的读法（`CLAUDE.md`「一行怎样拆成各项」）。
 
 ### P4 cron（任务 1、4）
 
