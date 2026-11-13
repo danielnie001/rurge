@@ -18,6 +18,7 @@ use crate::spec::Secret;
 use crate::spec::reader::is_plain_name;
 use crate::text::Entry;
 use crate::value::{ParamMap, parse_bool, split_definition, split_fields, starts_with_ci};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -331,13 +332,17 @@ pub fn parse<'a>(
     diags: &mut Diagnostics,
 ) -> Vec<Script> {
     let mut scripts: Vec<Script> = Vec::new();
+    // The names that were kept. A set finds the second line of a name without
+    // a walk over every kept line: a module may bring many `[Script]` lines,
+    // and the walk would make a load quadratic in them.
+    let mut names: HashSet<String> = HashSet::new();
     for entry in entries {
         let Some(script) = read_script(entry, base_dir, diags) else {
             continue;
         };
         // step 9: a name is kept once, compared as written (design 3.3); a
         // line that was not kept took no name
-        if scripts.iter().any(|kept| kept.name == script.name) {
+        if !names.insert(script.name.clone()) {
             diags.push(
                 Diagnostic::warning(
                     codes::W_SCRIPT_DUPLICATE_NAME,
@@ -380,9 +385,9 @@ enum ScriptType {
 
 impl ScriptType {
     /// The type a word names, without regard to its case; `None` for a word
-    /// that names none of the seven.
+    /// that names none of the seven. The word is compared as given: a caller
+    /// that wants it trimmed trims it first.
     fn of(word: &str) -> Option<ScriptType> {
-        let word = word.trim();
         let index = SCRIPT_TYPES
             .iter()
             .position(|name| name.eq_ignore_ascii_case(word))?;
@@ -976,6 +981,15 @@ mod tests {
                 "HTTP-Request",
                 Some(r"^http://x\.test/"),
                 "script-path=x.js",
+            ),
+            // a white space other than a space or a tab is no blank (design
+            // 3.1): the first word is `generic` and a no-break space, no type
+            (
+                "generic\u{a0} n script-path=x.js",
+                Form::Modern,
+                "generic\u{a0} n script-path",
+                None,
+                "x.js",
             ),
             // the first `=` stands in the value, and the left half holds a
             // blank: the legacy form, not a name with a blank
