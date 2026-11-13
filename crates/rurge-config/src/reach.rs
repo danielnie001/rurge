@@ -96,6 +96,22 @@ impl Reach {
             }),
         }
     }
+
+    /// What is said when text of this reach names a local file as a script,
+    /// if it may not; the line is ignored (phase 5 M2 design 6.1).
+    pub(crate) fn script_refusal(self) -> Option<Refusal> {
+        match self {
+            Reach::Anywhere => None,
+            Reach::ManagedCopy => Some(Refusal {
+                message: "the downloaded copy of a managed profile cannot run a local script; the line is ignored",
+                hint: "give `script-path` a URL instead",
+            }),
+            Reach::Nowhere => Some(Refusal {
+                message: "a downloaded file cannot run a local script; the line is ignored",
+                hint: "write the line in the local profile to run a local script",
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -142,6 +158,28 @@ mod tests {
             Some(Refusal {
                 message: "a downloaded file cannot name a local file for Map Local; the line is ignored",
                 hint: "write the line in the local profile to map to a local file",
+            })
+        );
+    }
+
+    /// Only the user's own text runs a local script: the copy of a managed
+    /// profile and any other downloaded text do not, and say so in words of
+    /// their own (phase 5 M2 design 6.1).
+    #[test]
+    fn only_the_users_own_text_runs_a_local_script() {
+        assert_eq!(Reach::Anywhere.script_refusal(), None);
+        assert_eq!(
+            Reach::ManagedCopy.script_refusal(),
+            Some(Refusal {
+                message: "the downloaded copy of a managed profile cannot run a local script; the line is ignored",
+                hint: "give `script-path` a URL instead",
+            })
+        );
+        assert_eq!(
+            Reach::Nowhere.script_refusal(),
+            Some(Refusal {
+                message: "a downloaded file cannot run a local script; the line is ignored",
+                hint: "write the line in the local profile to run a local script",
             })
         );
     }

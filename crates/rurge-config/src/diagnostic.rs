@@ -325,6 +325,11 @@ pub mod codes {
     /// A `[Script]` line whose name an earlier line already took; the later
     /// one is ignored (phase 5 M2 design 3.3).
     pub const W_SCRIPT_DUPLICATE_NAME: &str = "W0051";
+    /// A local script a `[Script]` line names cannot be used: the file is not
+    /// there, it is not a file, it is larger than 16 MiB, it is not UTF-8 or
+    /// it cannot be read (phase 5 M2 design 6.1). The line is kept and has no
+    /// effect until the file can be used (phase 5 M2 design 12).
+    pub const W_SCRIPT_UNAVAILABLE: &str = "W0052";
     pub const I_LEGACY_MIGRATED: &str = "I0001";
     pub const I_LINE_DISABLED: &str = "I0002";
     /// GeoIP / ASN database file not present yet.
@@ -367,8 +372,9 @@ pub mod codes {
     /// name, an error the module brings, a module state or a directory that
     /// cannot be read — carries its own, and `W0045` because its two places, a
     /// key of `[MITM]` and a `FINAL` rule, want different fixes. `W0050` has
-    /// none either: each of its four places says what its line misses. The
-    /// other codes without one:
+    /// none either: each of its four places says what its line misses, and
+    /// `W0052` has none: each of its five says what to do about that cause of a
+    /// script that cannot be used. The other codes without one:
     ///
     /// - `E0009`: no place emits it any more.
     /// - `E0017`: the message is the shape to write, a different one at each
@@ -563,6 +569,7 @@ mod tests {
         codes::W_MODULE_NOT_APPLIED,
         codes::W_MODULE_LINE_REFUSED,
         codes::W_SCRIPT_LINE_REJECTED,
+        codes::W_SCRIPT_UNAVAILABLE,
     ];
 
     /// The codes without a hint; `codes::hint` says why beside its table.

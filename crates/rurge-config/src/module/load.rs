@@ -185,6 +185,13 @@ pub(crate) fn lay(
         })
         .collect();
 
+    // A local script's text is read once a load, here, after the last typing
+    // of the profile and before what is said of it is masked, so that a value
+    // a module substituted into a `script-path` is masked back (the phase 5 /
+    // M2a plan's P6 ①).
+    kept.config.script_texts =
+        crate::script::read_texts(&kept.config.scripts, &mut kept.diagnostics);
+
     // A profile with an error of its own applies no module, and says nothing
     // about them: what a load without modules says is what it says
     // (phase 5 M1 design 7.1).
@@ -1142,5 +1149,117 @@ mod tests {
             .iter()
             .any(|r| *r.span.file == dir.path().join("installed").join("installed.sgmodule"));
         assert!(!from_installed);
+    }
+
+    /// A local script of a module is read once a load, whatever number of
+    /// modules the load types the profile for, and what a module substituted
+    /// for an argument is masked back in what is said of it (the plan's P6 ①).
+    #[test]
+    fn a_local_script_is_said_once_with_its_argument_masked() {
+        let dir = tempdir().expect("a temporary directory");
+        write(
+            dir.path(),
+            "t.conf",
+            "[Script]\np = type=generic, script-path=gone.js\n[Rule]\nDOMAIN,profile.test,DIRECT\nFINAL,DIRECT\n",
+        );
+        write(
+            dir.path(),
+            "m.sgmodule",
+            "#!name=m\n#!arguments=dir:scripts\n[Script]\nx = type=generic, script-path={{{dir}}}/x.js\n",
+        );
+        // another module, so that the load types the profile three times
+        write(
+            dir.path(),
+            "n.sgmodule",
+            "#!name=n\n[Rule]\nDOMAIN,n.test,DIRECT\n",
+        );
+        let mut input = enabled("m");
+        input.settings.insert(
+            "n".to_string(),
+            ModuleSetting {
+                enabled: true,
+                arguments: Default::default(),
+            },
+        );
+        input
+            .settings
+            .get_mut("m")
+            .expect("m")
+            .arguments
+            .insert("dir".to_string(), "S3CR3T-dir".to_string());
+        let (_, loaded) = load_with(dir.path(), input);
+        let said: Vec<&str> = loaded
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == codes::W_SCRIPT_UNAVAILABLE)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said.contains(&"[Script] `p`: the script `gone.js` cannot be used: it does not exist; it has no effect until it can"),
+            "{said:?}"
+        );
+        assert!(
+            said.contains(&"[Script] `x`: the script `{{{dir}}}/x.js` cannot be used: it does not exist; it has no effect until it can"),
+            "{said:?}"
+        );
+        // the value of the argument is nowhere, and the line is kept
+        for one in loaded.diagnostics.iter() {
+            for shown in [one.to_string(), format!("{one:?}")] {
+                assert!(!shown.contains("S3CR3T"), "{shown}");
+            }
+        }
+        let names: Vec<&str> = loaded
+            .config
+            .scripts
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["x", "p"], "{names:?}");
+    }
+
+    /// An installed module is downloaded text: it names no local file, a
+    /// script's `script-path` among them, while a URL of the same module is
+    /// kept (phase 5 M2 design 6.1).
+    #[test]
+    fn an_installed_module_cannot_run_a_local_script() {
+        let dir = tempdir().expect("a temporary directory");
+        write(dir.path(), "t.conf", PROFILE);
+        let other = installed(
+            dir.path(),
+            "i.sgmodule",
+            "#!name=i\n[Script]\nl = type=generic, script-path=l.js\nu = type=generic, script-path=http://127.0.0.1:1/u.js\n[Rule]\nDOMAIN,installed.test,DIRECT\n",
+        );
+        let mut input = enabled("i");
+        input.installed.push(other);
+        let (_, loaded) = load_with(dir.path(), input);
+        let refused: Vec<_> = loaded
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == codes::W_REMOTE_LOCAL_ACCESS)
+            .collect();
+        assert_eq!(refused.len(), 1, "{:#?}", loaded.diagnostics);
+        assert_eq!(
+            refused[0].message,
+            "[Script] `l`: a downloaded file cannot run a local script; the line is ignored"
+        );
+        assert_eq!(
+            refused[0].hint,
+            Some("write the line in the local profile to run a local script")
+        );
+        let scripts = &loaded.config.scripts;
+        let names: Vec<&str> = scripts.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["u"], "{names:?}");
+        assert!(
+            matches!(
+                &scripts[0].source,
+                crate::script::ScriptSource::Remote { .. }
+            ),
+            "{:#?}",
+            scripts[0].source
+        );
+        // the module is laid as any other
+        assert!(loaded.config.modules[0].applied);
+        assert!(rules(&loaded).contains(&"DOMAIN,installed.test,DIRECT"));
     }
 }

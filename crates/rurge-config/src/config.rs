@@ -21,7 +21,7 @@ use crate::rewrite::{self, RewriteConfig};
 use crate::rule::{
     ParseCtx, PolicyRef, ResourceRef, Rule, RuleKind, SubRule, parse_rule, parse_subrule,
 };
-use crate::script::{self, Script};
+use crate::script::{self, Missing, Script, ScriptSource, ScriptText};
 use crate::span::Span;
 use crate::spec::{
     GroupSpec, NameKind, NotImplemented, PolicySpec, ProtoSpec, Remark, SpecEnv, SpecOutcome,
@@ -34,7 +34,7 @@ use crate::value::{split_definition, split_list};
 use crate::wireguard::{WireGuardSection, parse_section};
 use base64::Engine as _;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -266,6 +266,10 @@ pub struct Config {
     /// `[Script]`: the lines that were kept, in the order of the section
     /// after the modules are laid (phase 5 M2 design 4).
     pub scripts: Vec<Script>,
+    /// The text of each local script, by the path it was read from: read once
+    /// a load, after the profile is typed with its modules (the phase 5 / M2a
+    /// plan's P6 ①). A URL script's text is the resource manager's.
+    pub script_texts: BTreeMap<PathBuf, Result<ScriptText, Missing>>,
     pub deferred: DeferredSections,
     /// The `#!MANAGED-CONFIG` line of the text in effect: none when it is a
     /// downloaded copy that carries no line.
@@ -428,11 +432,11 @@ impl Config {
             .position(|r| matches!(r.kind, RuleKind::Final))
     }
 
-    /// Every URL the profile in effect names for a set or for `[Map Local]`
-    /// data, with the span of the line that names it (phase 5 M1 design 13),
-    /// in this order: `[Rule]` (a set inside `AND`, `OR` or `NOT` by the
-    /// rule's span), `[Host]`, the inline rule sets (by the section's span),
-    /// `[Map Local]`.
+    /// Every URL the profile in effect names for a set, for `[Map Local]`
+    /// data or for a script, with the span of the line that names it (phase 5
+    /// M1 design 13, phase 5 M2 design 6.3), in this order: `[Rule]` (a set
+    /// inside `AND`, `OR` or `NOT` by the rule's span), `[Host]`, the inline
+    /// rule sets (by the section's span), `[Map Local]`, `[Script]`.
     pub fn url_uses(&self) -> Vec<(&str, &Span)> {
         let mut uses: Vec<SetUse<'_>> = Vec::new();
         for rule in &self.rules {
@@ -466,6 +470,16 @@ impl Config {
                 .filter_map(|line| match &line.data {
                     rewrite::MapData::Url(url) => Some((url.as_str(), &line.span)),
                     _ => None,
+                }),
+        );
+        // and a script by a URL is a resource too, after the data of
+        // `[Map Local]` (phase 5 M2 design 6.3)
+        named.extend(
+            self.scripts
+                .iter()
+                .filter_map(|script| match &script.source {
+                    ScriptSource::Remote { url, .. } => Some((url.as_str(), &script.span)),
+                    ScriptSource::Local { .. } => None,
                 }),
         );
         named
@@ -639,7 +653,15 @@ fn finish(
     }
     requirement::apply(&mut profile, &opts.environment, &mut diags);
     let mut loaded = match &opts.modules {
-        None => from_profile(profile, &base_dir, opts, remote),
+        None => {
+            // A script's text is read once, after the profile is typed: a load
+            // with modules types it once for each module it lays over it
+            // (the phase 5 / M2a plan's P6 ①).
+            let mut loaded = from_profile(profile, &base_dir, opts, remote);
+            loaded.config.script_texts =
+                script::read_texts(&loaded.config.scripts, &mut loaded.diagnostics);
+            loaded
+        }
         Some(source) => crate::module::load::lay(profile, source.as_ref(), &base_dir, opts, remote),
     };
     let mut said = additions.diagnostics;
@@ -1156,6 +1178,7 @@ pub fn from_profile(
         ip_rewrite,
         rewrite,
         scripts,
+        script_texts: BTreeMap::new(),
         deferred,
         managed,
         unknown_sections,
@@ -5922,6 +5945,13 @@ C = external, exec=/bin/c, local-port=1082, addresses=10.0.0.1\n\
     const MAP_LOCAL_IN_DOWNLOADED: &str = "[Map Local]: a downloaded file cannot name a local file for Map Local; the line is ignored";
     const MAP_LOCAL_IN_DOWNLOADED_HINT: &str =
         "write the line in the local profile to map to a local file";
+    const SCRIPT_IN_DOWNLOADED: &str =
+        "a downloaded file cannot run a local script; the line is ignored";
+    const SCRIPT_IN_DOWNLOADED_HINT: &str =
+        "write the line in the local profile to run a local script";
+    const SCRIPT_IN_COPY: &str =
+        "the downloaded copy of a managed profile cannot run a local script; the line is ignored";
+    const SCRIPT_IN_COPY_HINT: &str = "give `script-path` a URL instead";
     const INCLUDE_IN_COPY: &str =
         "the downloaded copy of a managed profile cannot include a local file; the line is ignored";
     const INCLUDE_IN_COPY_HINT: &str = "to include a local file, load a profile without `#!MANAGED-CONFIG` that takes the downloaded parts in by `#!include`";
@@ -6024,6 +6054,85 @@ C = external, exec=/bin/c, local-port=1082, addresses=10.0.0.1\n\
             rewrite::MapData::Url(Url::parse("https://example.com/data.json").unwrap())
         );
         assert_no_path_is_shown(&l);
+    }
+
+    /// Only the user's own text runs a local script: a remote include and the
+    /// downloaded copy of a managed profile name URLs instead, and a line that
+    /// names a local file is dropped with `W0033` before it takes a name. A URL
+    /// in the same text stays (phase 5 M2 design 6.1).
+    #[test]
+    fn local_scripts_in_downloaded_text_are_refused() {
+        let link = "https://example.com/scripts.conf";
+        let remote = format!(
+            "[Script]\ninc = type=generic, script-path={PATH_MARK}.js\n\
+inc-url = type=generic, script-path=https://example.com/i.js\n"
+        );
+        let fake = Arc::new(Fake::new().text(link, &remote));
+        let dir = tempfile::tempdir().unwrap();
+        let l = load_with_remote(
+            dir.path(),
+            &format!("[Script]\n#!include {link}\n[Rule]\nFINAL,DIRECT\n"),
+            &fake,
+        );
+        assert_eq!(
+            refusals(&l),
+            refused(
+                "1.conf",
+                &[2],
+                &format!("[Script] `inc`: {SCRIPT_IN_DOWNLOADED}"),
+                SCRIPT_IN_DOWNLOADED_HINT
+            )
+        );
+        let names: Vec<&str> = l.config.scripts.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["inc-url"], "{:#?}", l.config.scripts);
+        assert_no_path_is_shown(&l);
+
+        // the copy of a managed profile says its own words
+        let copy = format!(
+            "{}\n[Script]\ncopy = type=generic, script-path={PATH_MARK}-copy.js\n\
+copy-url = type=generic, script-path=https://example.com/c.js\n",
+            managed_line(MANAGED, 3600, false)
+        );
+        let l = load_copy(dir.path(), &copy);
+        assert_eq!(
+            refusals(&l),
+            refused(
+                "1.conf",
+                &[3],
+                &format!("[Script] `copy`: {SCRIPT_IN_COPY}"),
+                SCRIPT_IN_COPY_HINT
+            )
+        );
+        let names: Vec<&str> = l.config.scripts.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["copy-url"], "{:#?}", l.config.scripts);
+        assert_no_path_is_shown(&l);
+    }
+
+    /// A script's text is read once a load, after the profile is typed with its
+    /// modules: `from_profile` types the text and reads no file, and the load
+    /// that goes through it reads each local script (the plan's P6 ①).
+    #[test]
+    fn from_profile_reads_no_script() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.js"), "// a test script\n").unwrap();
+        let text = "[Script]\nA = type=generic, script-path=a.js\n[Rule]\nFINAL,DIRECT\n";
+        let main = dir.path().join("t.conf");
+        let (profile, _) = parse_str(text, Arc::from(main.as_path()), Origin::Main);
+        let typed = from_profile(profile, dir.path(), &LoadOptions::for_tests(), Vec::new());
+        assert_eq!(typed.config.scripts.len(), 1);
+        assert!(typed.config.script_texts.is_empty());
+        assert!(
+            !typed
+                .diagnostics
+                .iter()
+                .any(|d| d.code == codes::W_SCRIPT_UNAVAILABLE),
+            "{:#?}",
+            typed.diagnostics
+        );
+        // the load of the same text reads it
+        let loaded = from_text(text, &main, &LoadOptions::for_tests());
+        let read = &loaded.config.script_texts[&dir.path().join("a.js")];
+        assert_eq!(read.as_ref().expect("a.js").as_str(), "// a test script\n");
     }
 
     /// A downloaded text cannot name a local file as a set: a `[Rule]` line
@@ -6757,11 +6866,11 @@ DOMAIN-SET,../{PATH_MARK}-up.list,DIRECT\nRULE-SET,https://example.com/e.list,DI
         assert_eq!(l.config.group_specs[0].members, ["A", "B"]);
     }
 
-    /// The URLs the profile names for a set or for `[Map Local]` data, in the
-    /// order `Config::url_uses` says (phase 5 M1 design 13), each with the
-    /// line that names it: a set inside `AND` stands on its rule's line and a
-    /// set of an inline rule set on its section's header. A local file is no
-    /// URL and is not there.
+    /// The URLs the profile names for a set, for `[Map Local]` data or for a
+    /// script, in the order `Config::url_uses` says (phase 5 M1 design 13,
+    /// phase 5 M2 design 6.3), each with the line that names it: a set inside
+    /// `AND` stands on its rule's line and a set of an inline rule set on its
+    /// section's header. A local file is no URL and is not there.
     #[test]
     fn url_uses_follows_the_order_of_design_13() {
         let l = load_text(
@@ -6775,7 +6884,9 @@ DOMAIN-SET:https://sets.example/host-domains.txt = 1.2.3.4\n\
 [Ruleset inner]\n\
 RULE-SET,https://sets.example/inline.list\n\
 [Map Local]\n\
-^http://m\\.test/x data=\"https://sets.example/data.json\"\n",
+^http://m\\.test/x data=\"https://sets.example/data.json\"\n\
+[Script]\n\
+s = type=generic, script-path=https://sets.example/s.js\n",
         );
         assert!(
             !l.diagnostics.has_errors(),
@@ -6796,6 +6907,7 @@ RULE-SET,https://sets.example/inline.list\n\
                 ("https://sets.example/host-domains.txt", 7),
                 ("https://sets.example/inline.list", 8),
                 ("https://sets.example/data.json", 11),
+                ("https://sets.example/s.js", 13),
             ]
         );
     }

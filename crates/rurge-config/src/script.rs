@@ -18,9 +18,10 @@ use crate::spec::Secret;
 use crate::spec::reader::is_plain_name;
 use crate::text::Entry;
 use crate::value::{ParamMap, parse_bool, split_definition, split_fields, starts_with_ci};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
@@ -322,6 +323,142 @@ impl fmt::Debug for ScriptSource {
                 .finish(),
         }
     }
+}
+
+/// The most a script may be, as it is stored (phase 5 M2 design 6.1).
+pub const SCRIPT_MAX: u64 = 16 * 1024 * 1024;
+
+/// The text of a script as rurge hands it on: `Debug` shows only its length
+/// (`ScriptText(<n> bytes)`), since a script may hold a token (phase 5 M2
+/// design 13).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScriptText(Arc<str>);
+
+impl ScriptText {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ScriptText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ScriptText({} bytes)", self.0.len())
+    }
+}
+
+/// Why a script cannot be used (phase 5 M2 design 6.1, the plan's P6 ③).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Missing {
+    NotFound,
+    NotAFile,
+    TooLarge,
+    NotUtf8,
+    /// The system's description of the error; never anything of the file.
+    Unreadable(String),
+}
+
+impl Missing {
+    /// `{why}` of `W0052`, and what a download that fails the check says.
+    pub fn why(&self) -> String {
+        match self {
+            Missing::NotFound => "it does not exist".to_string(),
+            Missing::NotAFile => "it is not a file".to_string(),
+            Missing::TooLarge => "it is larger than 16 MiB".to_string(),
+            Missing::NotUtf8 => "it is not UTF-8".to_string(),
+            Missing::Unreadable(reason) => reason.clone(),
+        }
+    }
+
+    /// The hint of `W0052` for it.
+    pub fn hint(&self) -> &'static str {
+        match self {
+            Missing::NotFound => "a relative path starts at the folder of the profile",
+            Missing::NotAFile => "point `script-path` at a file",
+            Missing::TooLarge => "a script may be at most 16 MiB",
+            Missing::NotUtf8 => "save the script as UTF-8",
+            Missing::Unreadable(_) => "check that rurge may read the file",
+        }
+    }
+}
+
+/// What `bytes` are as a script: at most `SCRIPT_MAX` as stored, one BOM at
+/// the start taken off, strict UTF-8. The one reading of a script's bytes:
+/// the local file at load time and the check of a download both ask it.
+pub fn script_text(bytes: &[u8]) -> Result<ScriptText, Missing> {
+    // the limit counts the bytes as they are stored: a BOM is one of them
+    if bytes.len() as u64 > SCRIPT_MAX {
+        return Err(Missing::TooLarge);
+    }
+    // one BOM at the start is what an editor leaves there: it is not text
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes).map_err(|_| Missing::NotUtf8)?;
+    Ok(ScriptText(Arc::from(text)))
+}
+
+/// The check the resource manager runs on a downloaded script (phase 5 M2
+/// design 6.2); `Err` is `Missing::why()`.
+pub fn check_text(bytes: &[u8]) -> Result<(), String> {
+    script_text(bytes)
+        .map(|_| ())
+        .map_err(|missing| missing.why())
+}
+
+/// Reads each local script of `scripts` once (the plan's P6 ① and ②): by the
+/// path it is read from; every line whose script cannot be used gets a
+/// `W0052`.
+pub(crate) fn read_texts(
+    scripts: &[Script],
+    diags: &mut Diagnostics,
+) -> BTreeMap<PathBuf, Result<ScriptText, Missing>> {
+    let mut texts: BTreeMap<PathBuf, Result<ScriptText, Missing>> = BTreeMap::new();
+    for script in scripts {
+        // a URL script's text is the resource manager's
+        let ScriptSource::Local { written, path } = &script.source else {
+            continue;
+        };
+        // one reading a file, whatever number of lines name it
+        texts
+            .entry(path.clone())
+            .or_insert_with(|| read_local(path));
+        let Some(Err(missing)) = texts.get(path) else {
+            continue;
+        };
+        // the path as this line writes it, not the one it resolves to: the same
+        // message on every machine, and the hint says where a relative path
+        // starts (design 6.1)
+        diags.push(
+            Diagnostic::warning(
+                codes::W_SCRIPT_UNAVAILABLE,
+                UNAVAILABLE
+                    .replace("{name}", &script.name)
+                    .replace("{path}", written)
+                    .replace("{why}", &missing.why()),
+            )
+            .at(script.span.clone())
+            .with_hint(missing.hint()),
+        );
+    }
+    texts
+}
+
+/// Reads one local script (the plan's P6 ②): a file that is not one is
+/// `NotAFile` — reading a directory gives a different error on each platform
+/// — and a file too large is not read at all.
+fn read_local(path: &Path) -> Result<ScriptText, Missing> {
+    let read_error = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound => Missing::NotFound,
+        _ => Missing::Unreadable(error.to_string()),
+    };
+    let metadata = std::fs::metadata(path).map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(Missing::NotAFile);
+    }
+    if metadata.len() > SCRIPT_MAX {
+        return Err(Missing::TooLarge);
+    }
+    let bytes = std::fs::read(path).map_err(read_error)?;
+    // a file that grew between the two steps is too large as well
+    script_text(&bytes)
 }
 
 /// Reads the section's active lines in order, the way `parse_map_local` does;
@@ -724,6 +861,23 @@ fn read_script(entry: &Entry, base_dir: &Path, diags: &mut Diagnostics) -> Optio
             path: resolve_path(script_path, base_dir),
         },
     };
+    // A local path is only the user's own text's to name (design 6.1): the
+    // line is dropped here, after the parameters are read (the step 8 of the
+    // plan's P5 ①) and before it takes a name (the step 9 below, in `parse`).
+    // A URL is downloaded text like any other, whatever this text is.
+    if matches!(source, ScriptSource::Local { .. })
+        && let Some(refusal) = entry.origin.reach().script_refusal()
+    {
+        diags.push(
+            Diagnostic::warning(
+                codes::W_REMOTE_LOCAL_ACCESS,
+                format!("[Script] `{name}`: {}", refusal.message),
+            )
+            .at(entry.span.clone())
+            .with_hint(refusal.hint),
+        );
+        return None;
+    }
     let kind = match script_type {
         ScriptType::HttpRequest => ScriptKind::HttpRequest(HttpScript {
             pattern: pattern?,
@@ -850,7 +1004,7 @@ fn resolve_path(written: &str, base_dir: &Path) -> PathBuf {
     }
 }
 
-/// The messages of `[Script]` (the phase 5 / M2a plan's S1 to S11, word for
+/// The messages of `[Script]` (the phase 5 / M2a plan's S1 to S12, word for
 /// word). `{…}` is filled in, and nothing of a value ever is.
 const NO_NAME: &str = "[Script]: the line has no script name; the line is ignored";
 const NO_PATH: &str = "[Script] `{name}`: `script-path` is required; the line is ignored";
@@ -867,6 +1021,8 @@ const NOT_APPLICABLE: &str =
 const NOT_APPLICABLE_LOCAL: &str =
     "[Script] `{name}`: `script-update-interval` does not apply to a local script; ignored";
 const FREQUENT: &str = "[Script] `{name}`: `cronexp` fires more than 10 times an hour";
+const UNAVAILABLE: &str =
+    "[Script] `{name}`: the script `{path}` cannot be used: {why}; it has no effect until it can";
 
 /// What `{reason}` says when a value cannot be read (the plan's V1 to V7).
 const NOT_A_URL: &str = "not a URL rurge can download";
@@ -908,10 +1064,25 @@ mod tests {
     /// Every diagnostic of a load as one line: its severity, its code, its
     /// hint, the line of the profile it is at, and the whole message. A test
     /// compares the lines of a load with the ones it expects, in order.
+    ///
+    /// What says that a script's file cannot be used is left out: a load here
+    /// runs against `/profiles`, where none of the scripts a test names is, and
+    /// what these tests are about is what the section itself says about a line.
+    /// `unavailable` reads those.
     fn said(loaded: &Loaded) -> Vec<String> {
+        lines(loaded, |code| code != codes::W_SCRIPT_UNAVAILABLE)
+    }
+
+    /// The lines `said` writes for the scripts whose file cannot be used.
+    fn unavailable(loaded: &Loaded) -> Vec<String> {
+        lines(loaded, |code| code == codes::W_SCRIPT_UNAVAILABLE)
+    }
+
+    fn lines(loaded: &Loaded, keep: impl Fn(&str) -> bool) -> Vec<String> {
         loaded
             .diagnostics
             .iter()
+            .filter(|d| keep(d.code))
             .map(|d| {
                 format!(
                     "{} {} hint={:?} line={:?}: {}",
@@ -1617,5 +1788,190 @@ Three = type=dns, script-path=3.js\n\
             "{:#?}",
             loaded.diagnostics
         );
+    }
+
+    /// The bytes of a script are read one way, whether they come from a file at
+    /// load time or from a download (the plan's P6 ②): the limit counts the
+    /// bytes as they are stored, one BOM at the start comes off, the rest is
+    /// strict UTF-8. Each reason a script cannot be used says what to do about
+    /// it, and a script's `Debug` shows its length only.
+    #[test]
+    fn script_bytes_are_read_one_way() {
+        let read = script_text(b"\xEF\xBB\xBF// a test script\n").expect("a script");
+        assert_eq!(read.as_str(), "// a test script\n");
+        // one BOM comes off, and the second one stays: it is part of the text
+        let twice = script_text(b"\xEF\xBB\xBF\xEF\xBB\xBF// a test script\n").expect("a script");
+        assert_eq!(twice.as_str(), "\u{FEFF}// a test script\n");
+        // UTF-16 is not UTF-8
+        assert_eq!(
+            script_text(&[0xFF, 0xFE, b'a', 0x00]),
+            Err(Missing::NotUtf8)
+        );
+        // the limit is that of the bytes as they are stored
+        let mut at_limit = vec![b'a'; SCRIPT_MAX as usize];
+        assert!(script_text(&at_limit).is_ok());
+        at_limit.push(b'a');
+        assert_eq!(script_text(&at_limit), Err(Missing::TooLarge));
+        // a BOM counts against the limit too
+        let mut with_bom = vec![b'a'; SCRIPT_MAX as usize - 3];
+        with_bom.splice(0..0, [0xEF, 0xBB, 0xBF]);
+        assert!(script_text(&with_bom).is_ok(), "a BOM at the limit");
+        with_bom.push(b'a');
+        assert_eq!(script_text(&with_bom), Err(Missing::TooLarge));
+        // the check of a download says the same, as its reason
+        assert_eq!(
+            check_text(&[0xFF, 0xFE, b'a', 0x00]),
+            Err("it is not UTF-8".to_string())
+        );
+        assert_eq!(
+            check_text(&at_limit),
+            Err("it is larger than 16 MiB".to_string())
+        );
+        assert_eq!(check_text(b"// a test script\n"), Ok(()));
+        // the five reasons and the five hints (`W0052`, the plan's W1 to W5
+        // and H7 to H11)
+        assert_eq!(Missing::NotFound.why(), "it does not exist");
+        assert_eq!(Missing::NotAFile.why(), "it is not a file");
+        assert_eq!(Missing::TooLarge.why(), "it is larger than 16 MiB");
+        assert_eq!(Missing::NotUtf8.why(), "it is not UTF-8");
+        assert_eq!(Missing::Unreadable("x".to_string()).why(), "x");
+        assert_eq!(
+            Missing::NotFound.hint(),
+            "a relative path starts at the folder of the profile"
+        );
+        assert_eq!(Missing::NotAFile.hint(), "point `script-path` at a file");
+        assert_eq!(Missing::TooLarge.hint(), "a script may be at most 16 MiB");
+        assert_eq!(Missing::NotUtf8.hint(), "save the script as UTF-8");
+        assert_eq!(
+            Missing::Unreadable("x".to_string()).hint(),
+            "check that rurge may read the file"
+        );
+        // a script may hold a token: its `Debug` is its length alone
+        assert_eq!(format!("{read:?}"), "ScriptText(17 bytes)");
+    }
+
+    /// A local script is read as the load types the profile, by the path the
+    /// line resolves to: a relative path starts at the folder of the profile,
+    /// and two lines that name one file share one reading (the plan's P6 ①).
+    #[test]
+    fn a_local_script_is_read_at_load_time() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.js"), b"\xEF\xBB\xBF// a test script\n").unwrap();
+        std::fs::write(dir.path().join("sub").join("b.js"), "// b\n").unwrap();
+        let absolute = dir.path().join("c.js");
+        std::fs::write(&absolute, "// c\n").unwrap();
+        let loaded = from_text(
+            &format!(
+                "[Script]\n\
+One = type=generic, script-path=a.js\n\
+Two = type=generic, script-path=a.js\n\
+Three = type=generic, script-path=sub/b.js\n\
+Four = type=generic, script-path={}\n\
+[Rule]\nFINAL,DIRECT\n",
+                absolute.display()
+            ),
+            &dir.path().join("t.conf"),
+            &LoadOptions::for_tests(),
+        );
+        // every file can be used, so nothing is said
+        assert!(said(&loaded).is_empty(), "{:#?}", loaded.diagnostics);
+        assert!(unavailable(&loaded).is_empty(), "{:#?}", loaded.diagnostics);
+        assert_eq!(loaded.config.scripts.len(), 4);
+        let texts = &loaded.config.script_texts;
+        let mut keys: Vec<&Path> = texts.keys().map(PathBuf::as_path).collect();
+        keys.sort();
+        let mut expected = [
+            dir.path().join("a.js"),
+            dir.path().join("c.js"),
+            dir.path().join("sub").join("b.js"),
+        ];
+        expected.sort();
+        assert_eq!(
+            keys,
+            expected.iter().map(PathBuf::as_path).collect::<Vec<_>>()
+        );
+        assert_eq!(texts.len(), 3);
+        // a BOM comes off, and the file is read once whatever the lines say
+        let a = texts[&dir.path().join("a.js")].as_ref().expect("a.js");
+        assert_eq!(a.as_str(), "// a test script\n");
+        let b = texts[&dir.path().join("sub").join("b.js")]
+            .as_ref()
+            .expect("b.js");
+        assert_eq!(b.as_str(), "// b\n");
+        let c = texts[&dir.path().join("c.js")].as_ref().expect("c.js");
+        assert_eq!(c.as_str(), "// c\n");
+    }
+
+    /// Every local script that cannot be used is said once, with the name of
+    /// its line, the `script-path` as that line writes it (not the path it
+    /// resolves to) and what is wrong with the file; the lines are kept all the
+    /// same (design 6.1).
+    #[test]
+    fn a_local_script_that_cannot_be_used_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d.js")).unwrap();
+        std::fs::write(dir.path().join("u16.js"), [0xFF, 0xFE, b'a', 0x00]).unwrap();
+        std::fs::write(
+            dir.path().join("big.js"),
+            vec![b'a'; SCRIPT_MAX as usize + 1],
+        )
+        .unwrap();
+        let loaded = from_text(
+            "[Script]\n\
+missing = type=generic, script-path=missing.js\n\
+dir = type=generic, script-path=d.js\n\
+u16 = type=generic, script-path=u16.js\n\
+big = type=generic, script-path=big.js\n\
+[Rule]\nFINAL,DIRECT\n",
+            &dir.path().join("t.conf"),
+            &LoadOptions::for_tests(),
+        );
+        assert_eq!(
+            unavailable(&loaded),
+            [
+                told(
+                    "warning",
+                    codes::W_SCRIPT_UNAVAILABLE,
+                    Some("a relative path starts at the folder of the profile"),
+                    2,
+                    "[Script] `missing`: the script `missing.js` cannot be used: it does not exist; it has no effect until it can",
+                ),
+                told(
+                    "warning",
+                    codes::W_SCRIPT_UNAVAILABLE,
+                    Some("point `script-path` at a file"),
+                    3,
+                    "[Script] `dir`: the script `d.js` cannot be used: it is not a file; it has no effect until it can",
+                ),
+                told(
+                    "warning",
+                    codes::W_SCRIPT_UNAVAILABLE,
+                    Some("save the script as UTF-8"),
+                    4,
+                    "[Script] `u16`: the script `u16.js` cannot be used: it is not UTF-8; it has no effect until it can",
+                ),
+                told(
+                    "warning",
+                    codes::W_SCRIPT_UNAVAILABLE,
+                    Some("a script may be at most 16 MiB"),
+                    5,
+                    "[Script] `big`: the script `big.js` cannot be used: it is larger than 16 MiB; it has no effect until it can",
+                ),
+            ]
+        );
+        // every line is kept, as design 6.1 has it: a missing script is one
+        // `GET /v1/scripting` lists as unavailable
+        assert_eq!(loaded.config.scripts.len(), 4);
+        let texts = &loaded.config.script_texts;
+        assert_eq!(texts.len(), 4);
+        for (name, missing) in [
+            ("missing.js", Missing::NotFound),
+            ("d.js", Missing::NotAFile),
+            ("u16.js", Missing::NotUtf8),
+            ("big.js", Missing::TooLarge),
+        ] {
+            assert_eq!(texts[&dir.path().join(name)], Err(missing), "{name}");
+        }
     }
 }

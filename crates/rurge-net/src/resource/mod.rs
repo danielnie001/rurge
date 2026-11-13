@@ -61,6 +61,8 @@ pub enum ResourceKind {
     Include,
     /// The data of a `[Map Local]` line that names a URL (phase 4 M3 design 10.3).
     MapLocal,
+    /// A script a `[Script]` line names by a URL (phase 5 M2 design 6.2).
+    Script,
     /// What the system keeps and rurge only watches: the hosts file.
     System,
 }

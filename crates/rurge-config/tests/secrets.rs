@@ -1779,3 +1779,51 @@ FINAL,DIRECT
             .any(|d| d.code == rurge_config::codes::W_INVALID_VALUE)
     );
 }
+
+/// A script's URL is a credential: it often carries a token in its query. A
+/// `Debug` and a diagnostic show no more of it than its origin, and a URL that
+/// cannot be read is said without it (design 13, review point 1).
+#[test]
+fn a_script_url_shows_only_its_origin() {
+    let text = format!(
+        "[Script]
+t = type=generic, script-path=https://user:{MARKER}-pw@h.test/s.js?token={MARKER}-q
+v = type=generic, script-path=https://exa mple.test/{MARKER}-v.js
+[Rule]
+FINAL,DIRECT
+"
+    );
+    let loaded = load(&text);
+    assert_eq!(
+        leaks(&format!("{:#?}", loaded.config)),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        leaks(&format!("{:#?}", loaded.diagnostics)),
+        Vec::<String>::new()
+    );
+    // the URL is there as its origin, which names the server and nothing of
+    // what the line made of it
+    let script = loaded
+        .config
+        .scripts
+        .iter()
+        .find(|script| script.name == "t")
+        .expect("t is kept");
+    let shown = format!("{script:#?}");
+    assert!(shown.contains("https://h.test/…"), "{shown}");
+    assert!(!shown.contains(MARKER), "{shown}");
+    // the second line's URL cannot be read: one `W0012`, and the URL is not in
+    // its message either
+    let invalid: Vec<&str> = loaded
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == rurge_config::codes::W_INVALID_VALUE)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        invalid,
+        ["[Script] `v`: invalid `script-path`: not a URL rurge can download; the line is ignored"]
+    );
+    assert_eq!(loaded.config.scripts.len(), 1);
+}

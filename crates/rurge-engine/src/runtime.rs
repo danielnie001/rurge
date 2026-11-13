@@ -11,11 +11,12 @@ use rurge_http::mitm::{Authority, Mitm};
 use rurge_http::rewrite::UrlData;
 use rurge_net::connector::SystemResolve;
 use rurge_net::resource::{
-    ResourceKind, ResourceManager, ResourceSource, ResourceSpec, resource_key,
+    ResourceHandle, ResourceKind, ResourceManager, ResourceSource, ResourceSpec, resource_key,
 };
 use rurge_policy::PolicyRegistry;
 use rurge_rules::{OutboundMode, RuleEngine};
 use rurge_tun::TunSettings;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio_util::task::AbortOnDropHandle;
@@ -70,6 +71,19 @@ pub struct Runtime {
     /// built. The switch of the engine and the policy a request took are
     /// asked elsewhere (`M3-D27`).
     pub(crate) rewrite: Option<Arc<Rewrite>>,
+    /// The URL scripts of this generation, by the script's name.
+    #[allow(dead_code)]
+    // read by GET /v1/scripting (the phase 5 / M2a plan's task 7)
+    pub(crate) remote_scripts: HashMap<String, RemoteScript>,
+}
+
+/// A URL script of a generation (phase 5 M2 design 6.2): how
+/// `GET /v1/scripting` calls it, and the resource its text comes from.
+#[allow(dead_code)]
+// read by GET /v1/scripting (the phase 5 / M2a plan's task 7)
+pub(crate) struct RemoteScript {
+    pub(crate) label: String,
+    pub(crate) handle: ResourceHandle,
 }
 
 impl Runtime {
@@ -178,6 +192,7 @@ impl Runtime {
         // profile is not needed after it
         let mitm = build_mitm(&config, &opts.shared).await;
         let rewrite = build_rewrite(&config, &opts.shared, &stack.resources).await;
+        let remote_scripts = register_scripts(&config, &stack.resources);
         Ok(Runtime {
             config: Arc::new(config),
             stack,
@@ -196,6 +211,7 @@ impl Runtime {
             dns_override,
             mitm,
             rewrite,
+            remote_scripts,
         })
     }
 
@@ -222,6 +238,42 @@ impl Runtime {
     pub fn dns_pipeline(&self) -> Option<&Arc<crate::dns_pipeline::PipelineConnector>> {
         self.dns_pipeline.as_ref()
     }
+}
+
+/// Registers the resource of each URL script (design 6.2): after the stack is
+/// built, so that the first downloads of the stack are not waited for these.
+fn register_scripts(config: &Config, resources: &ResourceManager) -> HashMap<String, RemoteScript> {
+    let mut scripts: HashMap<String, RemoteScript> = HashMap::new();
+    for script in &config.scripts {
+        let rurge_config::ScriptSource::Remote {
+            url,
+            update_interval,
+        } = &script.source
+        else {
+            // a local script is read at load time, not downloaded
+            continue;
+        };
+        let spec = ResourceSpec {
+            source: ResourceSource::Url(url.clone()),
+            update_interval: Some(*update_interval),
+            kind: ResourceKind::Script,
+        };
+        // The URL is a credential: neither the log line nor a label says more
+        // of it than `rurge_config::remote::origin`.
+        let key = resource_key(&spec.source);
+        let label = format!(
+            "script {} ({})",
+            key.get(..8).unwrap_or(&key),
+            rurge_config::remote::origin(url)
+        );
+        // the text of a script is read one way, whether it comes from a file
+        // at load time or from a download (the plan's P6 ②)
+        let check: rurge_net::resource::Check =
+            Arc::new(|bytes: &[u8]| rurge_config::script::check_text(bytes));
+        let handle = resources.get_checked(&spec, &label, check);
+        scripts.insert(script.name.clone(), RemoteScript { label, handle });
+    }
+    scripts
 }
 
 /// This generation's MITM (phase 4 M2 design 5.4, the phase 4 / M2a plan's

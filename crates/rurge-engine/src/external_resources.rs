@@ -39,8 +39,8 @@ const DID_NOT_FINISH: &str = "the update did not finish";
 pub struct ExternalResource {
     /// How it is called: `ResourceStatus::shown()`.
     pub path: String,
-    /// `ruleset`, `domainset`, `policy-group`, `geoip`, `profile`, `include` or
-    /// `data`.
+    /// `ruleset`, `domainset`, `policy-group`, `geoip`, `profile`, `include`,
+    /// `data` or `script`.
     pub kind: &'static str,
     pub key: String,
     pub local: bool,
@@ -99,6 +99,7 @@ fn type_name(kind: ResourceKind) -> Option<&'static str> {
         ResourceKind::Profile => Some("profile"),
         ResourceKind::Include => Some("include"),
         ResourceKind::MapLocal => Some("data"),
+        ResourceKind::Script => Some("script"),
         ResourceKind::System => None,
     }
 }
@@ -483,6 +484,7 @@ mod tests {
             ResourceKind::Profile,
             ResourceKind::Include,
             ResourceKind::MapLocal,
+            ResourceKind::Script,
             ResourceKind::System,
         ] {
             assert_eq!(set_kind(kind), None, "{kind:?}");

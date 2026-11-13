@@ -30,6 +30,10 @@ const INCLUDED: &str = "[Rule]\nDOMAIN,included.example,DIRECT\n";
 /// The rule set only the module of `generation_with_module` names.
 const MODULE_ONLY: &str = "DOMAIN,module.example\n";
 
+/// What the server has of the scripts of `generation_with_scripts`: a script
+/// as rurge reads one, which nothing runs (phase 5 / M2a).
+const SCRIPT: &str = "// a test script\n";
+
 /// What a captive portal or an error page answers.
 const HTML: &str =
     "<html><head><title>Sign in</title></head><body>Welcome to the Wi-Fi</body></html>";
@@ -251,6 +255,60 @@ async fn generation_with_module(w: &World, enabled: bool) -> Generation {
     }
 }
 
+/// A generation whose profile names two URL scripts and whose local module
+/// `m` names a third: the copy of one is no script at all, so it is a resource
+/// that failed its check (phase 5 M2 design 6.2).
+async fn generation_with_scripts(w: &World) -> Generation {
+    let dir = tempfile::tempdir().unwrap();
+    let seeded = seed_generation(w, dir.path());
+    w.server.set("/s.js", SCRIPT);
+    w.server.set("/m.js", SCRIPT);
+    w.server.set("/bad.js", vec![0xFF, 0xFE, b'a', 0x00]);
+    let (base, dns) = profile_text(w, "").await;
+    let text = format!(
+        "{base}[Script]\ns = type=generic, script-path={}?token={TOKEN}\n\
+bad = type=generic, script-path={}\n",
+        w.url("/s.js"),
+        w.url("/bad.js")
+    );
+    std::fs::write(
+        dir.path().join("m.sgmodule"),
+        format!(
+            "#!name=m\n[Script]\nm = type=generic, script-path={}\n",
+            w.url("/m.js")
+        ),
+    )
+    .unwrap();
+    let mut input = ModuleInput::default();
+    input.settings.insert(
+        "m".to_string(),
+        ModuleSetting {
+            enabled: true,
+            ..ModuleSetting::default()
+        },
+    );
+    let load = LoadOptions {
+        modules: Some(Arc::new(input)),
+        ..LoadOptions::for_tests()
+    };
+    let runtime = online_runtime_loading(
+        dir.path(),
+        &text,
+        &w.server,
+        EngineShared::default(),
+        &load,
+        watching(seeded.hosts.clone()),
+    )
+    .await;
+    Generation {
+        engine: Engine::new(runtime),
+        seeded,
+        text,
+        dir,
+        _dns: dns,
+    }
+}
+
 /// The text of the managed profile `/managed` as the server gives it.
 fn managed_copy(w: &World) -> String {
     w.managed_copy("/managed", "interval=3600")
@@ -450,6 +508,75 @@ async fn the_listing_names_each_kind_and_leaves_the_hosts_file_out() {
         .map(|resource| (resource.path.as_str(), resource.key.as_str()))
         .collect();
     assert!(names.windows(2).all(|pair| pair[0] <= pair[1]), "{names:?}");
+}
+
+/// A URL script is an external resource of the kind `script`: it is listed
+/// under the label that shows its origin and not its token, the module that
+/// names it is the one said, and a copy that is no UTF-8 script is a resource
+/// that failed its check (phase 5 M2 design 6.2, the phase 5 / M2a plan's task
+/// 3).
+#[tokio::test]
+async fn url_scripts_are_listed_as_scripts() {
+    let w = World::new().await;
+    let g = generation_with_scripts(&w).await;
+    let manager = g.engine.runtime().stack.resources.clone();
+    let paths = [
+        format!("/s.js?token={TOKEN}"),
+        "/m.js".to_string(),
+        "/bad.js".to_string(),
+    ];
+    // a script is downloaded when the generation is built: wait for all three
+    wait_until("every script is downloaded", || {
+        let statuses = manager.statuses();
+        paths.iter().all(|path| {
+            let key = w.key(path);
+            statuses
+                .iter()
+                .any(|status| status.key == key && (status.ready || status.last_error.is_some()))
+        })
+    })
+    .await;
+
+    let listing = g.engine.external_resources(None);
+    let scripts: Vec<&ExternalResource> = listing
+        .iter()
+        .filter(|resource| resource.kind == "script")
+        .collect();
+    assert_eq!(scripts.len(), 3, "{listing:?}");
+
+    // each is called `script <8 of the key> (<origin>)`, and the token of the
+    // one that carries it is in none of them
+    for path in &paths {
+        let key = w.key(path);
+        let one = item(&listing, &key);
+        let origin = rurge_config::remote::origin(&w.url(path));
+        let label = format!("script {} ({origin})", key.get(..8).unwrap_or(&key));
+        assert_eq!(one.path, label, "{one:?}");
+        assert!(one.path.starts_with("script "), "{one:?}");
+    }
+    let shown = format!("{listing:?}");
+    assert!(!shown.contains(TOKEN), "{shown}");
+
+    // the module's script comes from the module; the profile's two do not
+    let module = item(&listing, &w.key("/m.js"));
+    assert_eq!(module.from_module.as_deref(), Some("m"), "{listing:?}");
+    assert_eq!(
+        item(&listing, &w.key(&paths[0])).from_module,
+        None,
+        "{listing:?}"
+    );
+    assert_eq!(
+        item(&listing, &w.key("/bad.js")).from_module,
+        None,
+        "{listing:?}"
+    );
+
+    // the copy that is no script failed its check; the other two are there
+    let bad = item(&listing, &w.key("/bad.js"));
+    assert!(!bad.ready, "{bad:?}");
+    assert_eq!(bad.error.as_deref(), Some("it is not UTF-8"), "{bad:?}");
+    assert!(item(&listing, &w.key("/m.js")).ready, "{listing:?}");
+    assert!(item(&listing, &w.key(&paths[0])).ready, "{listing:?}");
 }
 
 /// Two addresses that differ in a user name and a password only are called the

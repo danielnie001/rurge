@@ -69,7 +69,9 @@ pub use rule::{
     HostnameType, InternalSet, ParseCtx, Pattern, PolicyRef, PortExpr, ProcessPattern,
     ProtocolKind, ResourceRef, Rule, RuleKind, RuleParams, SubRule,
 };
-pub use script::{EventName, HttpScript, MaxSize, Script, ScriptKind, ScriptSource};
+pub use script::{
+    EventName, HttpScript, MaxSize, Missing, Script, ScriptKind, ScriptSource, ScriptText,
+};
 pub use session::{DeviceInfo, ListenerKind, PreMatchLayer, ProcessInfo, SessionInfo, Transport};
 pub use span::Span;
 pub use spec::{PolicySpec, ProtoSpec};
