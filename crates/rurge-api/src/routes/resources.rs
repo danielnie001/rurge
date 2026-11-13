@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// The longest an update request waits for the downloads it started. A key that
 /// is not answered by then says `timed out`.
-const UPDATE_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const UPDATE_LIMIT: Duration = Duration::from_secs(60);
 
 /// What the endpoint says of a body it cannot read an update from. Fixed:
 /// nothing the caller sent comes back in it.

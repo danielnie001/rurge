@@ -145,6 +145,13 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
             get(routes::modules::list).post(routes::modules::set_enabled),
         )
         .route("/v1/modules/detail", get(routes::modules::detail))
+        .route("/v1/rurge/modules/install", post(routes::modules::install))
+        .route("/v1/rurge/modules/update", post(routes::modules::update))
+        .route("/v1/rurge/modules/remove", post(routes::modules::remove))
+        .route(
+            "/v1/rurge/modules/arguments",
+            post(routes::modules::arguments),
+        )
         .route("/v1/scripting", get(routes::misc::scripting))
         .route("/v1/events", get(routes::misc::events))
         .route("/v1/stop", post(routes::misc::stop))

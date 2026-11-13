@@ -9,6 +9,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use rurge_api::{ApiContext, BAN_FAILURES, ServerFuture, serve, serve_tls};
 use rurge_config::config::{LoadOptions, from_text};
+use rurge_config::module::ModuleKind;
 use rurge_config::session::ListenerKind;
 use rurge_config::{RemoteRef, RemoteRole, SourceInfo};
 use rurge_dns::system::StaticSystemDns;
@@ -5074,4 +5075,627 @@ async fn module_changes_need_a_store() {
         json!({ "enabled": [], "available": [], "modules": [] })
     );
     token.cancel();
+}
+
+/// The text of the module the install cases put on the loopback server: one
+/// section, so that it is a module.
+const ROUTER_MODULE: &str = "#!name=Router\n[Rule]\nDOMAIN,router.test,DIRECT\n";
+
+/// The file of the module state in the data directory of `api`.
+fn modules_state_path(api: &Api) -> PathBuf {
+    api.dir.path().join(rurge_engine::modules::STATE_FILE)
+}
+
+/// The directory the installed modules are kept in, under `api`'s data
+/// directory.
+fn modules_dir(api: &Api) -> PathBuf {
+    api.dir.path().join(rurge_engine::modules::MODULES_DIR)
+}
+
+/// `POST /v1/rurge/modules/install` downloads the module into the data
+/// directory, where it is installed disabled, and reloads; the answer has the
+/// name the text gives and the reload's result (`phase 5 M1 design 11.4`).
+#[tokio::test]
+async fn install_downloads_the_module_and_reloads() {
+    let server = TestServer::spawn().await;
+    server.set("/m.sgmodule", ROUTER_MODULE);
+    let api = api().await;
+    let url = server.url("/m.sgmodule");
+    let key = key_of(&url);
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/install",
+        json!({ "url": url.as_str() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["name"], json!("Router"));
+    assert_eq!(
+        body["reload"],
+        json!({ "ok": true, "errors": 0, "warnings": 1, "listenersRebound": false }),
+        "the reload's result"
+    );
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(modules_dir(&api).join(format!("{key}.sgmodule"))).unwrap(),
+        ROUTER_MODULE,
+        "the bytes as they were downloaded"
+    );
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(modules_state_path(&api)).unwrap()).unwrap();
+    assert_eq!(state["installed"][&key]["url"], json!(url.as_str()));
+    assert!(state["installed"][&key]["installedAt"].is_u64(), "{state}");
+    assert!(state["installed"][&key]["updatedAt"].is_u64(), "{state}");
+    assert_eq!(state["modules"], json!({}), "a new module is not enabled");
+}
+
+/// What is not a module is refused with the text that says which it is, and
+/// nothing is kept: no state file, no directory of modules, no reload
+/// (`phase 5 M1 design 11.4`).
+#[tokio::test]
+async fn install_refuses_what_is_not_a_module_and_keeps_nothing() {
+    const BAD_BODY: &str = "the body must be a JSON object with a string \"url\"";
+    let server = TestServer::spawn().await;
+    server.set("/index.html", "<html><body>Sign in</body></html>");
+    let api = api().await;
+    let missing = server.url("/missing.sgmodule");
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/install",
+        json!({ "url": missing.as_str() }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let origin = rurge_config::remote::origin(&missing);
+    assert_eq!(
+        body,
+        json!({ "error": format!("the download from {origin} failed: http status 404") })
+    );
+    assert!(!body.to_string().contains("/missing"), "{body}");
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 0);
+
+    let html = server.url("/index.html");
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/install",
+        json!({ "url": html.as_str() }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body,
+        json!({ "error": "the text is not a module: it has no section" })
+    );
+
+    for body_sent in [json!({ "url": 1 }), json!({}), json!([])] {
+        let (status, said) = post(&api, "/v1/rurge/modules/install", body_sent.clone()).await;
+        assert_eq!(status, 400, "{said} for {body_sent}");
+        assert_eq!(said, json!({ "error": BAD_BODY }), "for {body_sent}");
+    }
+    let (status, _, bytes) = call_text(
+        api.addr,
+        "POST",
+        "/v1/rurge/modules/install",
+        Some(KEY),
+        Some("not json".to_string()),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        String::from_utf8_lossy(&bytes),
+        json!({ "error": BAD_BODY }).to_string()
+    );
+
+    assert!(!modules_state_path(&api).exists(), "no state file");
+    assert!(!modules_dir(&api).exists(), "no directory of modules");
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 0);
+}
+
+/// A URL that carries a token keeps it in the state file alone: not in the
+/// error of a failed download, not in the answer of an install, not in what
+/// the list answers (`phase 5 M1 design 14`).
+#[tokio::test]
+async fn an_install_url_with_a_token_never_comes_back() {
+    let server = TestServer::spawn().await;
+    server.set("/plain.sgmodule", "[Rule]\nDOMAIN,plain.test,DIRECT\n");
+    let api = api().await;
+
+    let missing = server.url("/missing.sgmodule?token=S3CR3T");
+    let (status, _, bytes) = call_text(
+        api.addr,
+        "POST",
+        "/v1/rurge/modules/install",
+        Some(KEY),
+        Some(json!({ "url": missing.as_str() }).to_string()),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let said = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(!said.contains("S3CR3T"), "{said}");
+    assert_eq!(
+        said,
+        format!(
+            r#"{{"error":"the download from {} failed: http status 404"}}"#,
+            rurge_config::remote::origin(&missing)
+        )
+    );
+
+    let url = server.url("/plain.sgmodule?token=S3CR3T");
+    let (status, _, bytes) = call_text(
+        api.addr,
+        "POST",
+        "/v1/rurge/modules/install",
+        Some(KEY),
+        Some(json!({ "url": url.as_str() }).to_string()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let answered = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(!answered.contains("S3CR3T"), "{answered}");
+    let reply: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(
+        reply["name"],
+        json!("plain"),
+        "the name comes from the path, not from the query"
+    );
+
+    // The reload of this test's control does not rebuild the configuration,
+    // so the module just installed is not in Config::modules and the list
+    // cannot show it: this assertion is what guards the answer if a fixture
+    // ever reloads for real.
+    let (status, _, bytes) = call_text(api.addr, "GET", "/v1/modules", Some(KEY), None).await;
+    assert_eq!(status, 200);
+    let listed = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(!listed.contains("S3CR3T"), "{listed}");
+
+    let state = std::fs::read_to_string(modules_state_path(&api)).unwrap();
+    assert!(state.contains("S3CR3T"), "the state file is where it stays");
+}
+
+/// `update` downloads the installed module again by name and `remove` takes it
+/// with its file and its setting away, each reloading once; a name that is not
+/// installed is refused (`phase 5 M1 design 11.4`).
+#[tokio::test]
+async fn update_and_remove_go_by_the_name() {
+    const A4: &str = "the body must be a JSON object with a string \"name\"";
+    const NEW_TEXT: &str = "#!name=Router\n#!version=2\n[Rule]\nDOMAIN,new.test,DIRECT\n";
+    let server = TestServer::spawn().await;
+    server.set("/m.sgmodule", ROUTER_MODULE);
+    let api = api().await;
+    // a setting of the name is there before the module is, so that the remove
+    // has one to take away
+    std::fs::write(
+        modules_state_path(&api),
+        r#"{"version": 1, "modules": {"Router": {"enabled": false, "arguments": {}}}}"#,
+    )
+    .unwrap();
+    let url = server.url("/m.sgmodule");
+    let key = key_of(&url);
+    let file = modules_dir(&api).join(format!("{key}.sgmodule"));
+    let state = || -> Value {
+        serde_json::from_slice(&std::fs::read(modules_state_path(&api)).unwrap()).unwrap()
+    };
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/install",
+        json!({ "url": url.as_str() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(state()["modules"]["Router"]["enabled"], json!(false));
+
+    server.set("/m.sgmodule", NEW_TEXT);
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/update",
+        json!({ "name": "Router" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["name"], json!("Router"));
+    assert_eq!(
+        body["reload"],
+        json!({ "ok": true, "errors": 0, "warnings": 1, "listenersRebound": false })
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        NEW_TEXT,
+        "the new text"
+    );
+    assert_eq!(state()["installed"][&key]["url"], json!(url.as_str()));
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 2);
+
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/remove",
+        json!({ "name": "Router" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "reload": { "ok": true, "errors": 0, "warnings": 1, "listenersRebound": false }
+        })
+    );
+    assert!(!file.exists(), "the file is gone");
+    assert_eq!(state()["installed"], json!({}), "the install is gone");
+    assert_eq!(state()["modules"], json!({}), "the setting is gone");
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 3);
+
+    let (status, said) = post(&api, "/v1/rurge/modules/update", json!({ "name": "Nope" })).await;
+    assert_eq!(status, 400, "{said}");
+    assert_eq!(
+        said,
+        json!({ "error": "no installed module is named `Nope`" })
+    );
+    let (status, said) = post(&api, "/v1/rurge/modules/remove", json!({ "name": "Nope" })).await;
+    assert_eq!(status, 400, "{said}");
+    assert_eq!(
+        said,
+        json!({ "error": "no installed module is named `Nope`" })
+    );
+    for path in ["/v1/rurge/modules/update", "/v1/rurge/modules/remove"] {
+        let (status, said) = post(&api, path, json!({ "name": 1 })).await;
+        assert_eq!(status, 400, "{said} of {path}");
+        assert_eq!(said, json!({ "error": A4 }), "of {path}");
+    }
+    assert_eq!(
+        api.control.reloads.load(Ordering::SeqCst),
+        3,
+        "a refused change does not reload"
+    );
+}
+
+/// A local module of the same name keeps the setting of the name: `remove`
+/// takes away the installed one and its file, not what the local one uses
+/// (`phase 5 M1 design 10.4`).
+#[tokio::test]
+async fn remove_keeps_the_setting_another_module_of_the_name_uses() {
+    let server = TestServer::spawn().await;
+    server.set("/m.sgmodule", ROUTER_MODULE);
+    let api = api_seeded("", "", |dir| {
+        std::fs::write(
+            dir.join("local.sgmodule"),
+            "#!name=Router\n[Rule]\nDOMAIN,local.test,DIRECT\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(rurge_engine::modules::STATE_FILE),
+            r#"{"version": 1, "modules": {"Router": {"enabled": true}}}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    assert!(
+        api.engine
+            .runtime()
+            .config
+            .modules
+            .iter()
+            .any(|module| module.name == "Router" && module.kind == ModuleKind::Local),
+        "the local module is the one the name uses"
+    );
+    let url = server.url("/m.sgmodule");
+    let key = key_of(&url);
+    let file = modules_dir(&api).join(format!("{key}.sgmodule"));
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/install",
+        json!({ "url": url.as_str() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(file.exists());
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/remove",
+        json!({ "name": "Router" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!file.exists(), "the file of the installed module is gone");
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(modules_state_path(&api)).unwrap()).unwrap();
+    assert_eq!(state["installed"], json!({}));
+    assert_eq!(
+        state["modules"]["Router"]["enabled"],
+        json!(true),
+        "the setting of the name stays for the local module"
+    );
+}
+
+/// The text of the module the argument cases give values to: two arguments
+/// declared, one section.
+const ARGUMENTS_MODULE: &str = "#!name=A\n#!arguments=a,b\n[Rule]\nDOMAIN,a.test,REJECT\n";
+
+/// `POST /v1/rurge/modules/arguments` stores a value and forgets it again on
+/// `null`, reloading once each time; neither answer carries the value
+/// (`phase 5 M1 design 11.4`).
+#[tokio::test]
+async fn arguments_are_set_and_unset_by_name() {
+    let api = api_seeded("", "", |dir| {
+        std::fs::write(dir.join("a.sgmodule"), ARGUMENTS_MODULE).unwrap();
+    })
+    .await;
+    let state = || -> Value {
+        serde_json::from_slice(&std::fs::read(modules_state_path(&api)).unwrap()).unwrap()
+    };
+    let (status, _, bytes) = call_text(
+        api.addr,
+        "POST",
+        "/v1/rurge/modules/arguments",
+        Some(KEY),
+        Some(json!({ "name": "A", "arguments": { "a": "S3CR3T" } }).to_string()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let answered = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(!answered.contains("S3CR3T"), "{answered}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&answered).unwrap(),
+        json!({ "reload": { "ok": true, "errors": 0, "warnings": 1, "listenersRebound": false } })
+    );
+    assert_eq!(state()["modules"]["A"]["arguments"]["a"], json!("S3CR3T"));
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 1);
+
+    let (status, _, bytes) = call_text(
+        api.addr,
+        "POST",
+        "/v1/rurge/modules/arguments",
+        Some(KEY),
+        Some(json!({ "name": "A", "arguments": { "a": null } }).to_string()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!String::from_utf8_lossy(&bytes).contains("S3CR3T"));
+    let stored = state();
+    assert!(
+        stored["modules"]["A"]["arguments"].get("a").is_none(),
+        "a null forgets the value: {stored}"
+    );
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 2);
+}
+
+/// `POST /v1/rurge/modules/arguments` refuses an argument the module does not
+/// declare, a value that has a line break and one longer than 4096 bytes, in
+/// fixed texts that quote no value, and writes nothing; a value of exactly
+/// 4096 bytes is kept (`phase 5 M1 design 11.4`).
+#[tokio::test]
+async fn arguments_refuse_what_the_module_does_not_declare_or_cannot_keep() {
+    const A5: &str = "the body must be a JSON object with a string \"name\" and an object \"arguments\" that maps argument names to a string or null";
+    let api = api_seeded("", "", |dir| {
+        std::fs::write(dir.join("a.sgmodule"), ARGUMENTS_MODULE).unwrap();
+    })
+    .await;
+    let path = modules_state_path(&api);
+    let long = "v".repeat(4097);
+    let refused = [
+        (
+            json!({ "name": "A", "arguments": { "c": "S3CR3T" } }),
+            "module `A` declares no argument `c`",
+        ),
+        (
+            json!({ "name": "A", "arguments": { "a": "S3CR3T\nx" } }),
+            "the value of `a` has a line break",
+        ),
+        (
+            json!({ "name": "A", "arguments": { "b": "x\rS3CR3T" } }),
+            "the value of `b` has a line break",
+        ),
+        (
+            json!({ "name": "A", "arguments": { "a": long } }),
+            "the value of `a` is longer than 4096 bytes",
+        ),
+        (json!({ "name": "A" }), A5),
+        (json!({ "name": "A", "arguments": {} }), A5),
+        (json!({ "name": "A", "arguments": { "a": 1 } }), A5),
+        (json!({ "arguments": { "a": "x" } }), A5),
+        (
+            json!({ "name": "Nope", "arguments": { "a": "S3CR3T" } }),
+            "no module is named `Nope`",
+        ),
+    ];
+    for (body, said) in refused.iter() {
+        let (status, _, bytes) = call_text(
+            api.addr,
+            "POST",
+            "/v1/rurge/modules/arguments",
+            Some(KEY),
+            Some(body.to_string()),
+        )
+        .await;
+        assert_eq!(status, 400, "for {body}");
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            json!({ "error": said }).to_string(),
+            "for {body}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("S3CR3T"),
+            "for {body}"
+        );
+        assert!(!path.exists(), "nothing is written for {body}");
+        assert_eq!(
+            api.control.reloads.load(Ordering::SeqCst),
+            0,
+            "no reload for {body}"
+        );
+    }
+    let (status, _, bytes) = call_text(
+        api.addr,
+        "POST",
+        "/v1/rurge/modules/arguments",
+        Some(KEY),
+        Some("not json".to_string()),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        String::from_utf8_lossy(&bytes),
+        json!({ "error": A5 }).to_string()
+    );
+    assert!(!path.exists());
+
+    let kept = "v".repeat(4096);
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/arguments",
+        json!({ "name": "A", "arguments": { "b": kept } }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 1);
+    let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        state["modules"]["A"]["arguments"]["b"]
+            .as_str()
+            .unwrap()
+            .len(),
+        4096,
+        "a value of 4096 bytes is kept whole"
+    );
+}
+
+/// A `modules.json` that cannot be read makes every change of `modules.json`
+/// fail with a 500 that says why, and leaves the file as it is: the load still
+/// lists the local module, so the name passes and the write is what fails
+/// (`phase 5 M1 design 10.1`, `11.4`).
+#[tokio::test]
+async fn a_broken_state_answers_500_and_is_left_as_it_is() {
+    const BROKEN: &str = r#"{"version": 1, "modules": {"S3CR3T": tru}}"#;
+    let api = api_seeded("", "", |dir| {
+        std::fs::write(
+            dir.join("a.sgmodule"),
+            "#!name=A\n#!arguments=a\n[Rule]\nDOMAIN,a.test,REJECT\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(rurge_engine::modules::STATE_FILE), BROKEN).unwrap();
+    })
+    .await;
+    let path = modules_state_path(&api);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), BROKEN);
+
+    let calls = [
+        ("/v1/modules", json!({ "A": true })),
+        (
+            "/v1/rurge/modules/arguments",
+            json!({ "name": "A", "arguments": { "a": "x" } }),
+        ),
+        ("/v1/rurge/modules/remove", json!({ "name": "A" })),
+    ];
+    for (route, body) in calls {
+        let (status, _, bytes) =
+            call_text(api.addr, "POST", route, Some(KEY), Some(body.to_string())).await;
+        assert_eq!(status, 500, "{route}: {}", String::from_utf8_lossy(&bytes));
+        let said = serde_json::from_slice::<Value>(&bytes).unwrap();
+        let text = said["error"].as_str().unwrap_or_else(|| panic!("{said}"));
+        assert!(
+            text.starts_with("the module state cannot be read: "),
+            "{route}: {text}"
+        );
+        assert!(text.ends_with("; fix or remove modules.json"), "{text}");
+        assert!(!text.contains("S3CR3T"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BROKEN, "{route}");
+        assert_eq!(api.control.reloads.load(Ordering::SeqCst), 0, "{route}");
+    }
+}
+
+/// Updating a module refreshes the external resources only that module uses,
+/// in the background, and not one the profile uses too: `fromModule` is what
+/// tells them apart (`phase 5 M1 design 13`).
+#[tokio::test]
+async fn an_update_refreshes_the_resources_only_the_module_uses() {
+    let server = TestServer::spawn().await;
+    let module_url = server.url("/m.sgmodule");
+    let only_url = server.url("/only.list");
+    let both_url = server.url("/both.list");
+    let module_text =
+        format!("#!name=Router\n[Rule]\nRULE-SET,{only_url},DIRECT\nRULE-SET,{both_url},DIRECT\n");
+    server.set("/m.sgmodule", module_text.clone());
+    server.set("/only.list", "DOMAIN,only.test\n");
+    server.set("/both.list", "DOMAIN,both.test\n");
+    let key = key_of(&module_url);
+    // Both sets are cached as checked ten minutes ago, so the load downloads
+    // neither of them: what the case counts is what the update asks for.
+    let checked = SystemTime::now() - Duration::from_secs(600);
+    let seed = |dir: &Path| {
+        std::fs::create_dir_all(dir.join(rurge_engine::modules::MODULES_DIR)).unwrap();
+        std::fs::write(
+            dir.join(rurge_engine::modules::MODULES_DIR)
+                .join(format!("{key}.sgmodule")),
+            &module_text,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(rurge_engine::modules::STATE_FILE),
+            json!({
+                "version": 1,
+                "installed": {
+                    key.clone(): {
+                        "url": module_url.as_str(),
+                        "installedAt": 1,
+                        "updatedAt": 1,
+                    }
+                },
+                "modules": { "Router": { "enabled": true } },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        seed_cache(dir, &only_url, b"DOMAIN,only.test\n", checked);
+        seed_cache(dir, &both_url, b"DOMAIN,both.test\n", checked);
+    };
+    let api = api_online(&format!("RULE-SET,{both_url},DIRECT"), "", &server, seed).await;
+
+    let before = listed(api.addr).await;
+    let resource = |path: &url::Url| {
+        before
+            .iter()
+            .find(|r| r["path"] == json!(path.as_str()))
+            .unwrap_or_else(|| panic!("no resource of {path}"))
+            .clone()
+    };
+    assert_eq!(resource(&only_url)["fromModule"], json!("Router"));
+    assert_eq!(
+        resource(&both_url)["fromModule"],
+        Value::Null,
+        "the profile uses this one too"
+    );
+    assert_eq!(server.hits("/only.list"), 0, "nothing was due at the load");
+    assert_eq!(server.hits("/both.list"), 0, "nothing was due at the load");
+
+    let (status, body) = post(
+        &api,
+        "/v1/rurge/modules/update",
+        json!({ "name": "Router" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["name"], json!("Router"));
+    assert_eq!(
+        server.hits("/m.sgmodule"),
+        1,
+        "the module was downloaded again"
+    );
+
+    // The update of `/only.list` is a task of its own, so this waits for it,
+    // the way `wait_until` does, with ten seconds rather than five.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while server.hits("/only.list") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "/only.list was not updated in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(server.hits("/only.list"), 1, "updated once");
+    // This waits for `/both.list` not to be updated: it is a hundred times the
+    // loopback download a request of this test takes.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        server.hits("/both.list"),
+        0,
+        "a resource the profile uses too is left to the profile"
+    );
 }
