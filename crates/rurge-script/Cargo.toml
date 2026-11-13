@@ -1,0 +1,15 @@
+[package]
+name = "rurge-script"
+description = "Scripts for rurge: when they run, where they keep their store and logs, and the runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rurge-config.workspace = true
+chrono.workspace = true
+
+[lints]
+workspace = true

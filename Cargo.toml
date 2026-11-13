@@ -121,6 +121,10 @@ rurge-tun = { path = "crates/rurge-tun" }
 # Hysteria 2's Salamander: BLAKE2b with a digest length of 32 (already in the
 # tree through boringtun)
 blake2 = "0.10"
+# scripts (phase 5 M2): the wall clock of cron (`Local`, M2b) and the
+# arithmetic of the next run; only `clock` and `std` (everything they need is
+# already in the tree)
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

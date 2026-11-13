@@ -3630,6 +3630,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rurge-script"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rurge-config",
+]
+
+[[package]]
 name = "rurge-tun"
 version = "0.1.0"
 dependencies = [
