@@ -6,6 +6,7 @@
 //! `diagnostic::Diagnostic` values.
 
 pub mod config;
+pub mod cron;
 pub mod deferred;
 pub mod diagnostic;
 pub mod dialect;
