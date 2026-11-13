@@ -37,6 +37,8 @@ enum Command {
     Service(cli::service::ServiceArgs),
     /// Tools for the CA that MITM signs with
     Mitm(cli::mitm::MitmArgs),
+    /// Manage the modules of a running rurge through its HTTP API
+    Module(cli::module::ModuleArgs),
 }
 
 fn main() -> ExitCode {
@@ -59,6 +61,7 @@ fn main() -> ExitCode {
         Command::Status(args) => cli::control::status(args),
         Command::Service(args) => cli::service::run(args),
         Command::Mitm(args) => cli::mitm::run(args),
+        Command::Module(args) => cli::module::run(args),
     };
     match result {
         Ok(code) => code,

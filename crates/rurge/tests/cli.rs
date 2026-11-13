@@ -9374,6 +9374,442 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
             }
         }
     }
+
+    /// `rurge module …` end to end (`phase 5 M1 design 12`): each subcommand
+    /// against a daemon on the loopback, with the local modules beside the
+    /// profile and `modules.json` in the data directory.
+    mod modules {
+        use super::*;
+
+        /// A `rurge module` command that reaches the daemon at `port`.
+        fn module(port: u16, args: &[&str]) -> assert_cmd::Command {
+            let mut cmd = rurge();
+            cmd.arg("module").args(args).args([
+                "--remote",
+                &format!("127.0.0.1:{port}"),
+                "--key",
+                "k",
+            ]);
+            cmd
+        }
+
+        /// A module beside the profile, and the state that holds what the
+        /// commands change: `entries` is `modules.json`'s `modules`.
+        fn state(dir: &Path, entries: serde_json::Value) -> std::path::PathBuf {
+            let data = dir.join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(
+                data.join("modules.json"),
+                serde_json::json!({"version": 1, "modules": entries}).to_string(),
+            )
+            .unwrap();
+            data
+        }
+
+        /// The state as it stands on disk.
+        fn read_state(data: &Path) -> serde_json::Value {
+            let text = std::fs::read_to_string(data.join("modules.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        }
+
+        /// `YYYY-MM-DD HH:MM:SS UTC`, the one form a time is printed in.
+        fn utc_shaped(text: &str) -> bool {
+            let b = text.as_bytes();
+            b.len() == 23
+                && text.ends_with(" UTC")
+                && b[4] == b'-'
+                && b[7] == b'-'
+                && b[10] == b' '
+                && b[13] == b':'
+                && b[16] == b':'
+                && b[19] == b' '
+                && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+                    .iter()
+                    .all(|i| b[*i].is_ascii_digit())
+        }
+
+        /// The module `a.sgmodule` of the first test: a header, a rule that
+        /// takes an argument, and a `[Proxy]` section, which a module cannot
+        /// change and whose password is redacted.
+        const A: &str = "#!name=A\n#!desc=first\n#!version=1.2\n#!arguments=token\n[Rule]\nDOMAIN,{{{token}}}.test,REJECT\n[Proxy]\nLocked = trojan, 1.2.3.4, 443, password=S3CR3T\n";
+
+        #[test]
+        fn module_list_and_show_never_print_a_value() {
+            let dir = tempfile::tempdir().unwrap();
+            let conf = write_conf(dir.path(), API_GENERAL);
+            std::fs::write(dir.path().join("a.sgmodule"), A).unwrap();
+            std::fs::write(
+                dir.path().join("b.sgmodule"),
+                "[General]\nloglevel = warning\n",
+            )
+            .unwrap();
+            let data = state(
+                dir.path(),
+                serde_json::json!({"A": {"enabled": true, "arguments": {"token": "S3CR3T"}}}),
+            );
+            let daemon = spawn_daemon(&conf, &data);
+            let port = api_port(&daemon);
+
+            let out = module(port, &["list"]).assert().success();
+            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "{stdout}");
+            let time_of = |line: &str, before: &str, after: &str| {
+                let rest = line
+                    .strip_prefix(before)
+                    .unwrap_or_else(|| panic!("{line}"));
+                let time = rest.strip_suffix(after).unwrap_or_else(|| panic!("{line}"));
+                assert!(utc_shaped(time), "{time:?} of {line:?}");
+            };
+            time_of(
+                lines[0],
+                "A (local, enabled, version 1.2, modified ",
+                "): Rule 1",
+            );
+            time_of(lines[1], "b (local, disabled, modified ", "): General 1");
+            assert!(!stdout.contains("S3CR3T"), "the output carries a value");
+            assert!(!stderr.contains("S3CR3T"), "{stderr}");
+
+            // `show`: the header, the sections and the text, redacted
+            let out = module(port, &["show", "A"]).assert().success();
+            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            let head = "name: A\ntype: local\nenabled: yes\npath: ";
+            let rest = stdout
+                .strip_prefix(head)
+                .unwrap_or_else(|| panic!("{stdout}"));
+            let after_path = rest.split_once('\n').expect("a line after the path").1;
+            let time = after_path
+                .strip_prefix("modified: ")
+                .expect("the time after the path")
+                .split_once('\n')
+                .expect("a line after the time")
+                .0;
+            assert!(utc_shaped(time), "{time:?}");
+            assert!(
+                stdout.contains(
+                    "\nheader:\n  arguments: token\n  desc: first\n  name: A\n  version: 1.2\narguments: token\nsections: Rule 1\ntext:\n#!name=A\n"
+                ),
+                "{stdout}"
+            );
+            assert!(stdout.contains("password=***"), "{stdout}");
+            assert!(stdout.contains("{{{token}}}"), "{stdout}");
+            assert!(!stdout.contains("S3CR3T"), "the output carries a value");
+            assert!(!stderr.contains("S3CR3T"), "{stderr}");
+
+            let out = module(port, &["show", "A", "--sensitive"])
+                .assert()
+                .success();
+            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            assert!(stdout.contains("password=S3CR3T"), "{stdout}");
+
+            let out = module(port, &["show", "nope"]).assert().code(1);
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert_eq!(
+                stderr,
+                format!(
+                    "error: rurge at http://127.0.0.1:{port} answered 404: no module is named `nope`\n"
+                )
+            );
+        }
+
+        #[test]
+        fn module_output_escapes_control_characters() {
+            let dir = tempfile::tempdir().unwrap();
+            let conf = write_conf(dir.path(), API_GENERAL);
+            std::fs::write(
+                dir.path().join("bell.sgmodule"),
+                "#!name=Bell\u{7}\n#!version=1\u{1b}[2J\n[Rule]\nDOMAIN,bell.test,REJECT\n",
+            )
+            .unwrap();
+            let data = state(dir.path(), serde_json::json!({}));
+            let daemon = spawn_daemon(&conf, &data);
+            let port = api_port(&daemon);
+            let out = module(port, &["list"]).assert().success();
+            let bytes = &out.get_output().stdout;
+            assert!(!bytes.contains(&0x07), "the bell byte is in the output");
+            assert!(!bytes.contains(&0x1b), "the escape byte is in the output");
+            let stdout = String::from_utf8(bytes.clone()).unwrap();
+            assert!(stdout.contains("Bell\\u{7}"), "{stdout}");
+            assert!(stdout.contains("1\\u{1b}[2J"), "{stdout}");
+        }
+
+        #[test]
+        fn module_commands_need_the_daemon() {
+            let port = rurge_net::testing::closed_tcp_port();
+            let out = module(port, &["list"]).assert().code(1);
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert!(
+                stderr.starts_with(&format!(
+                    "error: cannot reach rurge at http://127.0.0.1:{port}"
+                )),
+                "{stderr}"
+            );
+        }
+
+        /// The world of the state commands: `a.sgmodule` and `b.sgmodule`
+        /// beside the profile, `A` enabled with a value stored.
+        fn two_modules(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+            let conf = write_conf(dir, API_GENERAL);
+            std::fs::write(dir.join("a.sgmodule"), A).unwrap();
+            std::fs::write(dir.join("b.sgmodule"), "[General]\nloglevel = warning\n").unwrap();
+            let data = state(
+                dir,
+                serde_json::json!({"A": {"enabled": true, "arguments": {"token": "S3CR3T"}}}),
+            );
+            (conf, data)
+        }
+
+        /// The two lines a command that changed something and reloaded
+        /// prints: the line that says what was done, and the reload's
+        /// (`the phase 5 / M1b plan's C4`).
+        fn done(stdout: &[u8], expected: &str) {
+            let stdout = String::from_utf8(stdout.to_vec()).unwrap();
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "{stdout}");
+            assert_eq!(lines[0], expected, "{stdout}");
+            assert!(lines[1].starts_with("reloaded: "), "{stdout}");
+        }
+
+        #[test]
+        fn module_enable_and_disable_change_the_state_and_reload() {
+            let dir = tempfile::tempdir().unwrap();
+            let (conf, data) = two_modules(dir.path());
+            let daemon = spawn_daemon(&conf, &data);
+            let port = api_port(&daemon);
+
+            let out = module(port, &["enable", "A", "b"]).assert().success();
+            done(&out.get_output().stdout, "enabled: `A`, `b`");
+            let state = read_state(&data);
+            assert_eq!(state["modules"]["A"]["enabled"], serde_json::json!(true));
+            assert_eq!(state["modules"]["b"]["enabled"], serde_json::json!(true));
+            assert_eq!(state["modules"]["A"]["arguments"]["token"], "S3CR3T");
+            let out = module(port, &["list"]).assert().success();
+            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            assert_eq!(
+                stdout
+                    .lines()
+                    .filter(|line| line.contains(", enabled,"))
+                    .count(),
+                2,
+                "{stdout}"
+            );
+
+            let out = module(port, &["disable", "b"]).assert().success();
+            done(&out.get_output().stdout, "disabled: `b`");
+            let out = module(port, &["list"]).assert().success();
+            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            assert!(stdout.contains("b (local, disabled,"), "{stdout}");
+            assert!(stdout.contains("A (local, enabled,"), "{stdout}");
+
+            let out = module(port, &["enable", "nope"]).assert().code(1);
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert_eq!(
+                stderr,
+                format!(
+                    "error: rurge at http://127.0.0.1:{port} answered 400: no module is named `nope`\n"
+                )
+            );
+        }
+
+        #[test]
+        fn module_set_and_unset_never_print_a_value() {
+            let dir = tempfile::tempdir().unwrap();
+            let (conf, data) = two_modules(dir.path());
+            let daemon = spawn_daemon(&conf, &data);
+            let port = api_port(&daemon);
+
+            let out = module(port, &["set", "A", "token=S3CR3T"])
+                .assert()
+                .success();
+            done(
+                &out.get_output().stdout,
+                "set the arguments of `A`: `token`",
+            );
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert!(!stderr.contains("S3CR3T"), "{stderr}");
+            assert_eq!(
+                read_state(&data)["modules"]["A"]["arguments"]["token"],
+                "S3CR3T"
+            );
+
+            let out = module(port, &["unset", "A", "token"]).assert().success();
+            done(
+                &out.get_output().stdout,
+                "unset the arguments of `A`: `token`",
+            );
+            let state = read_state(&data);
+            assert!(
+                state["modules"]["A"]["arguments"].get("token").is_none(),
+                "{state}"
+            );
+
+            let out = module(port, &["set", "A", "nope=x"]).assert().code(1);
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert_eq!(
+                stderr,
+                format!(
+                    "error: rurge at http://127.0.0.1:{port} answered 400: module `A` declares no argument `nope`\n"
+                )
+            );
+
+            // an item without `=`: nothing is sent, and the item is not
+            // quoted in the message
+            let out = module(port, &["set", "A", "tokenS3CR3T"]).assert().code(2);
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert_eq!(
+                stderr,
+                "error: an item has no \"=\": write each as <argument>=<value>\n"
+            );
+        }
+
+        /// The state is written even when the reload fails (`phase 5 M1 design
+        /// 15`): the line that was done is printed, the line of the failed
+        /// reload goes to standard error, and the exit code is 1.
+        #[test]
+        fn module_commands_print_a_failed_reload_and_exit_1() {
+            let dir = tempfile::tempdir().unwrap();
+            let conf = write_conf(dir.path(), API_GENERAL);
+            std::fs::write(dir.path().join("a.sgmodule"), A).unwrap();
+            let data = state(dir.path(), serde_json::json!({}));
+            let daemon = spawn_daemon(&conf, &data);
+            let port = api_port(&daemon);
+            // the profile loses its FINAL rule, so the reload the change
+            // triggers fails and the running configuration stays the old one
+            std::fs::write(
+                &conf,
+                format!(
+                    "[General]\n{API_GENERAL}\n[Proxy]\n[Rule]\nDOMAIN,ads.test,REJECT\n[Host]\nads.test = 127.0.0.1\n"
+                ),
+            )
+            .unwrap();
+            let out = module(port, &["enable", "A"]).assert().code(1);
+            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            assert_eq!(stdout, "enabled: `A`\n");
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert_eq!(
+                stderr,
+                "the change is saved, but the reload failed: 1 error(s); the running configuration is unchanged\n"
+            );
+            assert_eq!(
+                read_state(&data)["modules"]["A"]["enabled"],
+                serde_json::json!(true)
+            );
+        }
+
+        /// A daemon that may download, with the GeoIP databases asked of a
+        /// server on the loopback.
+        fn start_online(conf: &Path, data: &Path, geo: &TestServer) -> Daemon {
+            spawn_command(rurge_run_online(conf, data, geo))
+        }
+
+        /// The files the daemon installed, by name.
+        fn installed_files(data: &Path) -> Vec<String> {
+            std::fs::read_dir(data.join("modules"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn module_install_update_and_remove_print_what_they_did() {
+            let dir = tempfile::tempdir().unwrap();
+            let conf = write_conf(dir.path(), API_GENERAL);
+            let data = dir.path().join("data");
+            let geo = TestServer::spawn().await;
+            let server = TestServer::spawn().await;
+            server.set(
+                "/router.sgmodule",
+                "#!name=Router\n[Rule]\nDOMAIN,router.test,REJECT\n",
+            );
+            let daemon = start_online(&conf, &data, &geo);
+            let port = api_port(&daemon);
+
+            let url = server.url("/router.sgmodule").to_string();
+            let out = module(port, &["install", url.as_str()]).assert().success();
+            done(&out.get_output().stdout, "installed `Router`");
+            let out = module(port, &["list"]).assert().success();
+            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            assert!(
+                stdout.contains("Router (installed, disabled, modified "),
+                "{stdout}"
+            );
+            assert!(!stdout.contains("version"), "{stdout}");
+
+            // the server's text changes the name with the version: the
+            // command says the name the module has now
+            server.set(
+                "/router.sgmodule",
+                "#!name=Router2\n#!version=2\n[Rule]\nDOMAIN,router.test,REJECT\n",
+            );
+            let out = module(port, &["update", "Router"]).assert().success();
+            done(&out.get_output().stdout, "updated `Router2`");
+            let out = module(port, &["list"]).assert().success();
+            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            assert!(
+                stdout.contains("Router2 (installed, disabled, version 2, modified "),
+                "{stdout}"
+            );
+
+            let out = module(port, &["remove", "Router2"]).assert().success();
+            done(&out.get_output().stdout, "removed `Router2`");
+            assert_eq!(installed_files(&data), Vec::<String>::new());
+            let state = read_state(&data);
+            assert!(
+                state["installed"]
+                    .as_object()
+                    .is_none_or(|installed| installed.is_empty()),
+                "{state}"
+            );
+        }
+
+        /// A download and the reload after it may take longer than the 5 s a
+        /// plain call waits (`the phase 5 / M1b plan's P7 ①`).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn module_install_waits_longer_than_5_seconds() {
+            let dir = tempfile::tempdir().unwrap();
+            let conf = write_conf(dir.path(), API_GENERAL);
+            let data = dir.path().join("data");
+            let geo = TestServer::spawn().await;
+            let server = TestServer::spawn().await;
+            server.set(
+                "/slow.sgmodule",
+                "#!name=Slow\n[Rule]\nDOMAIN,slow.test,REJECT\n",
+            );
+            server.set_delay("/slow.sgmodule", Duration::from_secs(6));
+            let daemon = start_online(&conf, &data, &geo);
+            let port = api_port(&daemon);
+            let url = server.url("/slow.sgmodule").to_string();
+            let out = module(port, &["install", url.as_str()]).assert().success();
+            done(&out.get_output().stdout, "installed `Slow`");
+        }
+
+        /// A daemon started with `--no-network` has no client to download
+        /// with, and says so (`phase 5 M1 design 11.4`).
+        #[test]
+        fn module_install_without_the_network_says_so() {
+            let dir = tempfile::tempdir().unwrap();
+            let conf = write_conf(dir.path(), API_GENERAL);
+            let data = dir.path().join("data");
+            let daemon = spawn_daemon(&conf, &data);
+            let port = api_port(&daemon);
+            let url = format!(
+                "http://127.0.0.1:{}/m.sgmodule",
+                rurge_net::testing::closed_tcp_port()
+            );
+            let out = module(port, &["install", url.as_str()]).assert().code(1);
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert_eq!(
+                stderr,
+                format!(
+                    "error: rurge at http://127.0.0.1:{port} answered 400: rurge was started with --no-network and downloads no module\n"
+                )
+            );
+        }
+    }
 }
 
 mod service {

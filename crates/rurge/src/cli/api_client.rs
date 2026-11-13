@@ -1,6 +1,6 @@
 //! A small HTTP client for the daemon's API (M4 design §7): plain HTTP, or
-//! HTTPS when `http-api-tls` is on, 5 s per request, `X-Key` header, JSON in
-//! and out.
+//! HTTPS when `http-api-tls` is on, 5 s per request unless the call is given
+//! another deadline (`post_within`), `X-Key` header, JSON in and out.
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -39,7 +39,8 @@ pub struct ApiClient {
 #[derive(Debug)]
 pub enum ClientError {
     Unreachable(String),
-    Timeout,
+    /// No answer within the time the call was given.
+    Timeout(Duration),
     BadBody(String),
     /// The status line arrived but the body did not (the peer closed the
     /// connection, or the deadline hit while reading it). `rurge stop` accepts
@@ -53,7 +54,9 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClientError::Unreachable(e) => write!(f, "{e}"),
-            ClientError::Timeout => write!(f, "timed out after {} s", TIMEOUT.as_secs()),
+            ClientError::Timeout(limit) => {
+                write!(f, "timed out after {} s", limit.as_secs())
+            }
             ClientError::BadBody(e) => write!(f, "invalid response body: {e}"),
             ClientError::BodyLost { status } => {
                 write!(
@@ -102,11 +105,23 @@ impl ApiClient {
     }
 
     pub async fn get(&self, path: &str) -> Result<(u16, Value), ClientError> {
-        self.call("GET", path, None).await
+        self.call("GET", path, None, TIMEOUT).await
     }
 
     pub async fn post(&self, path: &str, body: Value) -> Result<(u16, Value), ClientError> {
-        self.call("POST", path, Some(body)).await
+        self.call("POST", path, Some(body), TIMEOUT).await
+    }
+
+    /// `post` that waits `limit` instead of `TIMEOUT` (`the phase 5 / M1b
+    /// plan's P7 ①`): a download and the reload after it are longer than a
+    /// call that only asks.
+    pub async fn post_within(
+        &self,
+        path: &str,
+        body: Value,
+        limit: Duration,
+    ) -> Result<(u16, Value), ClientError> {
+        self.call("POST", path, Some(body), limit).await
     }
 
     async fn call(
@@ -114,6 +129,7 @@ impl ApiClient {
         method: &str,
         path: &str,
         body: Option<Value>,
+        limit: Duration,
     ) -> Result<(u16, Value), ClientError> {
         // What each client is given, not what goes on the wire. The plain
         // client gets an absolute URI: it takes the address to dial and the
@@ -141,7 +157,8 @@ impl ApiClient {
         let req = req
             .body(body)
             .map_err(|e| ClientError::Unreachable(e.to_string()))?;
-        // One deadline for the whole exchange, not one per phase. `seen_status`
+        // One deadline for the whole exchange, not one per phase: the 5 s of a
+        // plain call, or the deadline `post_within` is given. `seen_status`
         // survives the timeout so a deadline hit *after* the status line is
         // still reported as `BodyLost` rather than a bare `Timeout`.
         let mut seen_status: Option<u16> = None;
@@ -194,12 +211,12 @@ impl ApiClient {
             };
             Ok((status, value))
         };
-        let result = tokio::time::timeout(TIMEOUT, exchange).await;
+        let result = tokio::time::timeout(limit, exchange).await;
         match result {
             Ok(r) => r,
             Err(_) => match seen_status {
                 Some(status) => Err(ClientError::BodyLost { status }),
-                None => Err(ClientError::Timeout),
+                None => Err(ClientError::Timeout(limit)),
             },
         }
     }
@@ -215,10 +232,43 @@ mod tests {
             ClientError::BodyLost { status: 200 }.to_string(),
             "answered 200 but the connection closed before the body"
         );
-        assert_eq!(ClientError::Timeout.to_string(), "timed out after 5 s");
+        assert_eq!(
+            ClientError::Timeout(TIMEOUT).to_string(),
+            "timed out after 5 s"
+        );
         assert_eq!(
             ClientError::BadBody("eof".into()).to_string(),
             "invalid response body: eof"
         );
+    }
+
+    /// A call waits as long as it is given, not the 5 s a plain call waits: a
+    /// peer that takes the connection and never answers is a `Timeout` with
+    /// that deadline, and the message names it (`the phase 5 / M1b plan's P7
+    /// ①`).
+    #[tokio::test]
+    async fn a_call_waits_as_long_as_it_is_given() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // one connection taken and never answered: the client's deadline is
+        // the only thing that ends the call
+        tokio::spawn(async move {
+            let _held = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let client = ApiClient::new(addr, "k".to_string());
+        let started = std::time::Instant::now();
+        let result = client
+            .post_within("/v1/x", serde_json::json!({}), Duration::from_secs(1))
+            .await;
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(1), "it gave up after {took:?}");
+        assert!(took < Duration::from_secs(4), "it waited {took:?}");
+        let problem = result.expect_err("the peer never answered");
+        assert_eq!(problem.to_string(), "timed out after 1 s");
+        match problem {
+            ClientError::Timeout(limit) => assert_eq!(limit, Duration::from_secs(1)),
+            other => panic!("expected a timeout, got {other:?}"),
+        }
     }
 }

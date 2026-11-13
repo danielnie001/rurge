@@ -144,7 +144,7 @@ pub fn resolve_endpoint(args: &ControlArgs) -> anyhow::Result<Endpoint> {
     })
 }
 
-fn client(args: &ControlArgs) -> anyhow::Result<ApiClient> {
+pub(crate) fn client(args: &ControlArgs) -> anyhow::Result<ApiClient> {
     let endpoint = resolve_endpoint(args)?;
     match &endpoint.ca {
         Some(ca) => ApiClient::with_tls(endpoint.addr, endpoint.key, ca),
@@ -154,7 +154,7 @@ fn client(args: &ControlArgs) -> anyhow::Result<ApiClient> {
 
 /// Maps transport failures and non-2xx answers to the exit codes of §7;
 /// `Ok(body)` only for 2xx.
-fn expect_2xx(
+pub(crate) fn expect_2xx(
     client: &ApiClient,
     result: Result<(u16, Value), ClientError>,
 ) -> Result<Value, ExitCode> {
@@ -179,11 +179,32 @@ fn expect_2xx(
     }
 }
 
-fn block_on<T>(fut: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
+pub(crate) fn block_on<T>(fut: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     Ok(runtime.block_on(fut))
+}
+
+/// What a reload answered (`ReloadJson`): the line of `rurge reload` when it
+/// is `ok`, and when it is not, that line too (`after_change` false) or the
+/// one that says the change is saved (`after_change` true, `phase 5 M1 design
+/// 12`). The exit code is the same in both cases: 0 when `ok`, else 1.
+pub(crate) fn print_reload(reload: &Value, after_change: bool) -> ExitCode {
+    let errors = reload["errors"].as_u64().unwrap_or(0);
+    let warnings = reload["warnings"].as_u64().unwrap_or(0);
+    if reload["ok"].as_bool().unwrap_or(false) {
+        println!("reloaded: {errors} error(s), {warnings} warning(s)");
+        ExitCode::SUCCESS
+    } else if after_change {
+        eprintln!(
+            "the change is saved, but the reload failed: {errors} error(s); the running configuration is unchanged"
+        );
+        ExitCode::from(1)
+    } else {
+        eprintln!("reload failed: {errors} error(s); the running configuration is unchanged");
+        ExitCode::from(1)
+    }
 }
 
 pub fn reload(args: ControlArgs) -> anyhow::Result<ExitCode> {
@@ -193,15 +214,7 @@ pub fn reload(args: ControlArgs) -> anyhow::Result<ExitCode> {
             Ok(b) => b,
             Err(code) => return code,
         };
-        let errors = body["errors"].as_u64().unwrap_or(0);
-        let warnings = body["warnings"].as_u64().unwrap_or(0);
-        if body["ok"].as_bool().unwrap_or(false) {
-            println!("reloaded: {errors} error(s), {warnings} warning(s)");
-            ExitCode::SUCCESS
-        } else {
-            eprintln!("reload failed: {errors} error(s); the running configuration is unchanged");
-            ExitCode::from(1)
-        }
+        print_reload(&body, false)
     })
 }
 
