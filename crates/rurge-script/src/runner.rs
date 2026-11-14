@@ -563,7 +563,7 @@ mod tests {
     type Job = Arc<dyn Fn(&RunControl) -> Outcome + Send + Sync>;
 
     /// The stand-in executor's numbers: how often it was asked to run, and the
-    /// most runs it ever had going at once (plan P8 ⑼).
+    /// most runs it ever had going at once (plan P8 ⑨).
     #[derive(Default)]
     struct Double {
         calls: AtomicUsize,
@@ -692,7 +692,7 @@ mod tests {
         .expect("the system gives the test's threads")
     }
 
-    /// The outcome of `handle`, at most `limit` from now (plan P8 ⑼).
+    /// The outcome of `handle`, at most `limit` from now (plan P8 ⑨).
     fn outcome_within(mut handle: RunHandle, limit: Duration) -> Outcome {
         let deadline = Instant::now() + limit;
         loop {
@@ -1073,6 +1073,33 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         gate.open();
         assert_eq!(outcome_within(stuck, Duration::from_secs(5)), Outcome::Done);
+
+        // An executor waiting in `RunControl::wait` for a minute: `close`
+        // wakes it (plan P8 ④), so the run ends long before its timeout.
+        for _ in 0..20 {
+            let d = Double::new();
+            let runner = start(&d, 1, &switch(true));
+            let waiting = runner.submit(submission(
+                "f",
+                Duration::from_secs(60),
+                job(|ctl| {
+                    ctl.wait(Instant::now() + Duration::from_secs(60));
+                    if ctl.interrupted() {
+                        Outcome::Cancelled
+                    } else {
+                        Outcome::Done
+                    }
+                }),
+            ));
+            assert!(until(Duration::from_secs(5), || d.calls() == 1));
+            let started = Instant::now();
+            runner.close(Duration::from_millis(500));
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert_eq!(
+                outcome_within(waiting, Duration::from_secs(2)),
+                Outcome::Cancelled
+            );
+        }
     }
 
     #[test]
