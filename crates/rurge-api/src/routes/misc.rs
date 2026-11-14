@@ -2,7 +2,7 @@
 //! fallback.
 //!
 //! `GET /v1/scripting` reads the engine (phase 5 M2 design 10.2): the `[Script]`
-//! lines of the generation in use, which M2a keeps and no run yet.
+//! lines of the generation in use, which M2a keeps; none of them runs yet.
 
 use crate::App;
 use crate::error::ApiError;

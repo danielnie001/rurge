@@ -878,8 +878,8 @@ async fn the_capture_switch_is_read_switched_and_kept() {
 
 /// The `scripting` switch (phase 5 M2 design 10.1): on unless `state.json`
 /// said otherwise, switched through the API, and what is switched is written
-/// to the second version of that file. No script runs in M2a; the switch is
-/// read by `GET /v1/scripting` and by M2b's runner.
+/// to the second version of that file. No script runs in M2a: the switch is
+/// read by `GET /v1/features/scripting`, and from M2b by the runner.
 #[tokio::test]
 async fn the_scripting_switch_is_read_switched_and_kept() {
     let api = api().await;
@@ -913,8 +913,7 @@ async fn the_scripting_switch_is_read_switched_and_kept() {
 
 /// `GET /v1/scripting` lists the scripts of the generation in use in the order
 /// of `[Script]`, after the modules are laid: the module's line first, then the
-/// profile's, each with what the switch and the API give of it (phase 5 M2
-/// design 10.2).
+/// profile's, each with the keys of its type (phase 5 M2 design 10.2).
 #[tokio::test]
 async fn scripting_lists_the_scripts_in_order() {
     let closed = rurge_net::testing::closed_tcp_port();

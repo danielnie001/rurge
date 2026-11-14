@@ -820,7 +820,8 @@ impl Engine {
 
     /// Sets the `scripting` switch, and keeps it in `state.json` when one is
     /// attached (the shape of `set_rewrite`). M2a has nothing to interrupt;
-    /// M2b's runner reads the flag when it takes a run off its queue.
+    /// M2b's runner reads the flag when a run is submitted and again when it
+    /// takes the run off its queue (`phase 5 M2 design 9.3`).
     pub async fn set_scripting(&self, on: bool) {
         self.scripting_on.store(on, Ordering::Relaxed);
         if let Some(store) = self.state.get() {
