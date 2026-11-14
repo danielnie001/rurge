@@ -8,5 +8,6 @@ mod files;
 #[cfg(test)]
 mod log_capture;
 pub mod logs;
+pub mod runner;
 pub mod schedule;
 pub mod store;
