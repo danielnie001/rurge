@@ -211,6 +211,10 @@ pub struct Engine {
     /// generation: it is read when a request is routed, so it takes effect for
     /// the next request and does not end the requests that are open.
     capture_on: AtomicBool,
+    /// Whether scripts may run (`phase 5 M2 design 10.1`): on unless
+    /// `state.json` says otherwise. No script runs in M2a; M2b's runner reads
+    /// the same flag, which is why it is shared and not a plain `AtomicBool`.
+    scripting_on: Arc<AtomicBool>,
     /// The pool of fake addresses of the TUN that runs, if one does (phase 3
     /// M3 design 13): the proxy listeners turn the fake addresses that come in
     /// at them back into names with it (`turn_back`). Set by `start_tun` and
@@ -301,6 +305,7 @@ impl Engine {
             mitm_on: AtomicBool::new(true),
             rewrite_on: AtomicBool::new(true),
             capture_on: AtomicBool::new(false),
+            scripting_on: Arc::new(AtomicBool::new(true)),
             fake_pool: ArcSwapOption::empty(),
             sniff_counts: crate::serve::SniffCounts::default(),
             quic_counts: crate::serve::QuicCounts::default(),
@@ -806,6 +811,23 @@ impl Engine {
         }
     }
 
+    /// Whether scripts may run (`phase 5 M2 design 10.1`): on unless
+    /// `state.json` said otherwise at start. No script runs in M2a; M2b's
+    /// runner reads the same flag.
+    pub fn scripting_on(&self) -> bool {
+        self.scripting_on.load(Ordering::Relaxed)
+    }
+
+    /// Sets the `scripting` switch, and keeps it in `state.json` when one is
+    /// attached (the shape of `set_rewrite`). M2a has nothing to interrupt;
+    /// M2b's runner reads the flag when it takes a run off its queue.
+    pub async fn set_scripting(&self, on: bool) {
+        self.scripting_on.store(on, Ordering::Relaxed);
+        if let Some(store) = self.state.get() {
+            store.update(|s| s.features.scripting = Some(on)).await;
+        }
+    }
+
     /// The store the captures of every generation go into (`phase 4 M4 design
     /// 4.1`): one per engine, so a reload keeps them.
     pub fn capture(&self) -> Arc<rurge_http::capture::CaptureStore> {
@@ -843,6 +865,9 @@ impl Engine {
         }
         if let Some(on) = features.capture {
             self.capture_on.store(on, Ordering::Relaxed);
+        }
+        if let Some(on) = features.scripting {
+            self.scripting_on.store(on, Ordering::Relaxed);
         }
     }
 

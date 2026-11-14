@@ -579,6 +579,55 @@ async fn url_scripts_are_listed_as_scripts() {
     assert!(item(&listing, &w.key(&paths[0])).ready, "{listing:?}");
 }
 
+/// `Engine::scripts()` lists the scripts of the generation in use in the order
+/// of `[Script]`, the module's line first, each called as the external resource
+/// list calls it and saying whether it has a copy to run (phase 5 M2 design
+/// 10.2).
+#[tokio::test]
+async fn an_engine_lists_its_scripts() {
+    let w = World::new().await;
+    let g = generation_with_scripts(&w).await;
+    let manager = g.engine.runtime().stack.resources.clone();
+    let paths = [
+        "/m.js".to_string(),
+        format!("/s.js?token={TOKEN}"),
+        "/bad.js".to_string(),
+    ];
+    wait_until("every script is downloaded", || {
+        let statuses = manager.statuses();
+        paths.iter().all(|path| {
+            let key = w.key(path);
+            statuses
+                .iter()
+                .any(|status| status.key == key && (status.ready || status.last_error.is_some()))
+        })
+    })
+    .await;
+
+    let scripts = g.engine.scripts();
+    let names: Vec<&str> = scripts
+        .iter()
+        .map(|script| script.script.name.as_str())
+        .collect();
+    assert_eq!(names, ["m", "s", "bad"], "{scripts:?}");
+    assert_eq!(scripts[0].from_module.as_deref(), Some("m"), "{scripts:?}");
+    assert_eq!(scripts[1].from_module, None, "{scripts:?}");
+    assert_eq!(scripts[2].from_module, None, "{scripts:?}");
+    assert!(scripts.iter().all(|script| !script.local), "{scripts:?}");
+    assert!(scripts[0].available, "{scripts:?}");
+    assert!(scripts[1].available, "{scripts:?}");
+    assert!(!scripts[2].available, "{scripts:?}");
+
+    // each is called as the resource list calls the resource its URL made
+    let listing = g.engine.external_resources(None);
+    for (script, path) in scripts.iter().zip(&paths) {
+        assert_eq!(script.path, item(&listing, &w.key(path)).path, "{script:?}");
+    }
+
+    let shown = format!("{scripts:?}");
+    assert!(!shown.contains(TOKEN), "{shown}");
+}
+
 /// Two addresses that differ in a user name and a password only are called the
 /// same, neither name nor password is in what they are called, and they are
 /// listed by key.

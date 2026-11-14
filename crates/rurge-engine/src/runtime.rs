@@ -72,15 +72,11 @@ pub struct Runtime {
     /// asked elsewhere (`M3-D27`).
     pub(crate) rewrite: Option<Arc<Rewrite>>,
     /// The URL scripts of this generation, by the script's name.
-    #[allow(dead_code)]
-    // read by GET /v1/scripting (the phase 5 / M2a plan's task 7)
     pub(crate) remote_scripts: HashMap<String, RemoteScript>,
 }
 
 /// A URL script of a generation (phase 5 M2 design 6.2): how
 /// `GET /v1/scripting` calls it, and the resource its text comes from.
-#[allow(dead_code)]
-// read by GET /v1/scripting (the phase 5 / M2a plan's task 7)
 pub(crate) struct RemoteScript {
     pub(crate) label: String,
     pub(crate) handle: ResourceHandle,

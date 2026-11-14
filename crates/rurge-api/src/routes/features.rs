@@ -1,7 +1,7 @@
 //! `GET/POST /v1/features/{name}` (M4 design §5.2): `system_proxy`,
 //! `enhanced_mode`, from phase 4 / M2a `mitm`, from phase 4 / M3a
-//! `rewrite` and from phase 4 / M4a `capture` are live; the others read as
-//! off and cannot be switched.
+//! `rewrite`, from phase 4 / M4a `capture` and from phase 5 / M2a `scripting`
+//! are live.
 
 use crate::App;
 use crate::error::{ApiError, ApiResult, json_body};
@@ -65,6 +65,7 @@ pub async fn get_feature(
         "mitm" => json!({ "enabled": app.engine.mitm_on() }),
         "capture" => json!({ "enabled": app.engine.capture_on() }),
         "rewrite" => json!({ "enabled": app.engine.rewrite_on() }),
+        "scripting" => json!({ "enabled": app.engine.scripting_on() }),
         _ => json!({ "enabled": false }),
     };
     Ok(Json(body))
@@ -111,6 +112,10 @@ pub async fn set_feature(
         "rewrite" => {
             app.engine.set_rewrite(body.enabled).await;
             tracing::info!(enabled = body.enabled, "rewrite switched via http-api");
+        }
+        "scripting" => {
+            app.engine.set_scripting(body.enabled).await;
+            tracing::info!(enabled = body.enabled, "scripting switched via http-api");
         }
         _ => {
             return Err(ApiError::not_implemented(format!(

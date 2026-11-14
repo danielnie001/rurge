@@ -189,6 +189,18 @@ async fn update_in(
     own.and(held)
 }
 
+/// The modules that are enabled and laid over the profile, by the path of the
+/// file they came from (design 7.3): what says whether a line of the profile in
+/// effect came from one.
+pub(crate) fn laid_modules(config: &Config) -> HashMap<&Path, &str> {
+    config
+        .modules
+        .iter()
+        .filter(|module| module.applied)
+        .map(|module| (module.path.as_path(), module.name.as_str()))
+        .collect()
+}
+
 /// The module each URL a line of the configuration names comes from, by
 /// resource key (`phase 5 M1 design 13`): the name of the module when every
 /// line that names the URL is in one of the modules laid over the profile —
@@ -198,12 +210,7 @@ async fn update_in(
 /// built from a URL as the runtime builds one when it makes the resource, and
 /// a text that is no URL names no resource.
 fn from_modules(config: &Config) -> HashMap<String, Option<String>> {
-    let laid: HashMap<&Path, &str> = config
-        .modules
-        .iter()
-        .filter(|module| module.applied)
-        .map(|module| (module.path.as_path(), module.name.as_str()))
-        .collect();
+    let laid = laid_modules(config);
     let mut modules: HashMap<String, Option<String>> = HashMap::new();
     for (url, span) in config.url_uses() {
         let Ok(url) = url::Url::parse(url) else {

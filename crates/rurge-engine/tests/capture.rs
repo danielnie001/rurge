@@ -354,6 +354,42 @@ async fn the_capture_switch_is_kept_in_state_json_and_restored() {
     assert!(!third.engine.capture_on(), "the file's word is taken");
 }
 
+/// The `scripting` switch is kept in `state.json` and a start that reads the
+/// file puts it back, without writing the file itself (the shape of
+/// `the_capture_switch_is_kept_in_state_json_and_restored`; phase 5 M2 design
+/// 10.1). Unlike the others it is on unless the file says otherwise.
+#[tokio::test]
+async fn the_scripting_switch_is_kept_in_state_json_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STATE_FILE);
+
+    let (store, _) = StateStore::open(path.clone()).await;
+    let h = harness(Profile::default()).await;
+    assert!(h.engine.scripting_on(), "on unless set");
+    h.engine.attach_state(store);
+    h.engine.set_scripting(false).await;
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["version"], serde_json::json!(2), "{text}");
+    assert_eq!(
+        json["features"]["scripting"],
+        serde_json::json!(false),
+        "{text}"
+    );
+
+    let (restored, state) = StateStore::open(path.clone()).await;
+    assert_eq!(state.features.scripting, Some(false));
+    let other = harness(Profile::default()).await;
+    other.engine.attach_state(restored);
+    assert!(other.engine.scripting_on(), "on unless set");
+    let before = std::fs::read(&path).unwrap();
+    other.engine.restore_switches(&state.features);
+    assert!(!other.engine.scripting_on(), "the file's word is taken");
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(before, after, "a start does not write state.json");
+}
+
 // ---- the decrypted side ----
 //
 // The fixtures from here to `decrypted` are copies of `tests/rewrite.rs`'s

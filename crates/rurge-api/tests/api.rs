@@ -719,10 +719,12 @@ async fn features_collections_stop_and_unknown_paths() {
     let api = api().await;
     assert_eq!(
         get(&api, "/v1/features/scripting").await,
-        (200, json!({ "enabled": false }))
+        (200, json!({ "enabled": true }))
     );
-    let (status, _) = post(&api, "/v1/features/scripting", json!({ "enabled": true })).await;
-    assert_eq!(status, 501);
+    assert_eq!(
+        post(&api, "/v1/features/scripting", json!({ "enabled": true })).await,
+        (200, json!({}))
+    );
     assert_eq!(
         get(&api, "/v1/features/system_proxy").await,
         (200, json!({ "enabled": false }))
@@ -742,8 +744,8 @@ async fn features_collections_stop_and_unknown_paths() {
     );
     assert_eq!(
         get(&api, "/v1/features/scripting").await,
-        (200, json!({ "enabled": false })),
-        "only system_proxy, enhanced_mode, mitm, capture and rewrite are live"
+        (200, json!({ "enabled": true })),
+        "switching system_proxy leaves scripting as it was"
     );
     assert_eq!(
         post(
@@ -872,6 +874,156 @@ async fn the_capture_switch_is_read_switched_and_kept() {
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null);
     assert_eq!(saved["features"]["capture"], false);
+}
+
+/// The `scripting` switch (phase 5 M2 design 10.1): on unless `state.json`
+/// said otherwise, switched through the API, and what is switched is written
+/// to the second version of that file. No script runs in M2a; the switch is
+/// read by `GET /v1/scripting` and by M2b's runner.
+#[tokio::test]
+async fn the_scripting_switch_is_read_switched_and_kept() {
+    let api = api().await;
+    assert_eq!(
+        get(&api, "/v1/features/scripting").await,
+        (200, json!({ "enabled": true }))
+    );
+    assert_eq!(
+        post(&api, "/v1/features/scripting", json!({ "enabled": false })).await,
+        (200, json!({}))
+    );
+    assert_eq!(
+        get(&api, "/v1/features/scripting").await,
+        (200, json!({ "enabled": false }))
+    );
+    let saved: Value = std::fs::read_to_string(&api.state_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["features"]["scripting"], false);
+    assert_eq!(
+        post(&api, "/v1/features/scripting", json!({ "enabled": true })).await,
+        (200, json!({}))
+    );
+    assert_eq!(
+        get(&api, "/v1/features/scripting").await,
+        (200, json!({ "enabled": true }))
+    );
+}
+
+/// `GET /v1/scripting` lists the scripts of the generation in use in the order
+/// of `[Script]`, after the modules are laid: the module's line first, then the
+/// profile's, each with what the switch and the API give of it (phase 5 M2
+/// design 10.2).
+#[tokio::test]
+async fn scripting_lists_the_scripts_in_order() {
+    let closed = rurge_net::testing::closed_tcp_port();
+    let extra = "[Script]\nnightly = type=cron, cronexp=\"0 2 * * *\", script-path=cron.js, timeout=7, debug=true\n\
+resp = type=http-response, pattern=^http://a\\.test/, script-path=gone.js, requires-body=true, max-size=-1\n\
+ev = type=event, script-path=http://127.0.0.1:0/e.js\n"
+        .to_string()
+        .replace("127.0.0.1:0", &format!("127.0.0.1:{closed}"));
+    let api = api_built("", "", None, &extra, |dir| {
+        std::fs::write(dir.join("cron.js"), "// a test script\n").unwrap();
+        std::fs::write(
+            dir.join("m.sgmodule"),
+            "#!name=m\n[Script]\nfrom-m = type=generic, script-path=cron.js\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(rurge_engine::modules::STATE_FILE),
+            r#"{"version": 1, "modules": {"m": {"enabled": true}}}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = get(&api, "/v1/scripting").await;
+    assert_eq!(status, 200);
+    let scripts = body["scripts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"));
+    let names: Vec<&str> = scripts
+        .iter()
+        .map(|script| script["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, ["from-m", "nightly", "resp", "ev"], "{body}");
+
+    let cron = api.dir.path().join("cron.js").display().to_string();
+    assert_eq!(
+        scripts[1],
+        json!({
+            "name": "nightly",
+            "type": "cron",
+            "path": cron,
+            "local": true,
+            "available": true,
+            "cronexp": "0 2 * * *",
+            "timeout": 7,
+            "debug": true,
+            "fromModule": null,
+        }),
+        "{body}"
+    );
+
+    let resp = &scripts[2];
+    assert_eq!(resp["type"], "http-response", "{body}");
+    assert_eq!(resp["pattern"], "^http://a\\.test/", "{body}");
+    assert_eq!(resp["requiresBody"], true, "{body}");
+    assert_eq!(resp["maxSize"], -1, "{body}");
+    assert_eq!(resp["binaryBodyMode"], false, "{body}");
+    assert_eq!(resp["fullHeaderMode"], false, "{body}");
+    assert_eq!(resp["available"], false, "{body}");
+
+    let ev = &scripts[3];
+    assert_eq!(ev["type"], "event", "{body}");
+    assert_eq!(ev["local"], false, "{body}");
+    assert_eq!(ev["available"], false, "{body}");
+    assert_eq!(ev["eventName"], Value::Null, "{body}");
+    let path = ev["path"].as_str().unwrap_or_default();
+    assert!(path.starts_with("script "), "{path}");
+    assert!(
+        path.ends_with(&format!("(http://127.0.0.1:{closed}/…)")),
+        "{path}"
+    );
+
+    let module = &scripts[0];
+    assert_eq!(module["fromModule"], "m", "{body}");
+    assert_eq!(module["available"], true, "{body}");
+    assert_eq!(module["local"], true, "{body}");
+    for script in scripts {
+        assert!(script.get("argument").is_none(), "{script}");
+    }
+}
+
+/// A `[Script]` line may carry an `argument` and a URL with a token in it
+/// (`phase 5 M2 design 13`): `GET /v1/scripting` gives neither, and not whether
+/// an `argument` was written at all — the URL only up to its origin.
+#[tokio::test]
+async fn scripting_never_shows_an_argument_or_a_token() {
+    let closed = rurge_net::testing::closed_tcp_port();
+    let extra = "[Script]\nt = type=generic, script-path=https://user:S3CR3T-pw@127.0.0.1:0/s.js?token=S3CR3T-q, argument=\"k=S3CR3T-a,x\"\n\
+generic g argument=S3CR3T-b,script-path=g.js\n"
+        .to_string()
+        .replace("127.0.0.1:0", &format!("127.0.0.1:{closed}"));
+    let api = api_with_extra("", &extra).await;
+    let (status, body) = get(&api, "/v1/scripting").await;
+    assert_eq!(status, 200);
+    let scripts = body["scripts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"));
+    let names: Vec<&str> = scripts
+        .iter()
+        .map(|script| script["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, ["t", "g"], "{body}");
+    let path = scripts[0]["path"].as_str().unwrap_or_default();
+    assert!(
+        path.ends_with(&format!("(https://127.0.0.1:{closed}/…)")),
+        "{path}"
+    );
+    let shown = body.to_string();
+    assert!(!shown.contains("S3CR3T"), "{shown}");
+    assert!(!shown.contains("argument"), "{shown}");
 }
 
 /// The `mitm` switch (phase 4 M2 design 11.1): on unless `state.json` said
