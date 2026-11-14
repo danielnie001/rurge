@@ -1,8 +1,8 @@
 # rurge HTTP API（阶段 5）
 
-阶段 5 / M1（模块）的 API 参考。设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
+阶段 5 / M1（模块）与 M2a（脚本里不要引擎的部分）的 API 参考；M2a 的设计、计划与它新增和变了的写在后面「M2a」一节，这一段与下一段说的是 M1。M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
 
-**这一份写的是本地提交的行为：M1 的提交都在本地，CI 没有见过。** 下面每一处行为都只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI），没有手工验收。`modules/` 与 `modules.json` 在 Unix 上的权限（`0o700` 与 `0o600`）本机编译不到，CI 也还没有编译过。
+**这一份写的是本地提交的行为：M1 与 M2a 的提交都在本地，CI 没有见过。** 下面每一处行为都只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI），没有手工验收。`modules/` 与 `modules.json` 在 Unix 上的权限（`0o700` 与 `0o600`）本机编译不到，CI 也还没有编译过；M2a 的 `scripts/store/` 与 `scripts/logs/` 同样。
 
 ## M1 模块
 
@@ -328,3 +328,209 @@ Print the profile in effect, with the enabled modules applied, to stdout; the di
 - Dashboard 的模块页、`profile diff`、守护进程不在时用命令行管理模块、`rule match` / `rule explain` 报规则出自哪个模块、内部模块：都不在 M1（设计第 1 节「不做」一栏）。
 - `[Script]` 不生效：模块的 `[Script]` 行照样叠上去，也照样是 `W0016`，到阶段 5 / M2 才跑。`[Ponte]`、`[DHCP]`、`[Tailscale *]`、`[Panel]` 的行同样叠上而不生效。
 - `rurge module` 的九个命令都要一个运行中的守护进程；本机没有离线的模块管理（设计第 1 节）。
+
+## M2a 脚本里不要引擎的部分
+
+设计是 `docs/superpowers/specs/2026-11-13-phase5-m2-script-runtime-design.md`，计划是 `docs/superpowers/plans/2026-11-13-phase5-m2a-script-no-engine-plan.md`。M2a 做的是脚本里用不到 JavaScript 引擎的那一半：`[Script]` 一节被读出来、类型化（从 `W0016` 的名单拿掉），本机的脚本在载入时读一遍、URL 的脚本登记成外部资源，`scripting` 开关生效，`GET /v1/scripting` 列出脚本；另在新 crate `rurge-script` 里写了 cron 的时间表、`$persistentStore` 的存放、脚本的日志文件与运行器，它们有各自的用例，**还没有接到引擎上**。
+
+**M2a 做完时还没有任何脚本会运行**：没有 JavaScript 引擎（M2b，等项目所有者回答总设计 Q1），`http-request`、`rule`、`dns` 等挂接在 M3。下面写的是载入、诊断与 API 看得见的部分。
+
+### `[Script]` 的一行
+
+两种写法（手册）：现代形式 `名字 = key=value, …`，旧形式 `<类型> <值> <参数>`（例如 `http-response ^http://example.com script-path=x.js,requires-body=true`）。一行按下面的次序认，第一条成立的就是（设计第 3.1 节，`crates/rurge-config/src/script.rs` 的 `split_line`）：
+
+1. 在第一个 `=` 处切成左右两半，同别的定义行（`value.rs` 的 `split_definition`）；没有 `=`、或左半去掉首尾空白之后是空的：这一行不认（`W0050`，见「诊断」）。
+2. 左半里没有空格与制表符：现代形式，名字是左半。
+3. 这一行的第一个词（到第一个空格或制表符为止，照写的样子）按 ASCII 不分大小写是七种类型之一：试着照旧形式读。第一个词之后跳过空白，下一个词是值——可以整个包在 `"` 里（到下一个 `"` 为止，里面不转义；引号没有闭合就不是旧形式），否则到下一个空白为止，值是空的也不是旧形式；再跳过空白，余下的是空的、或余下的第一项是 `key=value` 而 `key` 去掉首尾空白之后不空、不带空格与制表符，旧形式成立。
+4. 否则是现代形式，名字是左半（名字里可以有空格：`My Script = type=cron,…`；`cron job = type=cron,…` 也是，它在第 3 步试旧形式时余下的第一项是 `= type=cron`，键是空的）。
+
+旧形式的值落到参数上：`http-request`、`http-response` 落到 `pattern`，`cron` 落到 `cronexp`，`event` 落到 `event-name`；`rule`、`dns`、`generic` 的值是名字。参数里又写了同一个键的，以值为准（值在前面，同一个键写了两次取第一个），不另告警。
+
+参数照现代形式右半的读法切（`value.rs` 的 `split_fields`：引号只在一项的开头或第一个 `=` 之后打开，括号里的逗号不切），键按 ASCII 不分大小写。
+
+### 名字
+
+- 现代形式：左半（去掉首尾空白）。旧形式：`rule`、`dns`、`generic` 是值（去掉首尾空白）；`http-request`、`http-response`、`cron`、`event` 取 `script-path` 的最后一段——去掉首尾空白，URL（`http://`、`https://` 开头，不分大小写）先去掉 `?` 与 `#` 之后的部分，再取最后一个 `/` 或 `\` 之后的部分；不做百分号解码。取出来是空的（例如 URL 以 `/` 结尾）：这一行不认（`W0050`）。
+- 名字区分大小写（同策略名）。同名的第二行不认（`W0051`）。比较在叠加之后的整节上做，模块的行在最前（M1），所以模块里定义的同名脚本盖过 Profile 的。
+
+### 15 个参数
+
+| 参数 | 取值 | 缺省 | 用于 | 写错了 |
+| ---- | ---- | ---- | ---- | ------ |
+| `type` | `http-request`、`http-response`、`rule`、`dns`、`event`、`cron`、`generic`，ASCII 不分大小写 | `generic` | 全部 | 不认这一行（`W0050`） |
+| `script-path` | 本机路径，或 `http://`、`https://` 开头（不分大小写）的 URL | 必填 | 全部 | 缺了或是空白：不认这一行（`W0050`）；URL 读不出：不认这一行（`W0012`） |
+| `script-update-interval` | 整数秒 | 86400 | URL 的脚本 | 不认这一行（`W0012`）；写在本机路径的脚本上是 `W0028`、忽略这一项 |
+| `timeout` | 大于 0 的整数秒 | 5 | 全部 | 不认这一行（`W0012`） |
+| `argument` | 任意文字 | 没有 | 全部 | — |
+| `engine` | `auto`、`jsc`、`webview`，不分大小写 | `auto` | 全部 | 不认这一行（`W0012`）；三种都收、不区分 |
+| `debug` | 布尔 | `false` | 全部 | 不认这一行（`W0012`） |
+| `pattern` | 正则（`fancy-regex`，同 `[URL Rewrite]` 等） | — | `http-request`、`http-response` 必填 | 缺了：不认这一行（`W0050`）；编不过：不认这一行（`W0012`，`{reason}` 是编译器的说明） |
+| `requires-body` | 布尔 | `false` | `http-request`、`http-response` | 不认这一行（`W0012`） |
+| `max-size` | `-1`（只受硬上限）或非负的整数字节 | 10485760 | `http-request`、`http-response` | 不认这一行（`W0012`）；M2 只读进类型，M3 才用 |
+| `binary-body-mode` | 布尔 | `false` | `http-request`、`http-response` | 不认这一行（`W0012`） |
+| `full-header-mode` | 布尔 | `false` | `http-request`、`http-response` | 不认这一行（`W0012`） |
+| `cronexp` | cron 表达式（见「cron 表达式」） | — | `cron` 必填 | 缺了：不认这一行（`W0050`）；读不出：不认这一行（`W0012`） |
+| `event-name` | `engine-started`、`profile-reloaded`、`network-changed`、`notification`，不分大小写 | 没有：永不运行（手册） | `event` | 不认这一行（`W0012`） |
+| `wake-system` | 布尔 | `false` | `cron` | 不认这一行（`W0012`）；收下、没有效果，不告警 |
+
+- 布尔照现有参数的读法（`value.rs` 的 `parse_bool`）：`true`、`1`、`yes` 与 `false`、`0`、`no`，不分大小写。
+- `script-update-interval` 读成 `i64`，0 与负数照收，交给资源管理器已有的处理（同 `RULE-SET` 的 `update-interval`）。
+- 不认识的键：`W0001`、忽略这一项，这一行照常。没有 `=` 的项（例如 `argument` 的值没加引号、逗号之后的那一段）也是 `W0001`，消息里不写它。
+- 用在不适用的类型上（例如 `cron` 写了 `pattern`、`rule` 写了 `cronexp`）：`W0028`、忽略这一项，不再读它的值，所以一个参数至多一条诊断。
+- 同一个键写了两次：取第一个（`ParamMap::get`），不另告警。
+- `argument` 的值在类型里是 `Secret<String>`，`Debug`、诊断与 API 都不显示它；脱敏视图（`GET /v1/profiles/current` 与模块的 `detail`）照两种写法各遮一遍（`crates/rurge-config/src/redact.rs`）。
+- 一行读的次序（计划 P5 ①）：先认名字（`W0050`），再看 `type`、`script-path`、必填的 `pattern` 与 `cronexp`（都是 `W0050`）——这几处有一处不合就不认这一行、不再往下说；然后逐项看键（`W0001`、`W0028`），再逐个读值：每个读不出的一条 `W0012`，都读完，有读不出的就不认这一行；值都读得出、`script-path` 又是本机路径时问 `Reach`（`W0033`，见「脚本的来源」），被拒的行不占名字；最后在整节上比名字（`W0051`）与 cron 的次数（`I0007`）。
+
+### 脚本的来源
+
+`script-path` 以 `http://` 或 `https://`（ASCII 不分大小写）开头的是 URL，别的都是本机路径（`file://` 也是：它读不到，成为缺失）。
+
+**本机路径**（设计第 6.1 节）：
+
+- 只在用户自己的文字里认：主 Profile、本地 include、本地模块（`Reach::Anywhere`）。托管配置的副本与别的下载到的文字（远程 include、已安装的模块）里写本机路径的行不认，给 `W0033`（见「诊断」）；下载到的文字里相对的路径同样拒绝，不照下载的地址拼成 URL。
+- 相对路径从 `-c` 那个 Profile 文件所在的目录算起；本地模块就在这个目录里，模块里的相对路径也从这里算。
+- **载入时读**：启动、重载、`rurge check` 与别的读 Profile 的命令每一次载入都读一遍。先看文件：不在是 `NotFound`，不是文件是 `NotAFile`，大于 **16 MiB** 的不读（`TooLarge`），别的读错是 `Unreadable`（系统的说明）；读出来去掉开头的一个 BOM，再按严格的 UTF-8 解（`NotUtf8`）。几行写的是同一个文件（按解析之后的路径）只读一次。
+- 读不成的脚本这一行照样留着（`GET /v1/scripting` 列它、`available` 是 `false`），每一行给一条 `W0052`。消息里的路径是这一行写的 `script-path`（去掉首尾空白），不是解析之后的路径，所以同一份 Profile 在各台机器上的消息相同；相对路径从哪里算由提示说。运行时不再重复告警。
+
+**URL**（设计第 6.2 节）：
+
+- `Url::parse` 读不出：不认这一行（`W0012`，`not a URL rurge can download`）。
+- 建运行时的时候（启动与每次重载），每个 URL 的脚本登记成一个外部资源，类型是 `script`（`GET /v1/external_resources` 每一项的 `type`），间隔是 `script-update-interval`；几行脚本用同一个 URL 时是同一个资源，间隔照资源管理器已有的规矩合并。标签是 `script <key 的前 8 个字符> (<scheme://host[:port]/…>)`：脚本的 URL 常把令牌放在查询里，列表与日志里只显示到源站（`rurge_config::remote::origin`）。
+- 下载到的文字照本机脚本的同一种读法检查（去掉一个 BOM 之后是严格的 UTF-8、不大于 16 MiB，`script::check_text`）；不合格的下载记为这一次失败、留着上一份好的副本，外部资源的 `error` 是 `it is larger than 16 MiB` 或 `it is not UTF-8`。
+- **启动不等下载**：还没有可用副本的 URL 脚本在 `GET /v1/scripting` 里 `available` 是 `false`；下载失败的日志照资源管理器已有的写法。
+- `fromModule`：URL 的脚本进 M1a 的 `Config::url_uses`（排在 Map Local 之后，按 `[Script]` 的次序），所以只由一个模块引用的脚本在 `GET /v1/external_resources` 里带这个模块的名字，`POST /v1/rurge/modules/update` 也就刷新它引用的脚本。
+
+### cron 表达式
+
+`cronexp` 在载入时读（`crates/rurge-config/src/cron.rs`），读不出的那一行不认（`W0012`，`{reason}` 见「诊断」）。
+
+- 段由一个或多个空格、制表符分开：**五段**（分、时、日、月、周）或**六段**（前加秒）。
+- 每段是逗号分开的项；每项是 `*`、一个数或 `a-b`，后面可以跟 `/n`（`n` 是不小于 1 的整数）。`*/n` 从这一段的最小值起每 `n` 个取一个，`a-b/n` 在区间里每 `n` 个取一个，`a/n` 当作 `a-最大值/n`（手册没有写，照 Quartz 等的读法，登记）。数只认 ASCII 数字（`+5` 读不出）。
+- 范围：秒与分 0 ～ 59、时 0 ～ 23、日 1 ～ 31、月 1 ～ 12、周 0 ～ 7（0 与 7 都是星期日）。月份 `jan` ～ `dec` 与星期 `sun` ～ `sat` 的英文缩写不分大小写，能用在区间里（`mon-fri`）。超出范围、`a > b`、空的项、`n` 是 0 或不是数：读不出。
+- 日与周（Vixie cron 的读法）：两段都不以 `*` 开头时满足其一就算，否则两段都要满足。
+- 永远不会到的表达式（例如 `0 0 31 2 *`）读得出、不告警。
+- 一小时里多于 10 次（秒一段里的个数乘分一段里的个数大于 10）：一条 `I0007`，照样运行（手册说 iOS 上会耗电；rurge 跑在桌面与服务器上，这是告知，不是告警，`rurge check --strict` 不因此失败）。
+- 下一次怎样算、夏令时的两种情形与错过的不补跑写在 `rurge-script` 的时间表里（设计第 5.3、5.4 节），M2b 接上；M2a 里 cron 脚本不运行。
+
+### `/v1/features/scripting`
+
+`GET` 给 `{"enabled":bool}`，是真实的状态。`POST {"enabled":bool}` 给 `{}`，并把开关写进 `state.json`（`version` 是 2，`features.scripting` 是布尔；设计第 10.1 节写的"答新的状态"由设计第 20 节第 8 条订正成 `{}`，同别的开关）。阶段 1 的参考（`docs/api/phase1.md`）里 `scripting` 恒为 `{"enabled":false}`、`POST` 回 501 的那两句由这里订正：M2a 起六个开关——`system_proxy`、`enhanced_mode`、`mitm`、`capture`、`rewrite`、`scripting`——都是活的，`POST /v1/features/{name}` 对认得的名字不再回 501，不认得的名字照旧 404。
+
+缺省是**开**（没设过时；总设计 P5-D21）。启动时 `state.json` 里记着的值由 `Engine::restore_switches` 装回开关，不写盘；第 1 版的 `state.json` 里的 `scripting` 不算使用者的选择，读的时候丢掉（同 `mitm`、`capture`、`rewrite`，见 `docs/api/phase4.md` 的「`state.json` 第 2 版」）。重载不改它。
+
+`POST` 之后有一行 INFO（L9，`crates/rurge-api/src/routes/features.rs`）：消息 `scripting switched via http-api`，字段 `enabled`（`true` / `false`）。
+
+**M2a 里这个开关没有看得见的效果**：没有脚本在跑；`GET /v1/scripting` 不按它过滤，关着时照样列出每一个脚本。M2b 起运行器在提交时与从队列取出时各读一次（设计第 9.3 节，见下面「`rurge-script`」一节的运行器）。
+
+用例 `the_scripting_switch_is_read_switched_and_kept`（`crates/rurge-api/tests/api.rs`：缺省开、切换、`state.json` 的 `version` 2 与 `features.scripting`）、`the_scripting_switch_is_kept_in_state_json_and_restored`（`crates/rurge-engine/tests/capture.rs`：没设过时是开、存下的值装回）。
+
+### `GET /v1/scripting`
+
+给 `{"scripts":[…]}`：在用的这一代配置里认下来的每一行 `[Script]` 一项，按 `[Script]` 的次序，模块叠上之后的（模块的行在 Profile 自己的行之前，同 M1 的行式节）。阶段 1 的参考里恒为 `{"scripts":[]}` 的那一行由这里订正。不认的行（`W0050`、`W0051`、值读不出的 `W0012`、被 `Reach` 拒绝的 `W0033`）不在里面；认下来而文字读不成的（`W0052`）在里面，`available` 是 `false`。手册没有给这个端点的形状，下面是 rurge 的（设计第 10.2 节）。一个 `cron` 脚本的例子（对象的键照 rurge 输出的样子按字母排；不要依赖键的次序）：
+
+```json
+{"scripts":[{"available":true,"cronexp":"0 2 * * *","debug":true,"fromModule":null,"local":true,"name":"nightly","path":"/etc/rurge/cron.js","timeout":7,"type":"cron"}]}
+```
+
+每一项都有的八个键：
+
+- `name`：脚本名（见「名字」）。
+- `type`：手册的写法，`http-request`、`http-response`、`rule`、`dns`、`event`、`cron`、`generic` 之一。
+- `path`：本机的脚本是解析之后的路径（相对路径从 `-c` 那个 Profile 文件所在的目录算起，见「脚本的来源」）；URL 的脚本是它那个外部资源的标签 `script <key 的前 8 个字符> (<scheme://host[:port]/…>)`，与 `GET /v1/external_resources` 那一项的 `path` 相同，**不是 URL**——用户名、口令、路径与查询都不在里面。
+- `local`：是不是本机路径。
+- `available`：本机的脚本是这一次载入读到了文字；URL 的脚本是它的资源手里有一份可用的副本（下载到的，或数据目录里缓存着的；下载失败了而手里留着上一份的也算）。
+- `timeout`：秒，整数（缺省 5）。
+- `debug`：布尔（缺省 `false`）。
+- `fromModule`：这一行来自哪个模块的名字；Profile 自己的行（include 进来的也算）是 `null`。按这一行所在的文件对 M1 的 `Config::modules`，同 `GET /v1/external_resources` 的 `fromModule` 的那张表。
+
+按类型多的键：
+
+- `http-request` 与 `http-response`：`pattern`（正则照写的样子）、`requiresBody`、`maxSize`（字节数；`-1` 表示只受 M3 的硬上限）、`binaryBodyMode`、`fullHeaderMode`。
+- `cron`：`cronexp`（照写的样子，去掉首尾空白）。
+- `event`：`eventName`（手册的写法：`engine-started`、`profile-reloaded`、`network-changed`、`notification` 之一；没写时是 `null`）。
+- `rule`、`dns`、`generic` 不多键。
+
+**从不给 `argument`**：它的值不给，有没有写 `argument` 也不给（设计第 13 节）；脚本的文字也不给。M2b 每项多一个 `runs`（设计第 9.4 节的计数），M2a 里没有这个键。
+
+用例 `scripting_lists_the_scripts_in_order`（`crates/rurge-api/tests/api.rs`：模块的行在前、`cron` 一项整个对上、`http-response` 的五个键、没有副本的 URL 脚本与它的标签）、`scripting_never_shows_an_argument_or_a_token`（URL 里的口令与查询、两种写法的 `argument` 都不出现，连 `argument` 这个词也没有）、`an_engine_lists_its_scripts`（`crates/rurge-engine/tests/external_resources.rs`：`Engine::scripts()` 的次序、`fromModule`、`available` 的两种情形、标签与外部资源列表相同）。
+
+### 诊断
+
+`[Script]` 的诊断都指那一行，消息以 `[Script] ` 开头，认得出名字的带上名字；值本身不进消息（`argument` 从不进）。照兼容性原则只告警、不让载入失败。新的码是 `W0050`、`W0051`、`W0052` 与 `I0007`，沿用的是 `W0001`、`W0012`、`W0028` 与 `W0033`（`crates/rurge-config/src/diagnostic.rs`）。`W0016`（解析了但不生效的节）的消息里不再有 `[Script]`。
+
+| 码 | 何时 | 消息的样子 |
+| -- | ---- | ---------- |
+| `W0050` | 没有名字：没有 `=`、左半是空的、旧形式的名字取出来是空的 | `[Script]: the line has no script name; the line is ignored` |
+| `W0050` | 缺 `script-path`，或它是空白 | ``[Script] `<名字>`: `script-path` is required; the line is ignored`` |
+| `W0050` | 不认识的 `type`（`<值>` 是写的样子，去掉首尾空白） | ``[Script] `<名字>`: unknown script type `<值>`; the line is ignored`` |
+| `W0050` | `http-request`、`http-response` 缺 `pattern`，`cron` 缺 `cronexp`（只看写没写：`pattern=` 算写了） | ``[Script] `<名字>`: `<参数>` is required for a `<类型>` script; the line is ignored`` |
+| `W0012` | 一个参数的值读不出（`<原因>` 见下） | ``[Script] `<名字>`: invalid `<参数>`: <原因>; the line is ignored`` |
+| `W0051` | 同名的第二行 | ``[Script] `<名字>`: a script of this name is already defined; the line is ignored`` |
+| `W0001` | 不认识的键，键是普通的名字 | ``[Script] `<名字>`: unknown parameter `<键>` ignored`` |
+| `W0001` | 不认识的键不是普通的名字，或没有 `=` 的项 | ``[Script] `<名字>`: unknown parameter ignored`` |
+| `W0028` | 参数不适用于这个类型（`<参数>` 是小写的键） | ``[Script] `<名字>`: `<参数>` does not apply to `<类型>` scripts; ignored`` |
+| `W0028` | 本机路径的脚本写了 `script-update-interval` | ``[Script] `<名字>`: `script-update-interval` does not apply to a local script; ignored`` |
+| `W0033` | 托管配置的副本里写了本机路径 | ``[Script] `<名字>`: the downloaded copy of a managed profile cannot run a local script; the line is ignored`` |
+| `W0033` | 别的下载到的文字（远程 include、已安装的模块）里写了本机路径 | ``[Script] `<名字>`: a downloaded file cannot run a local script; the line is ignored`` |
+| `W0052` | 本机的脚本读不成（`<路径>` 是写的 `script-path`，`<为什么>` 见下）；这一行留着 | ``[Script] `<名字>`: the script `<路径>` cannot be used: <为什么>; it has no effect until it can`` |
+| `I0007` | cron 一小时里多于 10 次（这一条是告知，不是告警） | ``[Script] `<名字>`: `cronexp` fires more than 10 times an hour`` |
+
+`W0012` 的 `<原因>`：
+
+| 参数 | 文字 |
+| ---- | ---- |
+| `script-path`（`http://`、`https://` 开头而 URL 读不出） | `not a URL rurge can download` |
+| `script-update-interval` | `expected a whole number of seconds` |
+| `timeout` | `expected a whole number of seconds greater than 0` |
+| `engine` | `expected auto, jsc or webview` |
+| `debug`、`requires-body`、`binary-body-mode`、`full-header-mode`、`wake-system` | `expected true or false` |
+| `max-size` | `expected -1 or a number of bytes` |
+| `event-name` | `expected engine-started, profile-reloaded, network-changed or notification` |
+| `pattern` | 正则编译器（`fancy-regex`）的说明 |
+| `cronexp`：段数不是 5 或 6（`<n>` 是段数，空的是 0） | `expected 5 or 6 fields, found <n>` |
+| `cronexp`：一段里的一项读不出（`<段>` 是 `second`、`minute`、`hour`、`day`、`month`、`weekday`，`<项>` 是那一项写的样子） | ``invalid <段> field `<项>` `` |
+
+`W0052` 的 `<为什么>`（同一句也是 URL 脚本下载之后检查不过时外部资源的 `error`）：`it does not exist`、`it is not a file`、`it is larger than 16 MiB`、`it is not UTF-8`，读错时是系统的说明（`std::io::Error` 的文字）。
+
+提示（`codes::hint`，照项目对提示的规矩：一句 ASCII、小写开头、无句号）：
+
+- `W0050` 的四处各有各的：没有名字 `start the line with a name and an equals sign`；缺 `script-path` `give the script a script-path`；不认识的 `type` `use http-request, http-response, rule, dns, event, cron or generic`；缺必填的参数 `add the parameter this type of script needs`。
+- `W0051`：`give each script a name of its own`；`I0007`：`rurge runs it as written; on iOS, Surge warns that it costs battery`。
+- `W0052` 的五种原因各有各的：不在 `a relative path starts at the folder of the profile`；不是文件 ``point `script-path` at a file``；太大 `a script may be at most 16 MiB`；不是 UTF-8 `save the script as UTF-8`；读错 `check that rurge may read the file`。
+- `W0033` 的两处：托管配置的副本 ``give `script-path` a URL instead``；别的下载到的文字 `write the line in the local profile to run a local script`。
+- `W0001` 照它的缺省提示（`check the spelling against the Surge manual, or remove it`）；`W0012` 与 `W0028` 没有提示，同它们在别处。
+
+### `rurge-script`：写好了、还没有接上的四样
+
+新 crate `rurge-script` 不认识 JavaScript：下面四样各有用例，M2b 接上引擎时才在运行中出现。M2a 里守护进程不建它们，数据目录里也不会出现 `scripts/` 目录。
+
+- **cron 的时间表**（`schedule.rs`，设计第 5.3、5.4 节）：下一次在本地的墙上时间里往后找，从 `after` 的下一秒（六段）或下一分钟的第 0 秒（五段）起，逐段跳、不逐秒试，至多往后找 9 年，找不到就是不会定时运行。夏令时开始时跳过的那一段本地时间**跳过**；结束时出现两次的那一段**只认早的那一次**，所以每 5 分钟一次的表达式在重复的那一小时里停下（登记）。到点时晚于应到的时刻 **60 秒**以上的不跑（机器睡过、墙上的时钟往前跳：错过的不补跑），下一次从当时重新算。它是纯的：时间由调用方给，不读时钟、不起线程。
+- **`$persistentStore` 的存放**（`store.rs`，设计第 7 节）：数据目录下的 `scripts/store/`，第一次写时建，每项一个文件，文件里就是值本身（UTF-8）。一项的身份是 `key:` 加键（任何脚本给同一个键就是同一项），或省略键时 `path:` 加这一行写的 `script-path`（去掉首尾空白）；键是空的、带 `/`、`\` 或 NUL、恰好是 `.` 或 `..` 的不收。文件名是可读的部分（键或 `script-path` 的最后一段，字母、数字、`-`、`_` 之外换成 `_`，至多 48 个字符）加 `-` 加身份的 SHA-256 的前 8 个字节（16 个十六进制数字）。值至多 **32 MiB**；写是先写同目录的临时文件再改名替换，后写的赢；Unix 上文件 `0o600`、目录 `0o700`。
+- **日志文件**（`logs.rs`，设计第 8 节）：数据目录下的 `scripts/logs/`，每个脚本一个文件，文件名照上面的办法由 `name:` 加脚本名得来，后缀 `.log`。一条记录写成 `[<sessionID>] <文字>` 加一个换行，至多 **512 KiB**，超了在字符的边界上截断、接 ` [truncated]`；文件再写就超过 **2 MiB** 时先改名成 `.log.1`（替换上一个）再开新的，所以每个脚本至多 4 MiB。Unix 上文件 `0o600`、目录 `0o700`。
+- **运行器**（`runner.rs`，设计第 9 节）：一个先进先出的队列加固定数目的工作线程（名字是 `rurge-script-<i>`，各 8 MiB 的栈）；系统不给线程时 `Runner::new` 先关掉已经起了的，再交回这个错误。一次运行的时限从进队列算起：排着队就到了时限的不跑，结局是 `timeout`；跑着到了时限的由执行者看到 `interrupted()` 变真之后停下。`scripting` 开关看两次——提交时关着立刻是 `disabled`，工作线程取到时关着也是 `disabled`——已经交给执行者的跑完。`submit_exclusive`（给 cron 用）在同一个名字已有一次在排队或在跑时立刻是 `skipped`。结局有十种（见下面日志行一节的 `<outcome>`）；执行者在 rurge 里 panic 是 `failed`，那个工作线程照旧去取下一项。每个脚本名按结局计数，并累计排队与运行的毫秒，计数跟着运行器活着。关闭（`close`）之后的提交立刻是 `cancelled`；它把排着队的各项以 `cancelled` 结束、叫醒在等的执行者，再至多等给定的时间让工作线程退出，等不到的不再管；再调一次立刻返回，丢掉运行器时以零等待关闭。拿到一次运行的结局时它已经不算在途，所以紧接着对同一个名字 `submit_exclusive` 不会是 `skipped`；提交时就结束的三种（关闭之后的 `cancelled`、开关关着的 `disabled`、`skipped`）与关闭时清掉的排队项，排队与运行的毫秒都记 0。
+
+### rurge 的日志行
+
+M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上运行器之后才会出现。消息里不写键、值、`argument` 与异常的消息：存储只写身份的哈希（`<hash>` 是身份的 SHA-256 的前 8 个字节），日志文件只写脚本名。
+
+| # | 级别 | 何时 | 消息 |
+| - | ---- | ---- | ---- |
+| L1 | DEBUG | 写存储的一项失败 | `cannot write the persistent store item <hash>: <error>` |
+| L2 | DEBUG | 读存储的一项：文件大于 32 MiB | `cannot read the persistent store item <hash>: it is larger than 32 MiB` |
+| L3 | DEBUG | 读存储的一项：不是 UTF-8 | `cannot read the persistent store item <hash>: it is not UTF-8` |
+| L4 | DEBUG | 读存储的一项：读错 | `cannot read the persistent store item <hash>: <error>` |
+| L5 | 一个脚本名第一次 WARN，之后 DEBUG | 写脚本的日志文件失败 | ``cannot write the log of script `<name>`: <error>`` |
+| L6 | DEBUG | 一次运行结束 | ``script `<name>` (<kind>) ended: <outcome>, queued <q> ms, ran <r> ms`` |
+| L7 | WARN | 一次运行没有效果地结束（`timeout`、`exception`、`out-of-memory`、`no-done`） | ``script `<name>` (<kind>) ended without effect: <outcome>`` |
+| L8 | WARN | 执行者在 rurge 里 panic（`failed`） | ``script `<name>` failed inside rurge`` |
+| L9 | INFO | `POST /v1/features/scripting`（带字段 `enabled`） | `scripting switched via http-api` |
+
+`<error>` 是系统的说明（`std::io::Error` 的文字），`<kind>` 是脚本的类型（`http-request` 等），`<outcome>` 是结局的英文名：`done`、`timeout`、`exception`、`out-of-memory`、`no-done`、`missing`、`disabled`、`skipped`、`cancelled`、`failed`。
+
+### 没有覆盖的
+
+- **没有任何脚本会运行**：`[Script]` 的行读进类型、本机的脚本读进内存、URL 的脚本下载进缓存，没有一行 JavaScript 被执行（M2b 等项目所有者回答总设计 Q1）；`SCRIPT` 规则与 `[Host]` 的 `script:` 照旧（M3）；上面「`rurge-script`」一节的四样只在各自的用例里跑过，守护进程不建它们，数据目录里不会出现 `scripts/`。
+- 上面 M1 一节「没有覆盖的」第四条说模块的 `[Script]` 行"照样是 `W0016`"：M2a 起不是了，`[Script]` 从 `W0016` 的名单拿掉，模块的 `[Script]` 行与 Profile 的一样读进类型、照样不运行。
+- 没有手工验收（M2a 没有看得见的运行行为，三个平台上跑脚本的条目在 M2b 收尾时加）；**M2a 的提交都在本地，CI 没有见过**，上面每一条只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过。
+- Unix 上的权限（`scripts/store/`、`scripts/logs/` 的 `0o700` 与其中文件的 `0o600`）与两条只在 Unix 上编译的用例本机编译不到，CI 也还没有编译过。
+- 设计第 17 节归项目所有者的几条里，落在 M2a 的代码上的是三条：夏令时结束时重复的那一小时里比一小时更密的 cron 停一小时；机器睡过、时钟往前跳，迟于 60 秒才发现到点的 cron 不跑；`$persistentStore` 的键不分脚本，任何脚本（包括装上的模块里的）给出同一个键就读写同一项。其余两条（`surge-build` 的取法、`console` 上只有 `log`）在 M2b。
