@@ -629,3 +629,7 @@ pub struct ScriptJob {
 6. 第 9.1 节说 `Failed` 写 ``script `{name}` failed inside rurge``，第 9.4 节说 WARN 的几种另写 ``script `{name}` ({kind}) ended without effect: {outcome}``，两句合起来 `Failed` 会有两行 WARN：`Failed` 只写前一行（计划 P8 ⑦）。
 7. 第 8 节的日志文件：一条记录的 512 KiB 量在文字上（不含 `[{sessionID}] ` 与换行）；"写到 2 MiB 时改名"改成写之前看——现有的文件不空、加上这一条会超过 2 MiB，就先改名再写，于是每个文件不大于 2 MiB（一条记录本身不大于它时）（计划 P7 ④）。
 8. 第 10.1 节 `POST /v1/features/scripting` "答新的状态"：同已经生效的五个开关，答 `{}`（计划 P9 ④）。
+
+## 21. 后来的设计对本文的订正
+
+- M3（HTTP、规则与 DNS 的挂接）：[`2026-11-15-phase5-m3-script-hooks-design.md`](2026-11-15-phase5-m3-script-hooks-design.md) 第 17 节第 7 条：第 9.1 节说 M3 要请求与应答的结果时给 `Outcome::Done` 加上结果；`Outcome` 不改，结果经 `ScriptJob::report` 交回（那份设计第 10.2 节）。
