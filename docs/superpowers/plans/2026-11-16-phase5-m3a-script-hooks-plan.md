@@ -1058,6 +1058,7 @@ struct Run {
 | 13 | 1 | 执行者的裁定：`run` 里失败查找的那一段抽成 `dns_failed_on` 时是八个参数（算 `self`），撞 clippy 的 `too_many_arguments`（7）；把失败的查找包成 `FailedLookup { host, error, started }`，签名少一个参数，备注、`collect_notes`、跟踪一步与 `dns_failed` 的次序与文字都不变 | 本提交 |
 | 14 | 1 | 照实记：骨架（`Matcher::Script` 照旧交回不匹配并推 N4、`with_scripts` 只存不用）编得过，但 `EvalCtx` 的 `script_answers`、`pending_script` 与 `PendingScript` 的两个字段那时没人读，有两个 `dead_code` 警告；实现之后没有警告，门禁三步的退出码都是 0 | 本提交 |
 | 15 | 1 | 任务 1 之后的门禁：97 个结果行、5707 通过、0 失败、33 忽略（比任务 0 之后多 14，与第 10 行 ② 平移之后的一致），一台机器上的一次运行、不是 CI；循环二十遍 `engine::tests::script` 全过；`--test corpus` 与 `--test modules` 的快照不变 | 本提交 |
+| 16 | 1 | 协调者评审任务 1（`8619828`，第 11 ～ 15 行）。**核过的**：门禁的日志重数 97 个结果行、5707 通过、0 失败、33 忽略，没有以 `STATUS_` 退出的二进制（一台机器上的一次运行，不是 CI）；两份循环日志各二十遍、每遍 14 条全过；提交只改 `crates/rurge-rules/src/` 的五个文件、`policy.rs` 的一行与计划；协调者自己跑的 `cargo fmt --all --check` 退出 0；N1 ～ N7 的文字在 `engine.rs` 与 `matcher.rs` 里对得上；提交说明没有弯引号与署名行，带本机账户名的文件 26 个。驱动的循环逐行读过：每转一圈多知道一样（进程、目标的地址、一个脚本的答复），重复要同一样的三处各有 `debug_assert!` 并以不匹配收场；等宿主的地方是 `await`、没有另起任务，调用方丢掉求值时宿主的等待跟着丢掉；没有宿主时 `Matcher::Script` 照旧交回不匹配、推原来的那一条备注。**协调者的裁定**：① 接受任务 1，不进修正轮。② 派工单第 6 条提示写错了：它说逻辑规则里嵌着的 `SCRIPT` 不为脚本解析；设计第 5.4 节写的是顶层规则的 `requires-resolve` 作用于这条规则里所有的 `SCRIPT`，只有规则集里的不解析。执行者照设计做的（`rule.params.requires_resolve && !pending.in_set`），是对的。③ 第 12 行（第 4 条用例拆成两个 Profile、红用改坏验证补）与第 13 行（`FailedLookup`）照执行者的裁定。④ 执行者的顾虑：一条规则里脚本的备注排在这条规则别的备注之前、脚本备注的 DEBUG 行没有用例——都不改，前者没有宿主时不出现，后者只带规则的下标与备注的文字（名字不是名字时不带名字） | 本提交 |
 
 ## 延后事项
 
