@@ -1090,8 +1090,10 @@ pub fn from_profile(
     };
 
     // [Script]: the lines that were kept, read as the section has them after
-    // the modules are laid.
-    let scripts = script::parse(
+    // the modules are laid. The lines dropped for their local path alone come
+    // back with them: the names they carry count as defined for what a
+    // `SCRIPT` rule or a `[Host]` entry references (`phase 5 M3 design 3.3`).
+    let parsed = script::parse(
         profile
             .section("Script")
             .into_iter()
@@ -1177,7 +1179,7 @@ pub fn from_profile(
         ssid_settings,
         ip_rewrite,
         rewrite,
-        scripts,
+        scripts: parsed.scripts,
         script_texts: BTreeMap::new(),
         deferred,
         managed,
@@ -1199,6 +1201,10 @@ pub fn from_profile(
         &group_reach,
         &mut diags,
     );
+    // What a `SCRIPT` rule and a `[Host]` `script:` value reference: a script
+    // of this load, or a line `Reach` refused for its local path alone
+    // (`phase 5 M3 design 3.1` to `3.3`).
+    script_references(&config, &parsed.refused, &mut diags);
     Loaded {
         config,
         diagnostics: diags,
@@ -1480,6 +1486,113 @@ fn set_kind_conflicts(config: &Config, diags: &mut Diagnostics) {
                 .at(span.clone()),
             );
         }
+    }
+}
+
+/// The scripts a rule names, at any depth of a logical rule, each on the line
+/// that holds the rule.
+fn collect_script_refs<'a>(kind: &'a RuleKind, span: &'a Span, out: &mut Vec<(&'a str, &'a Span)>) {
+    match kind {
+        RuleKind::Script(name) => out.push((name.as_str(), span)),
+        RuleKind::And(subs) | RuleKind::Or(subs) => {
+            for sub in subs {
+                collect_script_refs(&sub.kind, span, out);
+            }
+        }
+        RuleKind::Not(sub) => collect_script_refs(&sub.kind, span, out),
+        _ => {}
+    }
+}
+
+/// What a reference says of the script it names: the name when it may be
+/// written down, and the type when the type is the point (`phase 5 M3 design
+/// 11`). `wanted` is the type the reference needs, `rule` or `dns`.
+fn reference(name: &str, defined: Option<&str>, wanted: &str) -> String {
+    // a text that is no name is not quoted: what was written in its place can
+    // be a password (`E0007`)
+    let shown = (!name.is_empty() && is_name(name)).then_some(name);
+    match (defined, shown) {
+        (None, Some(n)) => format!("unknown script `{n}`"),
+        (None, None) => "an unknown script".to_string(),
+        (Some(kind), Some(n)) => format!("script `{n}` of type `{kind}`, not `{wanted}`"),
+        (Some(kind), None) => format!("a script of type `{kind}`, not `{wanted}`"),
+    }
+}
+
+/// `E0025` and `E0026`: the scripts the `SCRIPT` rules — at any depth of
+/// `AND` / `OR` / `NOT`, in `[Rule]` and in the inline sets — and the
+/// `script:` values of `[Host]` reference (`phase 5 M3 design 3.1`, `3.2`,
+/// `11`).
+///
+/// The names are compared as written. A name is defined by a script of this
+/// load, or by a `[Script]` line dropped for its local path alone: refusing a
+/// local path is rurge's own rule, and a Surge profile that names one is a
+/// good profile (`phase 5 M3 design 3.3`). A line that was not kept for any
+/// other reason took no name and defines none.
+fn script_references(config: &Config, refused: &[script::Refused], diags: &mut Diagnostics) {
+    // One table for the whole profile: a module may bring many scripts and
+    // many rules, and a walk over the scripts for each reference would make
+    // the load quadratic in them.
+    let mut defined: HashMap<&str, &'static str> = HashMap::new();
+    for script in &config.scripts {
+        defined
+            .entry(script.name.as_str())
+            .or_insert(script.kind.name());
+    }
+    // A refused line takes no name of the load, so a script of the same name
+    // from a text the user wrote is the one that counts.
+    for line in refused {
+        defined.entry(line.name.as_str()).or_insert(line.kind);
+    }
+
+    // The rules, the inline sets and then `[Host]`, in the order `Config` keeps
+    // them (`E0024` reads them in the same order).
+    let mut rules: Vec<(&str, &Span)> = Vec::new();
+    for rule in &config.rules {
+        collect_script_refs(&rule.kind, &rule.span, &mut rules);
+    }
+    // a line of an inline set has no line of its own: the set's stands for it
+    for set in &config.rulesets {
+        for line in &set.rules {
+            collect_script_refs(&line.kind, &set.span, &mut rules);
+        }
+    }
+    for (name, span) in rules {
+        let found = defined.get(name).copied();
+        let code = match found {
+            None => codes::E_UNKNOWN_SCRIPT_REF,
+            Some("rule") => continue,
+            Some(_) => codes::E_SCRIPT_TYPE_MISMATCH,
+        };
+        diags.push(
+            Diagnostic::error(
+                code,
+                format!("rule references {}", reference(name, found, "rule")),
+            )
+            .at(span.clone()),
+        );
+    }
+    for host in &config.hosts {
+        let HostValue::Script(name) = &host.value else {
+            continue;
+        };
+        let found = defined.get(name.as_str()).copied();
+        let code = match found {
+            None => codes::E_UNKNOWN_SCRIPT_REF,
+            Some("dns") => continue,
+            Some(_) => codes::E_SCRIPT_TYPE_MISMATCH,
+        };
+        diags.push(
+            Diagnostic::error(
+                code,
+                format!(
+                    "[Host] `{}` references {}",
+                    host.raw_key,
+                    reference(name, found, "dns")
+                ),
+            )
+            .at(host.span.clone()),
+        );
     }
 }
 
@@ -3328,7 +3441,10 @@ New = ss, 127.0.0.1, 8388, encrypt-method=aes-256-gcm, password=s3cret\n\
             opts.capabilities.rule_types.remove("PROCESS-NAME");
             opts.capabilities.rule_types.remove("SCRIPT");
             let l = from_text(
-                &format!("[Proxy]\nP = http, p.test, 80\n[Rule]\n{rules}\nFINAL,DIRECT\n"),
+                &format!(
+                    "[Proxy]\nP = http, p.test, 80\n[Rule]\n{rules}\nFINAL,DIRECT\n\
+[Script]\ns = type=rule, script-path=http://127.0.0.1/s.js\n"
+                ),
                 Path::new("/p/t.conf"),
                 &opts,
             );
@@ -6910,5 +7026,284 @@ s = type=generic, script-path=https://sets.example/s.js\n",
                 ("https://sets.example/s.js", 13),
             ]
         );
+    }
+
+    /// The `E0025` and `E0026` of a load, as the code, the line and the
+    /// message (`phase 5 M3 design 3, 11`).
+    fn script_refs(l: &Loaded) -> Vec<(&'static str, u32, String)> {
+        l.diagnostics
+            .iter()
+            .filter(|d| {
+                d.code == codes::E_UNKNOWN_SCRIPT_REF || d.code == codes::E_SCRIPT_TYPE_MISMATCH
+            })
+            .map(|d| {
+                (
+                    d.code,
+                    d.span.as_ref().map_or(0, |s| s.line),
+                    d.message.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// A profile at `/p/t.conf`, and the `E0025` and `E0026` it got.
+    fn refs(text: &str) -> (Loaded, Vec<(&'static str, u32, String)>) {
+        let l = from_text(text, Path::new("/p/t.conf"), &LoadOptions::for_tests());
+        let found = script_refs(&l);
+        (l, found)
+    }
+
+    /// A `SCRIPT` rule names a script of type `rule`: one no `[Script]` line
+    /// defines is `E0025`, one of another type is `E0026` (`phase 5 M3 design
+    /// 3.1`). The script of a URL is no file the load reads.
+    #[test]
+    fn script_refs_name_scripts_that_exist() {
+        let (l, found) = refs("[Rule]\nSCRIPT,nope,DIRECT\nFINAL,DIRECT\n");
+        assert_eq!(
+            found,
+            [(
+                codes::E_UNKNOWN_SCRIPT_REF,
+                2,
+                "rule references unknown script `nope`".to_string()
+            )]
+        );
+        assert!(
+            l.diagnostics.has_errors(),
+            "an error, so that `rurge run` stays down"
+        );
+
+        let (_, found) = refs(
+            "[Script]\nnope = type=dns, script-path=http://127.0.0.1/n.js\n\
+[Rule]\nSCRIPT,nope,DIRECT\nFINAL,DIRECT\n",
+        );
+        assert_eq!(
+            found,
+            [(
+                codes::E_SCRIPT_TYPE_MISMATCH,
+                4,
+                "rule references script `nope` of type `dns`, not `rule`".to_string()
+            )]
+        );
+
+        // the type the rule needs: nothing is said
+        let (l, found) = refs(
+            "[Script]\nnope = type=rule, script-path=http://127.0.0.1/n.js\n\
+[Rule]\nSCRIPT,nope,DIRECT\nFINAL,DIRECT\n",
+        );
+        assert_eq!(found, []);
+        assert!(
+            !l.diagnostics.has_errors(),
+            "{:?}",
+            l.diagnostics.clone().into_vec()
+        );
+    }
+
+    /// A `SCRIPT` inside `AND`, `OR` or `NOT` is a reference as the one a rule
+    /// makes on its own; a line of an inline set has no line of its own, so the
+    /// diagnostic is at the set's (`phase 5 M3 design 3.2`, `E0024`).
+    #[test]
+    fn script_refs_are_looked_for_at_every_depth() {
+        let (_, found) = refs(
+            "[Rule]\nAND,((SCRIPT,a),(DEST-PORT,443)),DIRECT\n\
+OR,((DOMAIN,x.test),(NOT,((SCRIPT,b)))),DIRECT\n\
+NOT,((SCRIPT,c)),DIRECT\nFINAL,DIRECT\n",
+        );
+        assert_eq!(
+            found,
+            [
+                (
+                    codes::E_UNKNOWN_SCRIPT_REF,
+                    2,
+                    "rule references unknown script `a`".to_string()
+                ),
+                (
+                    codes::E_UNKNOWN_SCRIPT_REF,
+                    3,
+                    "rule references unknown script `b`".to_string()
+                ),
+                (
+                    codes::E_UNKNOWN_SCRIPT_REF,
+                    4,
+                    "rule references unknown script `c`".to_string()
+                ),
+            ]
+        );
+        let (_, found) = refs(
+            "[Rule]\nRULE-SET,Inline,DIRECT\nFINAL,DIRECT\n\
+[Ruleset Inline]\nSCRIPT,d\n",
+        );
+        assert_eq!(
+            found,
+            [(
+                codes::E_UNKNOWN_SCRIPT_REF,
+                4,
+                "rule references unknown script `d`".to_string()
+            )]
+        );
+    }
+
+    /// A `[Host]` entry whose value is `script:` names a script of type `dns`;
+    /// the key it shows is the entry's own, `raw_key` (`phase 5 M3 design 3.1,
+    /// 11`).
+    #[test]
+    fn script_refs_in_host_name_dns_scripts() {
+        let (_, found) = refs("[Host]\n*.x.test = script:nope\n[Rule]\nFINAL,DIRECT\n");
+        assert_eq!(
+            found,
+            [(
+                codes::E_UNKNOWN_SCRIPT_REF,
+                2,
+                "[Host] `*.x.test` references unknown script `nope`".to_string()
+            )]
+        );
+
+        let (_, found) = refs(
+            "[Script]\nnope = type=rule, script-path=http://127.0.0.1/n.js\n\
+[Host]\n*.x.test = script:nope\n[Rule]\nFINAL,DIRECT\n",
+        );
+        assert_eq!(
+            found,
+            [(
+                codes::E_SCRIPT_TYPE_MISMATCH,
+                4,
+                "[Host] `*.x.test` references script `nope` of type `rule`, not `dns`".to_string()
+            )]
+        );
+
+        let (_, found) =
+            refs("[Host]\nDOMAIN-SET:http://127.0.0.1/d.txt = script:nope\n[Rule]\nFINAL,DIRECT\n");
+        assert_eq!(
+            found,
+            [(
+                codes::E_UNKNOWN_SCRIPT_REF,
+                2,
+                "[Host] `DOMAIN-SET:http://127.0.0.1/d.txt` references unknown script `nope`"
+                    .to_string()
+            )]
+        );
+
+        // the type the entry needs: nothing is said
+        let (l, found) = refs(
+            "[Script]\nnope = type=dns, script-path=http://127.0.0.1/n.js\n\
+[Host]\n*.x.test = script:nope\n[Rule]\nFINAL,DIRECT\n",
+        );
+        assert_eq!(found, []);
+        assert!(!l.diagnostics.has_errors());
+    }
+
+    /// Names are compared as written, and the empty name is no name a message
+    /// shows: `is_name` holds of it, so the plan says it is not written
+    /// (`phase 5 M3 design 3.1, 11`).
+    #[test]
+    fn script_refs_compare_names_as_written() {
+        let (_, found) = refs(
+            "[Script]\nProbe = type=rule, script-path=http://127.0.0.1/p.js\n\
+[Rule]\nSCRIPT,probe,DIRECT\nFINAL,DIRECT\n",
+        );
+        assert_eq!(
+            found,
+            [(
+                codes::E_UNKNOWN_SCRIPT_REF,
+                4,
+                "rule references unknown script `probe`".to_string()
+            )]
+        );
+        let (_, found) = refs("[Host]\nx.test = script:\n[Rule]\nFINAL,DIRECT\n");
+        assert_eq!(
+            found,
+            [(
+                codes::E_UNKNOWN_SCRIPT_REF,
+                2,
+                "[Host] `x.test` references an unknown script".to_string()
+            )]
+        );
+    }
+
+    /// A line dropped only because `Reach` refuses its local path is no script
+    /// of the load, and the names it carries count as defined with their type:
+    /// the report of the plan's P2 ③ (`phase 5 M3 design 3.3`).
+    #[test]
+    fn script_refs_count_a_line_refused_by_reach() {
+        let link = "https://example.com/scripts.conf";
+        let remote = "[Script]\nr = type=rule, script-path=r.js\nd = type=dns, script-path=d.js\n";
+        let fake = Arc::new(Fake::new().text(link, remote));
+        let dir = tempfile::tempdir().unwrap();
+        let l = load_with_remote(
+            dir.path(),
+            &format!(
+                "[Script]\n#!include {link}\n\
+[Rule]\nSCRIPT,r,DIRECT\nSCRIPT,d,DIRECT\nFINAL,DIRECT\n"
+            ),
+            &fake,
+        );
+        // both lines are refused for their local paths alone
+        assert_eq!(refusals(&l).len(), 2, "{:?}", refusals(&l));
+        assert!(l.config.scripts.is_empty(), "{:#?}", l.config.scripts);
+        // `r` is of the type the rule needs; `d` is not
+        assert_eq!(
+            script_refs(&l),
+            [(
+                codes::E_SCRIPT_TYPE_MISMATCH,
+                5,
+                "rule references script `d` of type `dns`, not `rule`".to_string()
+            )]
+        );
+    }
+
+    /// A line of `[Script]` this version does not keep took no name: what
+    /// references it references a name that does not exist (`phase 5 M3 design
+    /// 3.3`).
+    #[test]
+    fn script_refs_do_not_count_a_line_that_was_not_kept() {
+        let (_, found) = refs(
+            "[Script]\nw = type=nope, script-path=http://127.0.0.1/w.js\n\
+[Rule]\nSCRIPT,w,DIRECT\nFINAL,DIRECT\n",
+        );
+        assert_eq!(
+            found,
+            [(
+                codes::E_UNKNOWN_SCRIPT_REF,
+                4,
+                "rule references unknown script `w`".to_string()
+            )]
+        );
+    }
+
+    /// A rule-set file is read when it is downloaded and compiled, not at load:
+    /// the `SCRIPT` lines in it are no reference this check sees (`phase 5 M3
+    /// design 3.2`).
+    #[test]
+    fn script_refs_leave_rule_set_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("local.list"), "SCRIPT,nope\n").unwrap();
+        let l = from_text(
+            "[Rule]\nRULE-SET,local.list,DIRECT\nFINAL,DIRECT\n",
+            &dir.path().join("t.conf"),
+            &LoadOptions::for_tests(),
+        );
+        assert_eq!(script_refs(&l), []);
+        assert!(
+            !l.diagnostics.has_errors(),
+            "{:?}",
+            l.diagnostics.clone().into_vec()
+        );
+    }
+
+    /// `SCRIPT` and `pre-matching` together is `E0014` as it was, whatever the
+    /// script is called (`phase 5 M3 design 3.4`).
+    #[test]
+    fn script_refs_keep_e0014_for_pre_matching() {
+        let (l, found) = refs(
+            "[Script]\ns = type=rule, script-path=http://127.0.0.1/s.js\n\
+[Rule]\nSCRIPT,s,REJECT,pre-matching\nFINAL,DIRECT\n",
+        );
+        assert_eq!(found, []);
+        let not_allowed: Vec<&str> = l
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == codes::E_NOT_ALLOWED_HERE)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(not_allowed, ["SCRIPT does not support pre-matching"]);
     }
 }

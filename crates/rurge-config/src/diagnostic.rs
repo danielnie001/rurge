@@ -200,6 +200,13 @@ pub mod codes {
     /// One URL or file used as both a `RULE-SET` and a `DOMAIN-SET`: one of
     /// the two reads the file in the wrong format.
     pub const E_SET_KIND_CONFLICT: &str = "E0024";
+    /// A `SCRIPT` rule, or a `[Host]` entry with `script:`, naming a script no
+    /// `[Script]` line defines (phase 5 M3 design 3.1).
+    pub const E_UNKNOWN_SCRIPT_REF: &str = "E0025";
+    /// A `SCRIPT` rule naming a script that is not of type `rule`, or a
+    /// `[Host]` entry with `script:` naming one that is not of type `dns`
+    /// (phase 5 M3 design 3.1).
+    pub const E_SCRIPT_TYPE_MISMATCH: &str = "E0026";
     pub const W_UNKNOWN_KEY: &str = "W0001";
     pub const W_UNKNOWN_SECTION: &str = "W0002";
     pub const W_UNKNOWN_RULE_PARAM: &str = "W0003";
@@ -449,6 +456,10 @@ pub mod codes {
             E_SET_KIND_CONFLICT | W_SET_KIND_CONFLICT => {
                 "use the resource as one kind of set only; when both kinds are needed, keep a separate copy for each"
             }
+            E_UNKNOWN_SCRIPT_REF => "define the script in `[Script]`, or correct the name",
+            E_SCRIPT_TYPE_MISMATCH => {
+                "a SCRIPT rule uses a script of type `rule`, and `script:` in `[Host]` one of type `dns`"
+            }
             W_UNKNOWN_KEY => "check the spelling against the Surge manual, or remove it",
             W_UNKNOWN_SECTION => "check the section name's spelling against the Surge manual",
             W_UNKNOWN_RULE_PARAM => {
@@ -532,6 +543,8 @@ mod tests {
         codes::E_KEYSTORE_REF,
         codes::E_KEYSTORE_BASE64,
         codes::E_SET_KIND_CONFLICT,
+        codes::E_UNKNOWN_SCRIPT_REF,
+        codes::E_SCRIPT_TYPE_MISMATCH,
         codes::W_UNKNOWN_KEY,
         codes::W_UNKNOWN_SECTION,
         codes::W_UNKNOWN_RULE_PARAM,

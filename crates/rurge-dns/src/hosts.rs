@@ -210,7 +210,23 @@ mod tests {
     use std::path::Path;
 
     fn build(dir: &Path, host_section: &str) -> (HostMap, Diagnostics) {
-        let text = format!("[Host]\n{host_section}\n[Rule]\nFINAL,DIRECT\n");
+        build_with_scripts(dir, "", host_section)
+    }
+
+    /// `build` of a profile that also has a `[Script]` section: a `script:`
+    /// value names a script of type `dns`, and a name nothing defines is
+    /// `E0025` (`phase 5 M3 design 3.1`).
+    fn build_with_scripts(
+        dir: &Path,
+        script_section: &str,
+        host_section: &str,
+    ) -> (HostMap, Diagnostics) {
+        let scripts = if script_section.is_empty() {
+            String::new()
+        } else {
+            format!("[Script]\n{script_section}")
+        };
+        let text = format!("[Host]\n{host_section}\n{scripts}[Rule]\nFINAL,DIRECT\n");
         let loaded = from_text(&text, &dir.join("t.conf"), &LoadOptions::for_tests());
         assert!(!loaded.diagnostics.has_errors());
         let cfg = loaded.config;
@@ -296,8 +312,9 @@ mod tests {
     #[tokio::test]
     async fn server_system_and_script_values() {
         let dir = tempfile::tempdir().unwrap();
-        let (map, diags) = build(
+        let (map, diags) = build_with_scripts(
             dir.path(),
+            "my-script = type=dns, script-path=http://127.0.0.1/s.js\n",
             "a.com = server:1.1.1.1, tls://dns.example.com\nb.com = server:system\nc.com = server:syslib\nd.com = script:my-script\ne.com = server:quic://dns.example.com/dns-query\nf.com = server:force-syslib\ng.com = server:tcp://127.0.0.1/x\n",
         );
         let codes: Vec<&str> = diags.iter().map(|d| d.code).collect();
@@ -345,8 +362,9 @@ mod tests {
     #[tokio::test]
     async fn an_entry_keyed_by_a_set_url_is_named_without_its_user_info() {
         let dir = tempfile::tempdir().unwrap();
-        let (map, diags) = build(
+        let (map, diags) = build_with_scripts(
             dir.path(),
+            "my-script = type=dns, script-path=http://127.0.0.1/s.js\n",
             "DOMAIN-SET:https://al1ce:S3CR3T@sets.example/d.txt = script:my-script\n\
 RULE-SET:https://al1ce:S3CR3T@sets.example/r.list = server:quic://dns.example.com/dns-query\n\
 DOMAIN-SET:https://al1ce:S3CR3T@sets.example/ok.txt = 1.2.3.4\n",

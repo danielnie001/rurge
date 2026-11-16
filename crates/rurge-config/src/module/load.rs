@@ -1262,4 +1262,125 @@ mod tests {
         assert!(loaded.config.modules[0].applied);
         assert!(rules(&loaded).contains(&"DOMAIN,installed.test,DIRECT"));
     }
+
+    /// A module whose rules reference a script nothing defines is laid as one
+    /// with any other error: not at all, and the profile stands as it was
+    /// (`phase 5 M3 design 3.2`).
+    #[test]
+    fn script_refs_in_a_module_keep_it_unlaid() {
+        let dir = tempdir().expect("a temporary directory");
+        write(dir.path(), "t.conf", PROFILE);
+        write(
+            dir.path(),
+            "a.sgmodule",
+            "#!name=a\n[Rule]\nSCRIPT,nope,DIRECT\n",
+        );
+        let (_, loaded) = load_with(dir.path(), enabled("a"));
+        assert!(
+            !loaded.diagnostics.has_errors(),
+            "{:?}",
+            loaded.diagnostics.clone().into_vec()
+        );
+        let a = loaded
+            .config
+            .modules
+            .iter()
+            .find(|m| m.name == "a")
+            .expect("a is listed");
+        assert!(!a.applied);
+        let reason = a.outcome.as_ref().expect_err("not applied");
+        assert!(reason.contains("unknown script `nope`"), "{reason}");
+        let said: Vec<(&str, &str)> = loaded
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == codes::W_MODULE_NOT_APPLIED)
+            .map(|d| (d.code, d.message.as_str()))
+            .collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].1.contains("(E0025)"), "{}", said[0].1);
+        // the profile goes as it came
+        assert_eq!(
+            rules(&loaded),
+            ["DOMAIN,profile.test,DIRECT", "FINAL,DIRECT"]
+        );
+    }
+
+    /// A module's script of a name the profile has shadows the profile's: its
+    /// type is the one a `SCRIPT` rule of the profile meets, so a module cannot
+    /// quietly make that rule never match (`phase 5 M3 design 3.2`).
+    #[test]
+    fn script_refs_see_a_module_script_that_shadows_one_of_the_profile() {
+        let dir = tempdir().expect("a temporary directory");
+        write(
+            dir.path(),
+            "t.conf",
+            "[Script]\ns = type=rule, script-path=http://127.0.0.1/s.js\n\
+[Rule]\nSCRIPT,s,DIRECT\nFINAL,DIRECT\n",
+        );
+        write(
+            dir.path(),
+            "a.sgmodule",
+            "#!name=a\n[Script]\ns = type=dns, script-path=http://127.0.0.1/s.js\n",
+        );
+        let (_, loaded) = load_with(dir.path(), enabled("a"));
+        // the profile alone is a good one: the error is the module's
+        assert!(
+            !loaded.diagnostics.has_errors(),
+            "{:?}",
+            loaded.diagnostics.clone().into_vec()
+        );
+        let a = loaded
+            .config
+            .modules
+            .iter()
+            .find(|m| m.name == "a")
+            .expect("a is listed");
+        assert!(!a.applied);
+        let reason = a.outcome.as_ref().expect_err("not applied");
+        assert!(reason.contains("not `rule`"), "{reason}");
+        // and the script the load has is the profile's own
+        let names: Vec<(&str, &str)> = loaded
+            .config
+            .scripts
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind.name()))
+            .collect();
+        assert_eq!(names, [("s", "rule")]);
+    }
+
+    /// A profile that references a script only a module defines needs it of its
+    /// own: the module brings it too late, and no module is laid (`E0007` reads
+    /// the same way, `phase 5 M3 design 3.2`).
+    #[test]
+    fn script_refs_of_the_profile_alone_need_its_own_scripts() {
+        let dir = tempdir().expect("a temporary directory");
+        write(
+            dir.path(),
+            "t.conf",
+            "[Rule]\nSCRIPT,m,DIRECT\nFINAL,DIRECT\n",
+        );
+        write(
+            dir.path(),
+            "a.sgmodule",
+            "#!name=a\n[Script]\nm = type=rule, script-path=http://127.0.0.1/m.js\n",
+        );
+        let (_, loaded) = load_with(dir.path(), enabled("a"));
+        let found: Vec<(&str, String)> = loaded
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == codes::E_UNKNOWN_SCRIPT_REF)
+            .map(|d| (d.code, d.message.clone()))
+            .collect();
+        assert_eq!(
+            found,
+            [(
+                codes::E_UNKNOWN_SCRIPT_REF,
+                "rule references unknown script `m`".to_string()
+            )]
+        );
+        assert!(
+            loaded.config.modules.iter().all(|m| !m.applied),
+            "a profile with an error of its own applies no module"
+        );
+    }
 }

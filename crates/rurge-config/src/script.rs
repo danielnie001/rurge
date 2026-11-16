@@ -461,20 +461,43 @@ fn read_local(path: &Path) -> Result<ScriptText, Missing> {
     script_text(&bytes)
 }
 
+/// What the reader of `[Script]` gives: the scripts it kept, and the lines it
+/// dropped only because `Reach` refuses their local path (`phase 5 M3 design
+/// 3.3`). `refused` serves the check of the names `SCRIPT` rules and `[Host]`
+/// entries reference and nothing else: it takes no name and is in no list of
+/// scripts.
+#[derive(Debug)]
+pub struct Parsed {
+    pub scripts: Vec<Script>,
+    pub refused: Vec<Refused>,
+}
+
+/// A `[Script]` line dropped for its local path alone (`W0033`): its name and
+/// its type as `SCRIPT_TYPES` writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub name: String,
+    pub kind: &'static str,
+}
+
 /// Reads the section's active lines in order, the way `parse_map_local` does;
 /// `base_dir` is the folder of the main profile. Reads no file.
 pub fn parse<'a>(
     entries: impl IntoIterator<Item = &'a Entry>,
     base_dir: &Path,
     diags: &mut Diagnostics,
-) -> Vec<Script> {
+) -> Parsed {
     let mut scripts: Vec<Script> = Vec::new();
+    // The lines dropped for their local path alone, in the order they were
+    // written: they are no script of this load, and the names they carry
+    // count as defined all the same (`phase 5 M3 design 3.3`).
+    let mut refused: Vec<Refused> = Vec::new();
     // The names that were kept. A set finds the second line of a name without
     // a walk over every kept line: a module may bring many `[Script]` lines,
     // and the walk would make a load quadratic in them.
     let mut names: HashSet<String> = HashSet::new();
     for entry in entries {
-        let Some(script) = read_script(entry, base_dir, diags) else {
+        let Some(script) = read_script(entry, base_dir, diags, &mut refused) else {
             continue;
         };
         // step 9: a name is kept once, compared as written (design 3.3); a
@@ -504,7 +527,7 @@ pub fn parse<'a>(
         }
         scripts.push(script);
     }
-    scripts
+    Parsed { scripts, refused }
 }
 
 /// The seven types, as the reader tells them apart. The arms stand in the
@@ -549,8 +572,16 @@ impl ScriptType {
 }
 
 /// One `[Script]` line, or nothing when it cannot be kept: the steps 1 to 8
-/// of the phase 5 / M2a plan's P5 ①. Nothing of a file is read here.
-fn read_script(entry: &Entry, base_dir: &Path, diags: &mut Diagnostics) -> Option<Script> {
+/// of the phase 5 / M2a plan's P5 ①. Nothing of a file is read here. A line
+/// dropped for its local path alone (`W0033`) is put on `refused` with its
+/// name and type: the names `SCRIPT` rules and `[Host]` entries reference
+/// count it as defined (`phase 5 M3 design 3.3`).
+fn read_script(
+    entry: &Entry,
+    base_dir: &Path,
+    diags: &mut Diagnostics,
+    refused: &mut Vec<Refused>,
+) -> Option<Script> {
     // step 1: a line that is no definition has no name
     let Some(line) = split_line(&entry.raw) else {
         diags.push(
@@ -876,6 +907,12 @@ fn read_script(entry: &Entry, base_dir: &Path, diags: &mut Diagnostics) -> Optio
             .at(entry.span.clone())
             .with_hint(refusal.hint),
         );
+        // the name and the type go on for the check of what references them;
+        // the line itself took no name (`phase 5 M3 design 3.3`)
+        refused.push(Refused {
+            name,
+            kind: script_type.name(),
+        });
         return None;
     }
     let kind = match script_type {
@@ -1973,5 +2010,54 @@ big = type=generic, script-path=big.js\n\
         ] {
             assert_eq!(texts[&dir.path().join(name)], Err(missing), "{name}");
         }
+    }
+
+    /// A line dropped only because `Reach` refuses its local path is no script
+    /// of the load, and its name and type still come back for the check of
+    /// the names `SCRIPT` rules and `[Host]` entries reference: a text that
+    /// was downloaded defines the name without defining the script (`phase 5
+    /// M3 design 3.3`).
+    #[test]
+    fn a_line_refused_for_its_local_path_comes_back_with_its_name_and_type() {
+        let (profile, mut diags) = crate::text::parse_str(
+            "[Script]\nr = type=rule, script-path=r.js\n\
+D = type=dns, script-path=d.js\n\
+u = type=rule, script-path=https://h.test/u.js\n",
+            Arc::from(Path::new("1.conf")),
+            crate::text::Origin::Remote(Arc::from(Path::new("1.conf"))),
+        );
+        let parsed = parse(
+            profile
+                .section("Script")
+                .into_iter()
+                .flat_map(|section| section.active_entries()),
+            Path::new("/profiles"),
+            &mut diags,
+        );
+        // the URL is the user's own text's to name, and is a script of the load
+        let names: Vec<&str> = parsed.scripts.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["u"]);
+        // the two local paths are refused, in the order they were written, and
+        // they took no name: the URL is the only one, so a name written twice
+        // is not the duplicate it would be among kept lines
+        assert_eq!(
+            parsed.refused,
+            [
+                Refused {
+                    name: "r".to_string(),
+                    kind: "rule"
+                },
+                Refused {
+                    name: "D".to_string(),
+                    kind: "dns"
+                },
+            ]
+        );
+        let refused: Vec<Option<u32>> = diags
+            .iter()
+            .filter(|d| d.code == codes::W_REMOTE_LOCAL_ACCESS)
+            .map(|d| d.span.as_ref().map(|span| span.line))
+            .collect();
+        assert_eq!(refused, [Some(2), Some(3)]);
     }
 }

@@ -1247,6 +1247,34 @@ FINAL,DIRECT
     assert_eq!(said, ["rule references an unknown policy"]);
 }
 
+/// The name a `SCRIPT` rule and a `script:` value of `[Host]` write can be a
+/// link that carries a password: what is written there is no name, so the
+/// diagnostics say an unknown script and quote nothing (`phase 5 M3 design
+/// 12`).
+#[test]
+fn a_script_reference_that_is_no_name_shows_no_secret() {
+    let text = format!(
+        "[Host]\nx.test = script:https://u:{MARKER}@h.test/y\n\
+[Rule]\nSCRIPT,https://u:{MARKER}@h.test/x,DIRECT\nFINAL,DIRECT\n"
+    );
+    let loaded = load(&text);
+    let said: Vec<&str> = loaded
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "rule references an unknown script",
+            "[Host] `x.test` references an unknown script"
+        ]
+    );
+    let mut found = leaks(&said.join("\n"));
+    found.extend(leaks(&format!("{:#?}", loaded.diagnostics)));
+    assert_eq!(found, Vec::<String>::new());
+}
+
 /// What the links of the profile below were downloaded as: texts that hold
 /// credentials of their own.
 struct Downloaded(HashMap<String, Remote>);
