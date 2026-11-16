@@ -26,6 +26,7 @@ pub mod mitm;
 pub mod pool;
 pub mod prefix;
 pub mod rewrite;
+pub mod scripts;
 pub mod sniff;
 pub mod tls;
 

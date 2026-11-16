@@ -41,7 +41,7 @@ pub(crate) use body::{
     response_buffer, undo,
 };
 pub(crate) use header::{Headers, HostChange, write_back_host};
-pub(crate) use url::{UrlOutcome, candidates, redirect, retarget_request};
+pub(crate) use url::{NewUrl, UrlOutcome, candidates, redirect, retarget_path, retarget_request};
 
 /// The data of one `[Map Local]` line's URL at this moment; `None` while the
 /// first download has not finished (`phase 4 M3 design 10.3`).

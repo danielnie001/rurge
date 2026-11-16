@@ -16,14 +16,17 @@ use super::headers::{self, Keep};
 use super::mitm::OriginTls;
 use super::pool::{Meter, Metered, Pool, Reusable};
 use super::rewrite::{
-    Ahead, Buffer, HostChange, MapRule, MapSource, REQUEST, RESPONSE, ReadAhead, Rewrite,
-    UrlOutcome, candidates, read_ahead, redirect, request_buffer, response_buffer,
+    Ahead, Buffer, HostChange, MapRule, MapSource, NewUrl, REQUEST, RESPONSE, ReadAhead, Rewrite,
+    UrlOutcome, candidates, read_ahead, redirect, request_buffer, response_buffer, retarget_path,
     retarget_request, write_back_host,
 };
+use super::scripts::{self, HttpScripting, Reply, RequestAnswer, RequestInput};
 use super::version::{Form, fit};
 use crate::capture::{Capture, CaptureSlot, Head, RequestTap};
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
+};
 use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -34,6 +37,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use rurge_config::HostName;
 use rurge_config::rewrite::Direction;
 use rurge_config::rule::ProtocolKind;
+use rurge_config::script::Script;
 use rurge_config::session::SessionInfo;
 use rurge_inbound::responses::{self, BoxError, ResponseBody};
 use rurge_inbound::{Close, FailKind, SessionHandle, SessionOutcome};
@@ -134,6 +138,10 @@ pub enum Routed<R, K> {
         /// Where the request is captured, `None` when it is not captured
         /// (`phase 4 M4 design 4.6`).
         capture: Option<Capture>,
+        /// The generation's HTTP scripts and their host; `None` when there is
+        /// no host, no such script, or the request is one that is not scripted
+        /// (`phase 5 M3 design 7.1`).
+        scripts: Option<Arc<HttpScripting>>,
     },
     /// A refusal, unanswered: the HTTP engine answers it and finishes the
     /// handle (`P4`).
@@ -533,7 +541,7 @@ impl<U: Upstreams> Requests<U> {
         if handle.token().is_cancelled() {
             return Err(Close);
         }
-        let (mut route, mut key, pages, rewrite) = match routed {
+        let (mut route, mut key, pages, rewrite, scripts) = match routed {
             Routed::Refused { refusal, pages, .. } => {
                 return self.answer(&guard, refusal, pages).await;
             }
@@ -542,8 +550,9 @@ impl<U: Upstreams> Requests<U> {
                 key,
                 pages,
                 rewrite,
+                scripts,
                 ..
-            } => (route, key, pages, rewrite),
+            } => (route, key, pages, rewrite, scripts),
         };
         if prepared.unknown {
             let refusal = Refusal::Fail {
@@ -562,11 +571,16 @@ impl<U: Upstreams> Requests<U> {
         // neither is a URL this engine rewrites (`phase 4 M3 design 8.1`,
         // `M3-D29`).
         let mut rewrite = rewrite;
+        let mut scripts = scripts;
         if sniffed
             && (req.method() == http::Method::CONNECT
                 || (!self.shared.conn.h2 && req.uri().scheme().is_some()))
         {
             rewrite = None;
+            // a tunnel of the client's own and a request it already made to
+            // its own proxy are no URL of this engine's to script either
+            // (`phase 5 M3 design 7.1`)
+            scripts = None;
         }
         // The URL the request's rules see, and what they leave of it
         // (`phase 4 M3 design 6.2`): the record keeps the URL the request came
@@ -577,6 +591,11 @@ impl<U: Upstreams> Requests<U> {
         // target.
         let mut origin = self.shared.conn.origin.clone();
         let mut retargeted = false;
+        // Whether the request's `Host` is the URL Rewrite's to write back
+        // (`phase 5 M3 design 7.5`, the design's nineteenth section, its
+        // eleventh item): a `url` a script gave retargets the request without
+        // moving `Host`, so the two are not the same question.
+        let mut host_replaced = false;
         let mut host_change = HostChange::Same;
         let mut headers_changed = false;
         // 3. the request's headers (`phase 4 M3 design 7`, `the phase 4 / M3a
@@ -633,6 +652,7 @@ impl<U: Upstreams> Requests<U> {
                             .upstreams
                             .retarget(route, key, new.target(), forwardable);
                     retargeted = true;
+                    host_replaced = true;
                     url = Some(new.url().to_string());
                     // a decrypted connection's TLS is its own, under the new
                     // name; any other request's is the generation's
@@ -706,6 +726,33 @@ impl<U: Upstreams> Requests<U> {
         // forwarded as it came, with a note and one WARN an hour for every rule
         // that matched it (`phase 4 M3 design 9.2`, `14`).
         let mut body_changed = false;
+        // The `http-request` script this request runs, if one of the
+        // generation's matches (`phase 5 M3 design 7.2`, the phase 5 / M3a
+        // plan's P5, its second step): chosen before the body is read, so that
+        // whether the body is buffered for it is settled once (`phase 5 M3
+        // design 7.3`).
+        let request_script = match (scripts.as_deref(), url.as_deref()) {
+            (Some(scripting), Some(text)) if !needs_h1 => {
+                // a request a rewrite sent elsewhere compares the URL it goes
+                // to alone: the connection's target is no longer where it goes
+                // (`the phase 5 / M3a plan's P5`, its second step)
+                let urls = if retargeted {
+                    vec![text.to_string()]
+                } else {
+                    let session = handle.session();
+                    candidates(
+                        scheme,
+                        text,
+                        req.headers().get(header::HOST),
+                        path_and_query(req.uri()),
+                        &session.dst_host,
+                        session.dst_port,
+                    )
+                };
+                pick_request_script(scripting, &urls, &handle)
+            }
+            _ => None,
+        };
         let request_body_rules = match (rewrite.as_deref(), url.as_deref()) {
             (Some(rules), Some(text)) if !needs_h1 => {
                 let mut notes = Vec::new();
@@ -720,89 +767,121 @@ impl<U: Upstreams> Requests<U> {
             }
             _ => None,
         };
-        let mut req = match request_body_rules {
-            None => req.map(ReadAhead::through),
-            Some((generation, matched)) => {
-                let rules: &Rewrite = &generation;
+        // The body an `http-request` script reads (`phase 5 M3 design 7.3`, the
+        // phase 5 / M3a plan's P5, its third step): its `max-size`, and a
+        // request's hard limit at most.
+        let script_limit = request_script
+            .as_ref()
+            .map(|(_, http)| scripts::script_limit(http));
+        let script_needs_body = request_script
+            .as_ref()
+            .is_some_and(|(_, http)| http.requires_body);
+        // What the script is given as its body, and whether the body was
+        // buffered for it: a body that is not buffered is not given, and the
+        // body it gives back is then not applied (`phase 5 M3 design 7.3`,
+        // 9.4).
+        let mut script_body: Option<Bytes> = None;
+        let mut script_buffered = false;
+        // How long the whole body rurge holds is, when it holds one: a body
+        // buffered for a rewrite rule or for a script is what frames the
+        // request afterwards (`phase 5 M3 design 9.1`).
+        let mut body_whole: Option<usize> = None;
+        let mut req = match (request_body_rules, script_needs_body) {
+            (None, false) => req.map(ReadAhead::through),
+            (rules, reads_a_script) => {
+                // one read serves both: a rewrite rule that matched and a
+                // script that requires the body share it (`phase 5 M3 design
+                // 7.3`), and the read is as long as the longer of the two asks
+                let limit = match &rules {
+                    Some(_) => REQUEST.bytes,
+                    None => script_limit.expect("a script that reads the body has a limit"),
+                };
                 match request_buffer(&req, self.shared.conn.h2) {
                     Buffer::Skip(reason) => {
-                        let host = handle.session().dst_host.to_string();
-                        let now = Instant::now();
-                        let mut notes = Vec::new();
-                        for &i in &matched {
-                            let rule = rules.body_rule(i);
-                            notes.push(crate::rewrite::Note::Skipped(format!(
-                                "Body Rewrite skipped: {}: {reason}",
-                                rule.source()
-                            )));
-                            if rule.should_warn(now) {
-                                tracing::warn!(
+                        if let Some((generation, matched)) = &rules {
+                            let rules: &Rewrite = generation;
+                            let host = handle.session().dst_host.to_string();
+                            let now = Instant::now();
+                            let mut notes = Vec::new();
+                            for &i in matched {
+                                let rule = rules.body_rule(i);
+                                notes.push(crate::rewrite::Note::Skipped(format!(
+                                    "Body Rewrite skipped: {}: {reason}",
+                                    rule.source()
+                                )));
+                                if rule.should_warn(now) {
+                                    tracing::warn!(
+                                        pattern = rule.source(),
+                                        "request body not rewritten: {reason}"
+                                    );
+                                }
+                                tracing::debug!(
+                                    host = host.as_str(),
                                     pattern = rule.source(),
                                     "request body not rewritten: {reason}"
                                 );
                             }
-                            tracing::debug!(
-                                host = host.as_str(),
-                                pattern = rule.source(),
-                                "request body not rewritten: {reason}"
-                            );
+                            note_rewrites(&handle, rules, notes);
                         }
-                        note_rewrites(&handle, rules, notes);
+                        if reads_a_script && let Some((script, _)) = &request_script {
+                            handle.add_note(format!(
+                                "{}: {reason}, so the body was not given to the script",
+                                label("http-request", &script.name)
+                            ));
+                        }
                         req.map(ReadAhead::through)
                     }
                     Buffer::Yes => {
                         let (mut parts, body) = req.into_parts();
-                        let ahead = read_ahead(
-                            body,
-                            REQUEST.bytes,
-                            self.shared.conn.idle,
-                            handle.token(),
-                            None,
-                        )
-                        .await;
+                        let ahead =
+                            read_ahead(body, limit, self.shared.conn.idle, handle.token(), None)
+                                .await;
                         let body = match ahead {
                             Ahead::Whole { data, trailers } => {
-                                let encodings: Vec<HeaderValue> = parts
-                                    .headers
-                                    .get_all(header::CONTENT_ENCODING)
-                                    .iter()
-                                    .cloned()
-                                    .collect();
-                                // the body is decoded and rewritten off the
-                                // runtime's threads (`M3-D21`), and a stop or a
-                                // kill ends the request while it runs
-                                let job = {
-                                    let generation = Arc::clone(&generation);
-                                    let matched = matched.clone();
-                                    let data = data.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        let mut notes = Vec::new();
-                                        let changed = generation.rewrite_body(
-                                            &matched, &encodings, &data, REQUEST, &mut notes,
-                                        );
-                                        (changed, notes)
-                                    })
-                                };
-                                let outcome = tokio::select! {
-                                    biased;
-                                    _ = handle.token().cancelled() => return Err(Close),
-                                    outcome = job => outcome,
-                                };
-                                let changed = match outcome {
-                                    Ok((changed, notes)) => {
-                                        note_rewrites(&handle, rules, notes);
-                                        changed
-                                    }
-                                    Err(e) => {
-                                        // a panic in the blocking task is no
-                                        // reason to fail the request: the body
-                                        // goes out as it came
-                                        tracing::error!("body rewrite task failed: {e}");
-                                        None
-                                    }
-                                };
-                                match changed {
-                                    Some(bytes) => {
+                                let mut data = data;
+                                let mut trailers = trailers;
+                                if let Some((generation, matched)) = &rules {
+                                    let rules: &Rewrite = generation;
+                                    let encodings: Vec<HeaderValue> = parts
+                                        .headers
+                                        .get_all(header::CONTENT_ENCODING)
+                                        .iter()
+                                        .cloned()
+                                        .collect();
+                                    // the body is decoded and rewritten off the
+                                    // runtime's threads (`M3-D21`), and a stop or a
+                                    // kill ends the request while it runs
+                                    let job = {
+                                        let generation = Arc::clone(generation);
+                                        let matched = matched.clone();
+                                        let data = data.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let mut notes = Vec::new();
+                                            let changed = generation.rewrite_body(
+                                                &matched, &encodings, &data, REQUEST, &mut notes,
+                                            );
+                                            (changed, notes)
+                                        })
+                                    };
+                                    let outcome = tokio::select! {
+                                        biased;
+                                        _ = handle.token().cancelled() => return Err(Close),
+                                        outcome = job => outcome,
+                                    };
+                                    let changed = match outcome {
+                                        Ok((changed, notes)) => {
+                                            note_rewrites(&handle, rules, notes);
+                                            changed
+                                        }
+                                        Err(e) => {
+                                            // a panic in the blocking task is no
+                                            // reason to fail the request: the body
+                                            // goes out as it came
+                                            tracing::error!("body rewrite task failed: {e}");
+                                            None
+                                        }
+                                    };
+                                    if let Some(bytes) = changed {
                                         // a rewritten body is framed by its new
                                         // length, and its trailers go (`phase 4
                                         // M3 design 9.6`, P13)
@@ -814,23 +893,82 @@ impl<U: Upstreams> Requests<U> {
                                         );
                                         rules.counters().body();
                                         body_changed = true;
-                                        ReadAhead::whole(bytes, None)
+                                        data = bytes;
+                                        trailers = None;
                                     }
-                                    None => ReadAhead::whole(data, trailers),
                                 }
+                                // the body the script is given: its own limit is
+                                // what the request's body may be, once a rewrite
+                                // had its say (`phase 5 M3 design 7.3`, its third
+                                // step)
+                                if let Some((script, http)) = &request_script
+                                    && http.requires_body
+                                {
+                                    let limit = script_limit
+                                        .expect("a script that reads the body has a limit");
+                                    let label = label("http-request", &script.name);
+                                    if data.len() as u64 > limit {
+                                        let note = format!(
+                                            "{label}: the request body is over {limit} bytes"
+                                        );
+                                        handle.add_note(note.clone());
+                                        handle.finish(SessionOutcome::Failed(note));
+                                        return Err(Close);
+                                    }
+                                    if data.is_empty() {
+                                        // an empty body is buffered, but
+                                        // `$request.body` is not there
+                                        script_buffered = true;
+                                    } else if http.binary_body_mode
+                                        || std::str::from_utf8(&data).is_ok()
+                                    {
+                                        script_body = Some(data.clone());
+                                        script_buffered = true;
+                                    } else {
+                                        // a text-mode script is not given a body
+                                        // it would have to read as UTF-8:
+                                        // reading it anyway would change it
+                                        // (`phase 5 M3 design 9.4`)
+                                        handle.add_note(format!(
+                                            "{label}: the body is not UTF-8, so it was not given to the script"
+                                        ));
+                                    }
+                                }
+                                body_whole = Some(data.len());
+                                ReadAhead::whole(data, trailers)
                             }
                             Ahead::Over { .. } => {
-                                let source = rules.body_rule(matched[0]).source();
-                                let mut notes = Vec::new();
-                                notes.push(crate::rewrite::Note::Failed(format!(
-                                    "Body Rewrite failed: {source}: the request body is over {}",
-                                    REQUEST.text
-                                )));
-                                note_rewrites(&handle, rules, notes);
-                                rules.counters().failed();
-                                handle.finish(SessionOutcome::Failed(
-                                    "Body Rewrite: the request body is over 32 MiB".to_string(),
-                                ));
+                                if let Some((generation, matched)) = &rules {
+                                    let rules: &Rewrite = generation;
+                                    let source = rules.body_rule(matched[0]).source();
+                                    let mut notes = Vec::new();
+                                    notes.push(crate::rewrite::Note::Failed(format!(
+                                        "Body Rewrite failed: {source}: the request body is over {}",
+                                        REQUEST.text
+                                    )));
+                                    note_rewrites(&handle, rules, notes);
+                                    rules.counters().failed();
+                                }
+                                let script = request_script.as_ref().map(|(script, _)| {
+                                    let limit = script_limit
+                                        .expect("a script that reads the body has a limit");
+                                    format!(
+                                        "{}: the request body is over {limit} bytes",
+                                        label("http-request", &script.name)
+                                    )
+                                });
+                                if let Some(note) = &script {
+                                    handle.add_note(note.clone());
+                                }
+                                let record = match &rules {
+                                    Some(_) => {
+                                        "Body Rewrite: the request body is over 32 MiB".to_string()
+                                    }
+                                    None => {
+                                        script.expect("a script that reads the body is in hand")
+                                    }
+                                };
+                                handle.finish(SessionOutcome::Failed(record));
                                 return Err(Close);
                             }
                             Ahead::Stalled => {
@@ -852,6 +990,281 @@ impl<U: Upstreams> Requests<U> {
                 }
             }
         };
+        // The request script's hook (`phase 5 M3 design 7.4`, the phase 5 /
+        // M3a plan's P5, its fourth step): after the body was read for it and
+        // before an upstream connection is taken, so that what it says is what
+        // is sent. It waits for the host however long the host takes — the
+        // script's own `timeout` bounds that — and a request stopped while it
+        // waits ends as any other cancelled one does, the host's future
+        // dropped with it.
+        if let (Some(scripting), Some((script, _http))) =
+            (scripts.as_deref(), request_script.as_ref())
+        {
+            let label = label("http-request", &script.name);
+            let mut headers = req.headers().clone();
+            headers::strip(&mut headers, Keep::NONE);
+            // an HTTP/2 client's request names its authority in the target, not
+            // in a header: the script reads `Host` on both versions
+            // (`phase 5 M3 design 7.4`)
+            if self.shared.conn.h2
+                && !headers.contains_key(header::HOST)
+                && let Some(authority) = req.uri().authority()
+                && let Ok(value) = HeaderValue::from_str(&headers::host_port(authority))
+            {
+                headers.insert(header::HOST, value);
+            }
+            // what the script was given, kept for the framing check a `headers`
+            // it gives back is put through (`phase 5 M3 design 9.1`)
+            let handed = headers;
+            let input = RequestInput {
+                id: handle.id(),
+                url: url.clone().unwrap_or_default(),
+                method: req.method().clone(),
+                headers: handed.clone(),
+                body: script_body.clone(),
+            };
+            let answered = tokio::select! {
+                biased;
+                _ = handle.token().cancelled() => return Err(Close),
+                answered = scripting.host.request(script, input) => answered,
+            };
+            // what a `debug` script printed comes before what it said
+            // (`phase 5 M3 design 9.5`)
+            note_log(&handle, &label, answered.log);
+            match answered.answer {
+                RequestAnswer::NoEffect(why) => {
+                    handle.add_note(format!("{label} ended without effect ({why})"));
+                }
+                RequestAnswer::Invalid(why) => {
+                    return self.script_failed(&guard, pages, &label, &why, REQUEST_SCRIPT_FAILED);
+                }
+                RequestAnswer::Abort => {
+                    let record = format!("aborted by {label}");
+                    handle.add_note(record.clone());
+                    handle.finish(SessionOutcome::Failed(record));
+                    return Err(Close);
+                }
+                RequestAnswer::Respond(reply) => {
+                    return self.reply(&guard, pages, req.method(), reply, &label);
+                }
+                RequestAnswer::Change {
+                    url: new_url,
+                    headers: new_headers,
+                    body: new_body,
+                } => {
+                    // everything the script gave is read and checked before
+                    // any of it is applied (`phase 5 M3 design 7.5`, the phase
+                    // 5 / M3a plan's P5, its eighth step): a request leaves
+                    // rurge as the script's, or not at all
+                    let new_target = match &new_url {
+                        None => None,
+                        Some(text) => match NewUrl::parse(text) {
+                            None => {
+                                return self.script_failed(
+                                    &guard,
+                                    pages,
+                                    &label,
+                                    scripts::W1,
+                                    REQUEST_SCRIPT_FAILED,
+                                );
+                            }
+                            Some(new) => {
+                                if !matches!(new.scheme(), "http" | "https") {
+                                    return self.script_failed(
+                                        &guard,
+                                        pages,
+                                        &label,
+                                        scripts::W2,
+                                        REQUEST_SCRIPT_FAILED,
+                                    );
+                                }
+                                // a `https` target needs the TLS of a
+                                // generation: without a rewrite section there
+                                // is none (`the phase 5 / M3a plan's execution
+                                // record, its first deferred item`)
+                                if new.tls()
+                                    && rewrite.is_none()
+                                    && self.shared.conn.origin.is_none()
+                                {
+                                    return self.script_failed(
+                                        &guard,
+                                        pages,
+                                        &label,
+                                        scripts::X2,
+                                        REQUEST_SCRIPT_FAILED,
+                                    );
+                                }
+                                Some(new)
+                            }
+                        },
+                    };
+                    // the body the request leaves with, when rurge holds all
+                    // of it (`phase 5 M3 design 9.1`)
+                    let whole = match (&new_body, script_buffered) {
+                        (Some(body), true) => Some(body.len()),
+                        _ => body_whole,
+                    };
+                    if let Some(body) = &new_body
+                        && body.len() as u64 > REQUEST.bytes
+                    {
+                        return self.script_failed(
+                            &guard,
+                            pages,
+                            &label,
+                            scripts::W10,
+                            REQUEST_SCRIPT_FAILED,
+                        );
+                    }
+                    let new_fields = match &new_headers {
+                        None => None,
+                        Some(given) => {
+                            let mut map = match scripts::fields(given) {
+                                Ok(map) => map,
+                                Err(why) => {
+                                    return self.script_failed(
+                                        &guard,
+                                        pages,
+                                        &label,
+                                        why,
+                                        REQUEST_SCRIPT_FAILED,
+                                    );
+                                }
+                            };
+                            // the headers the script was given never had
+                            // `Transfer-Encoding`: it is this hop's, and one it
+                            // writes is a frame it changed (`phase 5 M3 design
+                            // 9.1`)
+                            if map.contains_key(header::TRANSFER_ENCODING) {
+                                return self.script_failed(
+                                    &guard,
+                                    pages,
+                                    &label,
+                                    scripts::W6,
+                                    REQUEST_SCRIPT_FAILED,
+                                );
+                            }
+                            match whole {
+                                Some(len) => {
+                                    if let Err(why) = scripts::frame_whole(&mut map, len) {
+                                        return self.script_failed(
+                                            &guard,
+                                            pages,
+                                            &label,
+                                            why,
+                                            REQUEST_SCRIPT_FAILED,
+                                        );
+                                    }
+                                }
+                                None => {
+                                    if !scripts::same_lengths(&handed, &map) {
+                                        return self.script_failed(
+                                            &guard,
+                                            pages,
+                                            &label,
+                                            scripts::W8,
+                                            REQUEST_SCRIPT_FAILED,
+                                        );
+                                    }
+                                }
+                            }
+                            Some(map)
+                        }
+                    };
+                    let mut named: Vec<&str> = Vec::new();
+                    if let Some(new) = new_target {
+                        // the path and query move; `Host` stays where it is
+                        // (`phase 5 M3 design 7.5`)
+                        retarget_path(&mut req, &new);
+                        // an upstream HTTP proxy takes a request in absolute
+                        // form, which names one target: this request's `Host`
+                        // and the target it is dialled to are two
+                        // (`the phase 5 / M3a plan's P5`, its eighth step)
+                        (route, key) =
+                            self.shared
+                                .upstreams
+                                .retarget(route, key, new.target(), false);
+                        retargeted = true;
+                        url = Some(new.url().to_string());
+                        origin = match new.server_name() {
+                            Some(name) => {
+                                let name = name.clone();
+                                match &self.shared.conn.origin {
+                                    Some(tls) => Some(OriginTls {
+                                        name,
+                                        ..tls.clone()
+                                    }),
+                                    None => Some(
+                                        rewrite
+                                            .as_deref()
+                                            .expect("a TLS target needs a generation")
+                                            .origin_tls(name),
+                                    ),
+                                }
+                            }
+                            None => None,
+                        };
+                        named.push("url");
+                    }
+                    if let Some(mut map) = new_fields {
+                        // the request's own hop-by-hop headers come back: the
+                        // script was never given them, so it cannot drop them
+                        // (`phase 5 M3 design 7.5`)
+                        let mut end_to_end = req.headers().clone();
+                        headers::strip(&mut end_to_end, Keep::NONE);
+                        let hop: Vec<(HeaderName, HeaderValue)> = req
+                            .headers()
+                            .iter()
+                            .filter(|(name, _)| !end_to_end.contains_key(*name))
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect();
+                        for (name, value) in hop {
+                            map.append(name, value);
+                        }
+                        let host = map.get(header::HOST).cloned();
+                        match host {
+                            None => {
+                                // a request cannot name no host at all
+                                if let Some(host) = handed.get(header::HOST) {
+                                    map.insert(header::HOST, host.clone());
+                                    handle.add_note(format!("{label}: Host cannot be removed"));
+                                }
+                            }
+                            Some(value) => {
+                                if handed.get(header::HOST) != Some(&value) {
+                                    host_change = HostChange::Changed(value);
+                                    host_replaced = false;
+                                }
+                            }
+                        }
+                        // an HTTP/2 client named its authority in the target:
+                        // the header rurge added for the script goes again
+                        if self.shared.conn.h2 {
+                            map.remove(header::HOST);
+                        }
+                        *req.headers_mut() = map;
+                        named.push("headers");
+                    }
+                    if let Some(body) = new_body {
+                        if script_buffered {
+                            let (mut parts, _) = req.into_parts();
+                            parts.headers.remove(header::TRANSFER_ENCODING);
+                            parts
+                                .headers
+                                .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+                            req = Request::from_parts(parts, ReadAhead::whole(body, None));
+                            named.push("body");
+                        } else {
+                            handle.add_note(format!(
+                                "{label}: the body it gave back was not applied, because the body was not buffered for it"
+                            ));
+                        }
+                    }
+                    if !named.is_empty() {
+                        handle.add_note(format!("{label} changed the {}", named.join(", ")));
+                    }
+                }
+            }
+        }
         // 5. an upstream connection (`phase 4 M2 design 10.2`, `the phase 4 /
         // M2b plan's P10`): one shared under this key if what carries this
         // request may speak HTTP/2 and such a connection is open, then one
@@ -1010,7 +1423,7 @@ impl<U: Upstreams> Requests<U> {
         // A request a rewrite retargeted or one an HTTP proxy forwards in
         // absolute form names its target another way, and a request sent again
         // writes the same value back, so its note is left once.
-        let rewritten_host = match (&host_change, retargeted, &forward) {
+        let rewritten_host = match (&host_change, host_replaced, &forward) {
             (HostChange::Changed(value), false, None) => Some(value.clone()),
             _ => None,
         };
@@ -1711,6 +2124,88 @@ impl<U: Upstreams> Requests<U> {
         Ok(response)
     }
 
+    /// Answers what an `http-request` script replied (`phase 5 M3 design 7.5`,
+    /// the phase 5 / M3a plan's P5, its sixth step): the status, the headers
+    /// and the body, put through the same checks Map Local's answer is, and no
+    /// upstream connection at all.
+    fn reply(
+        &self,
+        guard: &Guard,
+        pages: Pages,
+        method: &Method,
+        reply: Reply,
+        label: &str,
+    ) -> Result<Response<ResponseBody>, Close> {
+        let status = reply.status.unwrap_or(200);
+        if !(200..=999).contains(&status) {
+            return self.script_failed(guard, pages, label, scripts::W9, REQUEST_SCRIPT_FAILED);
+        }
+        let body = reply.body.unwrap_or_default();
+        if body.len() as u64 > REQUEST.bytes {
+            return self.script_failed(guard, pages, label, scripts::W10, REQUEST_SCRIPT_FAILED);
+        }
+        let bodyless = status == StatusCode::NO_CONTENT.as_u16() || status == 304;
+        if bodyless && !body.is_empty() {
+            return self.script_failed(guard, pages, label, scripts::W3, REQUEST_SCRIPT_FAILED);
+        }
+        let mut headers = match reply.headers {
+            None => HeaderMap::new(),
+            Some(given) => match scripts::fields(&given) {
+                Ok(headers) => headers,
+                Err(why) => {
+                    return self.script_failed(guard, pages, label, why, REQUEST_SCRIPT_FAILED);
+                }
+            },
+        };
+        if headers.contains_key(header::TRANSFER_ENCODING) {
+            return self.script_failed(guard, pages, label, scripts::W6, REQUEST_SCRIPT_FAILED);
+        }
+        if bodyless {
+            // a `204` and a `304` carry no length of their own
+            if headers.contains_key(header::CONTENT_LENGTH) {
+                return self.script_failed(guard, pages, label, scripts::W7, REQUEST_SCRIPT_FAILED);
+            }
+        } else if let Err(why) = scripts::frame_whole(&mut headers, body.len()) {
+            return self.script_failed(guard, pages, label, why, REQUEST_SCRIPT_FAILED);
+        }
+        // the headers a script wrote are end-to-end ones: the hop-by-hop ones
+        // are this engine's (`phase 5 M3 design 9.1`)
+        headers::strip(&mut headers, Keep::NONE);
+        let handle = guard.handle();
+        let writer = if *method == Method::HEAD || bodyless {
+            responses::empty()
+        } else {
+            responses::full(body)
+        };
+        let mut response = Response::builder()
+            .status(status)
+            .body(writer)
+            .expect("a response of rurge's own");
+        *response.headers_mut() = headers;
+        handle.add_note(format!("answered by {label}"));
+        handle.set_status(status);
+        Self::own_body(handle, &response, self.shared.conn.h2);
+        handle.finish(SessionOutcome::Completed);
+        Ok(response)
+    }
+
+    /// A script gave back something rurge cannot send: the request fails
+    /// closed (`phase 5 M3 design 9.2`) — a page where the generation has one,
+    /// a closed connection where it has none — and the note names the reason
+    /// and no value of it.
+    fn script_failed(
+        &self,
+        guard: &Guard,
+        pages: Pages,
+        label: &str,
+        why: &str,
+        page: &str,
+    ) -> Result<Response<ResponseBody>, Close> {
+        let record = format!("{label} failed: {why}");
+        guard.handle().add_note(record.clone());
+        self.failed(guard, pages, record, page.to_string())
+    }
+
     /// Answers a response head that did not come in time (`design 8.10`).
     fn timed_out(&self, guard: &Guard, pages: Pages) -> Result<Response<ResponseBody>, Close> {
         let handle = guard.handle();
@@ -2317,6 +2812,102 @@ fn refused(e: &hyper::Error) -> bool {
         source = StdError::source(error);
     }
     false
+}
+
+/// What a request or response script is called in a record's note (`phase 5 M3
+/// design 9.5`, 12): its name when that reads as one, and a phrase that names
+/// no script at all when it does not — a name's place may hold a link with a
+/// token in it, and a note may be read by anyone.
+fn label(kind: &str, name: &str) -> String {
+    if rurge_config::policy::is_name(name) && !name.is_empty() {
+        format!("{kind} script `{name}`")
+    } else {
+        format!("an {kind} script")
+    }
+}
+
+/// Hands the `console` lines of one run to the record (`phase 5 M3 design
+/// 9.5`): at most `scripts::LOG_LINES` of them, each cut at
+/// `scripts::LOG_LINE_MAX` bytes, and one more line counting the rest — a run
+/// cannot write a record full.
+fn note_log(handle: &Arc<SessionHandle>, label: &str, log: Vec<String>) {
+    let mut lines = log.into_iter();
+    for _ in 0..scripts::LOG_LINES {
+        let Some(line) = lines.next() else {
+            return;
+        };
+        handle.add_note(format!("{label}: {}", cut(line)));
+    }
+    let more = lines.count();
+    if more > 0 {
+        handle.add_note(format!("{label}: … {more} more lines"));
+    }
+}
+
+/// `line` cut at `scripts::LOG_LINE_MAX` bytes on a character's boundary, with
+/// `scripts::CUT` after it (`phase 5 M3 design 9.5`): a line of a script's is
+/// no place to split a character in.
+fn cut(line: String) -> String {
+    if line.len() <= scripts::LOG_LINE_MAX {
+        return line;
+    }
+    let mut end = scripts::LOG_LINE_MAX;
+    // a boundary is at or before the limit, and byte 0 is always one
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut cut = line;
+    cut.truncate(end);
+    cut.push_str(scripts::CUT);
+    cut
+}
+
+/// The first `http-request` script whose pattern matches one of `urls`, with
+/// the parameters it was defined with (`phase 5 M3 design 7.2`, the phase 5 /
+/// M3a plan's P5, its second step). A pattern that hits its backtracking limit
+/// is skipped with a note and the next script is asked, as a rewrite rule that
+/// hits it is skipped (`phase 5 M3 design 7.2`, the design's nineteenth
+/// section, its sixth item).
+fn pick_request_script(
+    scripting: &HttpScripting,
+    urls: &[String],
+    handle: &Arc<SessionHandle>,
+) -> Option<(Arc<Script>, rurge_config::script::HttpScript)> {
+    for script in &scripting.requests {
+        // `HttpScripting::new` keeps the `http-request` scripts alone, so this
+        // arm is unreachable whatever the line said
+        let rurge_config::script::ScriptKind::HttpRequest(http) = &script.kind else {
+            continue;
+        };
+        // the list of candidates is finite, and a match or an expression that
+        // gives up ends the walk over it
+        let mut matched = false;
+        let mut limited = false;
+        for url in urls {
+            match http.pattern.regex.is_match(url) {
+                Ok(true) => {
+                    matched = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    limited = true;
+                    break;
+                }
+            }
+        }
+        if limited {
+            handle.add_note(format!(
+                "{} skipped: the regular expression hit its backtracking limit",
+                label("http-request", &script.name)
+            ));
+            continue;
+        }
+        if matched {
+            return Some((Arc::clone(script), http.clone()));
+        }
+    }
+    None
 }
 
 /// The methods a request may be sent again after it was written (RFC 9110
@@ -3717,6 +4308,11 @@ const UPSTREAM_BODY_STALLED: &str = "The upstream server stopped sending the res
 /// plan's P18).
 const UPSTREAM_BODY_FAILED: &str = "The upstream server's response body failed.";
 
+/// What the page of a request a script gave something unsendable for says
+/// (`phase 5 M3 design 9.2`, the phase 5 / M3a plan's P5, its fifth step).
+const REQUEST_SCRIPT_FAILED: &str =
+    "An http-request script gave back something that cannot be sent, so the request was not sent.";
+
 /// Serves `client` as HTTP/1.1 (`phase 4 M1 design 8.1`): until the connection
 /// ends or `requests`' connection token fires, and then until the connection
 /// has let go.
@@ -3854,6 +4450,7 @@ mod tests {
     use super::*;
     use crate::mitm::testing::generated;
     use crate::rewrite::RewriteCounts;
+    use crate::scripts::{Answered, HttpScripts, ResponseAnswer, ResponseInput};
     use http_body_util::Full;
     use hyper::client::conn::http2;
     use hyper_util::rt::TokioExecutor;
@@ -3915,6 +4512,9 @@ mod tests {
         /// The (request body, answer body) bytes of every handle, as `finish`
         /// ran: what a record made of the handle would have counted.
         bodies: Arc<Mutex<HashMap<u64, (u64, u64)>>>,
+        /// The generation's HTTP scripts, `Routed::Go` hands back whatever was
+        /// put here: `None` for none (`phase 5 M3 design 7.1`).
+        scripts: Mutex<Option<Arc<HttpScripting>>>,
     }
 
     /// The engine side of `Upstreams`, scripted by the path of each request’s
@@ -3946,6 +4546,7 @@ mod tests {
                 forward: Mutex::new(None),
                 capture: Mutex::new(None),
                 bodies: Arc::new(Mutex::new(HashMap::new())),
+                scripts: Mutex::new(None),
             }))
         }
 
@@ -3978,6 +4579,12 @@ mod tests {
         /// The generation's rules, as `route` hands them back.
         fn rewrite(&self, rewrite: Arc<Rewrite>) {
             *self.0.rewrite.lock().unwrap() = Some(rewrite);
+        }
+
+        /// The generation's HTTP scripts, as `route` hands them back
+        /// (`phase 5 M3 design 7.1`).
+        fn scripts(&self, scripting: Arc<HttpScripting>) {
+            *self.0.scripts.lock().unwrap() = Some(scripting);
         }
 
         /// What `gateway` answers.
@@ -4100,6 +4707,7 @@ mod tests {
                 let pages = *self.0.go_pages.lock().unwrap();
                 let rewrite = self.0.rewrite.lock().unwrap().clone();
                 let capture = self.0.capture.lock().unwrap().clone();
+                let scripts = self.0.scripts.lock().unwrap().clone();
                 match step {
                     Step::Go(key) => Routed::Go {
                         route: key,
@@ -4107,6 +4715,7 @@ mod tests {
                         pages,
                         rewrite,
                         capture,
+                        scripts,
                     },
                     Step::Refused { refusal, pages } => Routed::Refused {
                         refusal,
@@ -4183,6 +4792,143 @@ mod tests {
                 handle.finish(SessionOutcome::Completed);
             })
         }
+    }
+
+    /// The HTTP scripts' host, scripted by a case (`phase 5 M3 design 13`):
+    /// it writes down every run it was asked for and answers with the answer
+    /// the case set up, or holds its answer so that a case can watch a request
+    /// wait for it.
+    struct FakeHttp(Arc<HttpInner>);
+
+    /// What a request script answers, as a case sets it up.
+    type AnswerFn = Box<dyn Fn(&RequestInput) -> Answered<RequestAnswer> + Send + Sync>;
+
+    struct HttpInner {
+        /// Every run, in order: the script's name and what it was given.
+        calls: Mutex<Vec<(String, RequestInput)>>,
+        /// What a request script answers.
+        answer: Mutex<AnswerFn>,
+        /// Held: the answer never comes until the run is dropped.
+        held: AtomicBool,
+        /// The runs whose future was dropped before they answered.
+        dropped: AtomicUsize,
+    }
+
+    impl FakeHttp {
+        fn new() -> Arc<FakeHttp> {
+            Arc::new(FakeHttp(Arc::new(HttpInner {
+                calls: Mutex::new(Vec::new()),
+                answer: Mutex::new(Box::new(|_| Answered {
+                    answer: RequestAnswer::Change {
+                        url: None,
+                        headers: None,
+                        body: None,
+                    },
+                    log: Vec::new(),
+                })),
+                held: AtomicBool::new(false),
+                dropped: AtomicUsize::new(0),
+            })))
+        }
+
+        /// Answers every request script with what `f` makes of its input.
+        fn answer(
+            &self,
+            f: impl Fn(&RequestInput) -> Answered<RequestAnswer> + Send + Sync + 'static,
+        ) {
+            *self.0.answer.lock().unwrap() = Box::new(f);
+        }
+
+        /// Holds every answer: a run's future never comes back on its own.
+        fn hold(&self) {
+            self.0.held.store(true, Ordering::Relaxed);
+        }
+
+        /// Every run, in order: the script's name and what it was given.
+        fn calls(&self) -> Vec<(String, RequestInput)> {
+            self.0.calls.lock().unwrap().clone()
+        }
+
+        /// How many held runs were dropped before they answered.
+        fn dropped(&self) -> usize {
+            self.0.dropped.load(Ordering::Relaxed)
+        }
+
+        /// Waits at most two seconds for the `n`th run to be asked for.
+        async fn called(&self, n: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while self.0.calls.lock().unwrap().len() < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the script was run within 2 s");
+        }
+    }
+
+    /// Counts a held run's future as dropped (`phase 5 M3 design 13`): the
+    /// request that waited for it ends and drops it, which a case can see.
+    struct Dropped(Arc<HttpInner>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl HttpScripts for FakeHttp {
+        fn request<'a>(
+            &'a self,
+            script: &'a Arc<Script>,
+            input: RequestInput,
+        ) -> BoxFuture<'a, Answered<RequestAnswer>> {
+            self.0
+                .calls
+                .lock()
+                .unwrap()
+                .push((script.name.clone(), input.clone()));
+            let answered = (self.0.answer.lock().unwrap())(&input);
+            let held = self.0.held.load(Ordering::Relaxed);
+            let inner = self.0.clone();
+            Box::pin(async move {
+                if held {
+                    let _dropped = Dropped(inner);
+                    std::future::pending::<()>().await;
+                }
+                answered
+            })
+        }
+
+        fn response<'a>(
+            &'a self,
+            _script: &'a Arc<Script>,
+            _input: ResponseInput,
+        ) -> BoxFuture<'a, Answered<ResponseAnswer>> {
+            unimplemented!("the response side comes with phase 5 M3a's task 4")
+        }
+    }
+
+    /// The generation's HTTP scripts, from the profile text `profile` — whose
+    /// `[Script]` lines name them, and which a case that needs other sections
+    /// writes whole — run by `fake` (`the phase 5 / M3a plan's P5`, its tenth
+    /// step).
+    fn scripting(profile: &str, fake: &Arc<FakeHttp>) -> Arc<HttpScripting> {
+        let text = format!("{profile}\n[Rule]\nFINAL,DIRECT\n");
+        let loaded = rurge_config::config::from_text(
+            &text,
+            std::path::Path::new("t.conf"),
+            &rurge_config::config::LoadOptions::for_tests(),
+        );
+        assert!(
+            !loaded.diagnostics.has_errors(),
+            "the profile read cleanly: {:#?}",
+            loaded.diagnostics
+        );
+        let host: Arc<dyn HttpScripts> = fake.clone();
+        Arc::new(
+            HttpScripting::new(loaded.config.scripts.into_iter().map(Arc::new), host)
+                .expect("a generation with scripts"),
+        )
     }
 
     /// The path of a URL, for picking the scripted step.
@@ -11662,5 +12408,1667 @@ mod tests {
             "the new connection starts the wait over"
         );
         assert!(!progress.is_waiting(), "the new attempt is not waiting");
+    }
+
+    /// The value of `name` in `headers`, as text.
+    fn header_of(headers: &http::HeaderMap, name: &str) -> Option<String> {
+        headers
+            .get(name)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).to_string())
+    }
+
+    /// The `[Script]` line of the request-side cases, which matches a request
+    /// for `a.test` (`the phase 5 / M3a plan's P5`, its cases).
+    const REQUEST_SCRIPT: &str = "[Script]\ns = type=http-request, pattern=^http://a\\.test/, script-path=http://127.0.0.1/s.js";
+
+    /// A request script sees the request as it will leave rurge (`phase 5 M3
+    /// design 7.4`): the end-to-end headers without the hop-by-hop ones, the
+    /// body it requires, the URL, the method and the record's id.
+    #[tokio::test]
+    async fn request_scripts_see_the_request() {
+        let (addr, records) = recording_origin().await;
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(
+            "[Script]\ns = type=http-request, pattern=^http://a\\.test/, \
+             script-path=http://127.0.0.1/s.js, requires-body=true",
+            &fake,
+        ));
+        rig.client
+            .send(
+                "POST /x HTTP/1.1\r\n\
+                 Host: a.test\r\n\
+                 Content-Length: 3\r\n\
+                 X-E2e: 1\r\n\
+                 Proxy-Authorization: Basic S3CR3T\r\n\
+                 Connection: keep-alive, X-Hop\r\n\
+                 X-Hop: 1\r\n\
+                 Keep-Alive: timeout=5\r\n\
+                 \r\n\
+                 abc",
+            )
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, b"ok");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "the script ran once");
+        let (name, input) = &calls[0];
+        assert_eq!(name, "s");
+        assert_eq!(input.url, "http://a.test/x");
+        assert_eq!(input.method, Method::POST);
+        assert_eq!(input.body.as_deref(), Some(&b"abc"[..]));
+        assert_eq!(header_of(&input.headers, "host").as_deref(), Some("a.test"));
+        assert_eq!(
+            header_of(&input.headers, "content-length").as_deref(),
+            Some("3")
+        );
+        assert_eq!(header_of(&input.headers, "x-e2e").as_deref(), Some("1"));
+        for gone in ["proxy-authorization", "connection", "keep-alive", "x-hop"] {
+            assert!(
+                input.headers.get(gone).is_none(),
+                "{gone} is no end-to-end header"
+            );
+        }
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(input.id, handle.id(), "the record's id");
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "the request reached the origin");
+        assert_eq!(
+            header_value(&seen[0].head, "proxy-authorization").as_deref(),
+            Some("Basic S3CR3T"),
+            "a sniffed request's credentials still go upstream"
+        );
+        assert_eq!(seen[0].body, b"abc");
+        assert_eq!(handle.outcome(), Some(SessionOutcome::Completed));
+        assert!(
+            !handle
+                .notes()
+                .iter()
+                .any(|note| note.starts_with("http-request script")),
+            "{:?}",
+            handle.notes()
+        );
+    }
+
+    /// The first `http-request` script of the generation whose pattern matches
+    /// one of the URL's three candidates runs, and only it (`phase 5 M3 design
+    /// 7.2`).
+    #[tokio::test]
+    async fn only_the_first_matching_request_script_runs() {
+        let origin = TestServer::spawn().await;
+        origin.set("/x", "ok");
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.scripts(scripting(
+            "[Script]\ns1 = type=http-request, pattern=^http://nothing\\.test/, script-path=http://127.0.0.1/s1.js\n\
+             s2 = type=http-request, pattern=^http://target\\.test/, script-path=http://127.0.0.1/s2.js\n\
+             s3 = type=http-request, pattern=^http://a\\.test/, script-path=http://127.0.0.1/s3.js",
+            &fake,
+        ));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, b"ok");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "one script ran");
+        assert_eq!(calls[0].0, "s2", "the one matching the connection's target");
+    }
+
+    /// A URL Rewrite `header` leaves the request going to the new URL, and that
+    /// is the URL the scripts compare (`phase 5 M3 design 7.2`, the phase 5 /
+    /// M3a plan's P5, its second step).
+    #[tokio::test]
+    async fn request_scripts_match_the_url_after_url_rewrite() {
+        let origin = TestServer::spawn().await;
+        origin.set("/x", "ok");
+        let (rules, _counters) = rewrite_of(
+            "[URL Rewrite]\n^http://a\\.test/ http://c.test/ header",
+            roots_of("rurge test rewrite CA"),
+        );
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.rewrite(rules);
+        rig.fake.scripts(scripting(
+            "[Script]\nsa = type=http-request, pattern=^http://a\\.test/, script-path=http://127.0.0.1/sa.js\n\
+             sc = type=http-request, pattern=^http://c\\.test/, script-path=http://127.0.0.1/sc.js",
+            &fake,
+        ));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, b"ok");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "one script ran");
+        assert_eq!(calls[0].0, "sc", "the one matching the URL it goes to");
+        assert_eq!(calls[0].1.url, "http://c.test/x");
+    }
+
+    /// The requests that are not a script's (`phase 5 M3 design 7.1`): a tunnel
+    /// on a sniffed connection, an absolute request line on one, an upgrade, a
+    /// request `[Map Local]` answered and one a `302` answered.
+    #[tokio::test]
+    async fn requests_that_are_not_scripted() {
+        // a pattern that matches every URL: only the request itself keeps a
+        // script from running
+        let everything =
+            "[Script]\ns = type=http-request, pattern=., script-path=http://127.0.0.1/s.js";
+        let fake = FakeHttp::new();
+        let (addr, _read, _written, _heads) =
+            upgrading_origin(b"HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(everything, &fake));
+        rig.client
+            .send("CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        let head = rig.client.response_head().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(fake.calls().is_empty(), "a tunnel runs no script");
+
+        // an absolute request line on a sniffed connection: the client's own
+        // request to its own proxy
+        let origin = TestServer::spawn().await;
+        origin.set("/x", "ok");
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.scripts(scripting(everything, &fake));
+        rig.client
+            .send("GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(
+            fake.calls().is_empty(),
+            "an absolute request line runs no script"
+        );
+
+        // an upgrade
+        let (addr, _read, _written, _heads) = upgrading_origin(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await;
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(everything, &fake));
+        rig.client
+            .send(
+                "GET /x HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let head = rig.client.response_head().await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        assert!(fake.calls().is_empty(), "an upgrade runs no script");
+
+        // a request Map Local answers
+        let (rules, _counters) = rewrite_of(
+            "[Map Local]\n^http://a\\.test/m data-type=text data=\"m\"",
+            roots_of("rurge test rewrite CA"),
+        );
+        let origin = TestServer::spawn().await;
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.rewrite(rules);
+        rig.fake.scripts(scripting(everything, &fake));
+        rig.client
+            .send("GET /m HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, b"m");
+        assert!(fake.calls().is_empty(), "a Map Local answer runs no script");
+
+        // a request a 302 answered
+        let (rules, _counters) = rewrite_of(
+            "[URL Rewrite]\n^http://a\\.test/r http://c.test/ 302",
+            roots_of("rurge test rewrite CA"),
+        );
+        let origin = TestServer::spawn().await;
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.rewrite(rules);
+        rig.fake.scripts(scripting(everything, &fake));
+        rig.client
+            .send("GET /r HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 302"), "{head}");
+        assert!(fake.calls().is_empty(), "a 302 runs no script");
+    }
+
+    /// A script's pattern that hits the backtracking limit is skipped with a
+    /// note, and the next script is asked (`the phase 5 / M3a plan's P5`, its
+    /// second step; `phase 5 M3 design 7.2`, the design's nineteenth section,
+    /// its sixth item).
+    #[tokio::test]
+    async fn a_request_script_pattern_hitting_the_backtracking_limit_is_skipped() {
+        let origin = TestServer::spawn().await;
+        let path = format!("/{}", "ab".repeat(40));
+        origin.set(&path, "ok");
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.scripts(scripting(
+            "[Script]\ns1 = type=http-request, pattern=(?i)(a|b|ab)*(?=c), script-path=http://127.0.0.1/s1.js\n\
+             s2 = type=http-request, pattern=^http://, script-path=http://127.0.0.1/s2.js",
+            &fake,
+        ));
+        rig.client
+            .send(&format!("GET {path} HTTP/1.1\r\nHost: a.test\r\n\r\n"))
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, b"ok");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "one script ran");
+        assert_eq!(calls[0].0, "s2");
+        let handle = rig.fake.finished(0).await;
+        let notes: Vec<String> = handle
+            .notes()
+            .into_iter()
+            .filter(|note| note.starts_with("http-request script"))
+            .collect();
+        assert_eq!(
+            notes,
+            ["http-request script `s1` skipped: the regular expression hit its backtracking limit"],
+            "{notes:?}"
+        );
+    }
+
+    /// A request waits at the hook until its script answers, and a request
+    /// stopped while it waits ends, dropping the host's future (`phase 5 M3
+    /// design 7.4`, 4.1).
+    #[tokio::test]
+    async fn requests_wait_for_their_request_script_and_end_when_stopped() {
+        let origin = TestServer::spawn().await;
+        let fake = FakeHttp::new();
+        fake.hold();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        fake.called(1).await;
+        assert_eq!(rig.fake.dials(), 0, "the request waits before the dial");
+        rig.stop();
+        tokio::time::timeout(Duration::from_secs(2), rig.fake.finished(0))
+            .await
+            .expect("the record ended within 2 s");
+        rig.served().await;
+        assert_eq!(fake.dropped(), 1, "the host's future was dropped");
+    }
+
+    /// A request's body is buffered for a script only when it requires one,
+    /// and an empty body is none (`phase 5 M3 design 7.3`, its fifth step).
+    #[tokio::test]
+    async fn request_bodies_are_buffered_only_when_a_request_script_requires_them() {
+        let (addr, records) = recording_origin().await;
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "the script ran");
+        assert!(
+            calls[0].1.body.is_none(),
+            "a script that requires no body is given none"
+        );
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].body, b"abc", "the body still went upstream");
+
+        // an empty body: buffered, and no `$request.body`
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(
+            "[Script]\ns = type=http-request, pattern=^http://a\\.test/, \
+             script-path=http://127.0.0.1/s.js, requires-body=true",
+            &fake,
+        ));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "the script ran");
+        assert!(calls[0].1.body.is_none(), "an empty body is no body");
+        let handle = rig.fake.finished(0).await;
+        assert!(handle.notes().is_empty(), "{:?}", handle.notes());
+    }
+
+    /// A body that cannot be read whole is not given to a script, and a note
+    /// says why (`phase 5 M3 design 7.3`, its first step).
+    #[tokio::test]
+    async fn unbufferable_request_bodies_are_not_given_to_request_scripts() {
+        let (addr, records) = recording_origin().await;
+        let fake = FakeHttp::new();
+        fake.answer(|input| {
+            let mut headers: scripts::Fields = input
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
+                .collect();
+            headers.push(("x-a".to_string(), b"1".to_vec()));
+            Answered {
+                answer: RequestAnswer::Change {
+                    url: None,
+                    headers: Some(headers),
+                    body: Some(Bytes::from_static(b"zzz")),
+                },
+                log: Vec::new(),
+            }
+        });
+        let requires_body = "[Script]\ns = type=http-request, pattern=^http://a\\.test/, \
+                             script-path=http://127.0.0.1/s.js, requires-body=true";
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(requires_body, &fake));
+        rig.client
+            .send(
+                "POST /x HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 3\r\nabc\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        rig.client
+            .send(
+                "POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\
+                 Expect: 100-continue\r\n\r\nabc",
+            )
+            .await
+            .unwrap();
+        // hyper's server says `100 Continue` before the answer
+        let mut head = rig.client.response().await.0;
+        if head.starts_with("HTTP/1.1 100") {
+            head = rig.client.response().await.0;
+        }
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "the script ran for both");
+        for (_, input) in &calls {
+            assert!(input.body.is_none(), "neither body could be buffered");
+        }
+        let notes = |n: usize| -> Vec<String> {
+            let handle = rig.fake.0.handles.lock().unwrap()[n].clone();
+            script_notes(&handle)
+        };
+        assert_eq!(
+            notes(0),
+            [
+                "http-request script `s`: the request body is chunked, so the body was not given to the script",
+                "http-request script `s`: the body it gave back was not applied, because the body was not buffered for it",
+                "http-request script `s` changed the headers"
+            ],
+            "{:?}",
+            notes(0)
+        );
+        assert_eq!(
+            notes(1),
+            [
+                "http-request script `s`: the request expects 100-continue, so the body was not given to the script",
+                "http-request script `s`: the body it gave back was not applied, because the body was not buffered for it",
+                "http-request script `s` changed the headers"
+            ],
+            "{:?}",
+            notes(1)
+        );
+        // the headers the script gave went out, and the bodies stayed as they
+        // came
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for recorded in &seen {
+            assert_eq!(
+                header_value(&recorded.head, "x-a").as_deref(),
+                Some("1"),
+                "{}",
+                recorded.head
+            );
+            assert_eq!(recorded.body, b"abc");
+        }
+    }
+
+    /// A body over the script's own limit ends the request before it is
+    /// dialled, whether it came in that long or a rewrite made it so
+    /// (`phase 5 M3 design 7.3`, its second and third steps).
+    #[tokio::test]
+    async fn request_bodies_over_the_request_script_limit_end_before_the_dial() {
+        const SMALL: &str = "[Script]\ns = type=http-request, pattern=^http://a\\.test/, \
+                             script-path=http://127.0.0.1/s.js, requires-body=true, max-size=16";
+        let origin = TestServer::spawn().await;
+        origin.set("/x", "ok");
+
+        // the length alone is over it: not a byte is read
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.scripts(scripting(SMALL, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 17\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(rig.client.until_eof().await, "", "the connection is closed");
+        assert_eq!(rig.fake.dials(), 0, "nothing was dialled");
+        assert!(fake.calls().is_empty(), "the script did not run");
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s`: the request body is over 16 bytes"],
+            "{:?}",
+            handle.notes()
+        );
+        assert_eq!(
+            handle.outcome(),
+            Some(SessionOutcome::Failed(
+                "http-request script `s`: the request body is over 16 bytes".to_string()
+            ))
+        );
+
+        // exactly the limit: it goes through
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.scripts(scripting(SMALL, &fake));
+        rig.client
+            .send(&format!(
+                "POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 16\r\n\r\n{}",
+                "a".repeat(16)
+            ))
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "the script ran");
+        assert_eq!(calls[0].1.body.as_deref(), Some("a".repeat(16).as_bytes()));
+
+        // a rewrite that makes the body longer than the script's limit
+        let (rules, _counters) = rewrite_of(
+            "[Body Rewrite]\nhttp-request ^http://a\\.test/ a aaaaaaaa",
+            roots_of("rurge test rewrite CA"),
+        );
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.rewrite(rules);
+        rig.fake.scripts(scripting(SMALL, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\naaa")
+            .await
+            .unwrap();
+        assert_eq!(rig.client.until_eof().await, "", "the connection is closed");
+        assert_eq!(rig.fake.dials(), 0, "nothing was dialled");
+        assert!(fake.calls().is_empty(), "the script did not run");
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s`: the request body is over 16 bytes"],
+            "{:?}",
+            handle.notes()
+        );
+    }
+
+    /// A script is given the body its rewrite left (`phase 5 M3 design 7.3`,
+    /// its third step).
+    #[tokio::test]
+    async fn request_scripts_get_the_body_after_body_rewrite() {
+        let (addr, _records) = recording_origin().await;
+        let (rules, _counters) = rewrite_of(
+            "[Body Rewrite]\nhttp-request ^http://a\\.test/ value abc",
+            roots_of("rurge test rewrite CA"),
+        );
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.rewrite(rules);
+        rig.fake.scripts(scripting(
+            "[Script]\ns = type=http-request, pattern=^http://a\\.test/, \
+             script-path=http://127.0.0.1/s.js, requires-body=true",
+            &fake,
+        ));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 9\r\n\r\nkey=value")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "the script ran");
+        assert_eq!(calls[0].1.body.as_deref(), Some(&b"key=abc"[..]));
+    }
+
+    /// A body that is not UTF-8 reaches a text-mode script as no body at all,
+    /// and a binary-mode one as the bytes it is (`phase 5 M3 design 9.4`).
+    #[tokio::test]
+    async fn request_bodies_that_are_not_utf8_reach_request_scripts_only_in_binary_mode() {
+        let (addr, records) = recording_origin().await;
+        let binary = [0xff_u8, 0xfe, 0x00];
+        let text_mode = "[Script]\ns = type=http-request, pattern=^http://a\\.test/, \
+                         script-path=http://127.0.0.1/s.js, requires-body=true";
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: None,
+                body: Some(Bytes::from_static(b"other")),
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(text_mode, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\n")
+            .await
+            .unwrap();
+        rig.client.stream.write_all(&binary).await.unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "the script ran");
+        assert!(
+            calls[0].1.body.is_none(),
+            "a text-mode script is given no body it cannot read"
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            [
+                "http-request script `s`: the body is not UTF-8, so it was not given to the script",
+                "http-request script `s`: the body it gave back was not applied, because the body was not buffered for it"
+            ],
+            "{:?}",
+            handle.notes()
+        );
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].body, binary, "the body went out as it came");
+
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(
+            "[Script]\ns = type=http-request, pattern=^http://a\\.test/, \
+             script-path=http://127.0.0.1/s.js, requires-body=true, binary-body-mode=true",
+            &fake,
+        ));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\n")
+            .await
+            .unwrap();
+        rig.client.stream.write_all(&binary).await.unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "the script ran");
+        assert_eq!(calls[0].1.body.as_deref(), Some(&binary[..]));
+        let handle = rig.fake.finished(0).await;
+        assert!(script_notes(&handle).is_empty(), "{:?}", handle.notes());
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].body, binary);
+    }
+
+    /// The notes a script left on a record, in order.
+    fn script_notes(handle: &SessionHandle) -> Vec<String> {
+        handle
+            .notes()
+            .into_iter()
+            .filter(|note| {
+                note.contains("http-request script") || note.contains("http-response script")
+            })
+            .collect()
+    }
+
+    /// The lines of `name` in a recorded request head, in order.
+    fn header_lines(head: &str, name: &str) -> Vec<String> {
+        head.lines()
+            .filter_map(|line| {
+                line.split_once(':')
+                    .filter(|(field, _)| field.trim().eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.trim().to_string())
+            })
+            .collect()
+    }
+
+    /// A script that ends without effect leaves the request as it was
+    /// (`phase 5 M3 design 7.5`).
+    #[tokio::test]
+    async fn request_scripts_without_effect_leave_the_request_alone() {
+        let (addr, records) = recording_origin().await;
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::NoEffect("the script timed out".to_string()),
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\nX-E2e: 1\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, b"ok");
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "the request reached the origin");
+        assert_eq!(header_value(&seen[0].head, "x-e2e").as_deref(), Some("1"));
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(handle.outcome(), Some(SessionOutcome::Completed));
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s` ended without effect (the script timed out)"],
+            "{:?}",
+            handle.notes()
+        );
+    }
+
+    /// A script that aborts ends the request before anything is dialled
+    /// (`phase 5 M3 design 7.5`).
+    #[tokio::test]
+    async fn aborting_request_scripts_end_without_a_dial() {
+        let origin = TestServer::spawn().await;
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Abort,
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(rig.client.until_eof().await, "", "the connection is closed");
+        assert_eq!(rig.fake.dials(), 0, "nothing was dialled");
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            handle.outcome(),
+            Some(SessionOutcome::Failed(
+                "aborted by http-request script `s`".to_string()
+            ))
+        );
+        assert_eq!(
+            script_notes(&handle),
+            ["aborted by http-request script `s`"],
+            "{:?}",
+            handle.notes()
+        );
+    }
+
+    /// A script that answers the request itself: the status, the headers and
+    /// the body it gave, and nothing dialled (`phase 5 M3 design 7.5`).
+    #[tokio::test]
+    async fn request_scripts_answer_directly() {
+        let reply = || Reply {
+            status: Some(201),
+            headers: Some(vec![
+                ("x-a".to_string(), b"1".to_vec()),
+                ("content-length".to_string(), b"2".to_vec()),
+                ("connection".to_string(), b"close".to_vec()),
+            ]),
+            body: Some(Bytes::from_static(b"ok")),
+        };
+        let guarded = guarded_origin().await;
+        let fake = FakeHttp::new();
+        let answer = reply();
+        fake.answer(move |_| Answered {
+            answer: RequestAnswer::Respond(answer.clone()),
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, guarded.addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 201"), "{head}");
+        assert_eq!(header_value(&head, "x-a").as_deref(), Some("1"));
+        assert_eq!(header_value(&head, "content-length").as_deref(), Some("2"));
+        assert!(
+            !head.to_ascii_lowercase().contains("connection: close"),
+            "a script's hop-by-hop header does not go: {head}"
+        );
+        assert_eq!(body, b"ok");
+        assert_eq!(
+            guarded.accepted.load(Ordering::Relaxed),
+            0,
+            "nothing was dialled"
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(handle.outcome(), Some(SessionOutcome::Completed));
+        assert_eq!(
+            script_notes(&handle),
+            ["answered by http-request script `s`"],
+            "{:?}",
+            handle.notes()
+        );
+
+        // a `HEAD` names the body it does not send
+        let guarded = guarded_origin().await;
+        let fake = FakeHttp::new();
+        let answer = reply();
+        fake.answer(move |_| Answered {
+            answer: RequestAnswer::Respond(answer.clone()),
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, guarded.addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("HEAD /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let head = rig.client.response_head().await;
+        assert!(head.starts_with("HTTP/1.1 201"), "{head}");
+        assert_eq!(header_value(&head, "content-length").as_deref(), Some("2"));
+
+        // a reply that says nothing at all
+        let guarded = guarded_origin().await;
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Respond(Reply {
+                status: None,
+                headers: None,
+                body: None,
+            }),
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, guarded.addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(header_value(&head, "content-length").as_deref(), Some("0"));
+        assert!(body.is_empty());
+    }
+
+    /// A direct answer rurge cannot write fails closed (`phase 5 M3 design
+    /// 9.2`): a page says what could not be sent, nothing is dialled, and the
+    /// note names no value.
+    #[tokio::test]
+    async fn request_script_direct_answers_that_cannot_be_written_fail_closed() {
+        let cases: Vec<(Reply, &str)> = vec![
+            (
+                Reply {
+                    status: Some(199),
+                    headers: None,
+                    body: None,
+                },
+                "the status is not between 200 and 999",
+            ),
+            (
+                Reply {
+                    status: Some(1000),
+                    headers: None,
+                    body: None,
+                },
+                "the status is not between 200 and 999",
+            ),
+            (
+                Reply {
+                    status: None,
+                    headers: Some(vec![("content-length".to_string(), b"3".to_vec())]),
+                    body: Some(Bytes::from_static(b"ok")),
+                },
+                "Content-Length does not match the body",
+            ),
+            (
+                Reply {
+                    status: None,
+                    headers: Some(vec![("transfer-encoding".to_string(), b"chunked".to_vec())]),
+                    body: None,
+                },
+                "the headers have Transfer-Encoding",
+            ),
+            (
+                Reply {
+                    status: Some(204),
+                    headers: None,
+                    body: Some(Bytes::from_static(b"ok")),
+                },
+                "a 204 or 304 answer cannot have a body",
+            ),
+        ];
+        for (reply, why) in cases {
+            let guarded = guarded_origin().await;
+            let fake = FakeHttp::new();
+            let answer = reply.clone();
+            fake.answer(move |_| Answered {
+                answer: RequestAnswer::Respond(answer.clone()),
+                log: Vec::new(),
+            });
+            let mut rig = connected(Entry::Sniffed, guarded.addr).await;
+            rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+            rig.client
+                .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+                .await
+                .unwrap();
+            let (head, body) = rig.client.response().await;
+            assert!(head.starts_with("HTTP/1.1 502"), "{why}: {head}");
+            let page = String::from_utf8_lossy(&body);
+            assert!(
+                page.contains(
+                    "An http-request script gave back something that cannot be sent, so the request was not sent."
+                ),
+                "{why}: {page}"
+            );
+            assert_eq!(rig.fake.dials(), 0, "{why}: nothing was dialled");
+            assert_eq!(
+                guarded.accepted.load(Ordering::Relaxed),
+                0,
+                "{why}: nothing was dialled"
+            );
+            let handle = rig.fake.finished(0).await;
+            let expected = format!("http-request script `s` failed: {why}");
+            assert_eq!(
+                handle.outcome(),
+                Some(SessionOutcome::Failed(expected.clone())),
+                "{:?}",
+                handle.notes()
+            );
+            assert_eq!(script_notes(&handle), [expected], "{:?}", handle.notes());
+        }
+    }
+
+    /// A `url` a script gives moves where the request goes and keeps its
+    /// `Host` (`phase 5 M3 design 7.5`).
+    #[tokio::test]
+    async fn request_scripts_change_the_url() {
+        let (addr, records) = recording_origin().await;
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: Some("http://c.test/y?q=1".to_string()),
+                headers: None,
+                body: None,
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, b"ok");
+        let retargets = rig.fake.retargets();
+        assert_eq!(retargets.len(), 1, "one target");
+        assert_eq!(retargets[0].0.host.to_string(), "c.test");
+        assert_eq!(retargets[0].0.port, 80);
+        assert!(
+            !retargets[0].1,
+            "no upstream proxy takes the request in absolute form"
+        );
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "the request reached the origin");
+        assert!(
+            seen[0].head.starts_with("GET /y?q=1 HTTP/1.1"),
+            "{}",
+            seen[0].head
+        );
+        assert_eq!(
+            header_value(&seen[0].head, "host").as_deref(),
+            Some("a.test"),
+            "a script's url moves no Host: {}",
+            seen[0].head
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            handle.session().url.as_deref(),
+            Some("http://a.test/x"),
+            "the record keeps the URL the request came with"
+        );
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s` changed the url"],
+            "{:?}",
+            handle.notes()
+        );
+
+        // an `https` target is dialled with the generation's own TLS
+        let fixture = TlsFixture::new(&["localhost"]);
+        let origin = TestServer::spawn_tls_with(fixture.acceptor(false)).await;
+        origin.set("/secure", "secret");
+        let port = addr_of(&origin).port();
+        let (rules, _counters) = rewrite_of(
+            "[URL Rewrite]\n^http://nothing\\.test/ http://n.test/ header",
+            fixture.roots(),
+        );
+        let fake = FakeHttp::new();
+        let url = format!("https://localhost:{port}/secure");
+        fake.answer(move |_| Answered {
+            answer: RequestAnswer::Change {
+                url: Some(url.clone()),
+                headers: None,
+                body: None,
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.rewrite(rules);
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        let page = String::from_utf8_lossy(&body);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}: {page}");
+        assert_eq!(body, b"secret", "the request reached the TLS origin");
+        let retargets = rig.fake.retargets();
+        assert_eq!(retargets.len(), 1, "one target");
+        assert_eq!(retargets[0].0.host.to_string(), "localhost");
+        assert_eq!(retargets[0].0.port, port);
+        assert!(!retargets[0].1);
+    }
+
+    /// A `url` that is no URL of HTTP's, or one this version cannot put TLS
+    /// under, fails closed (`phase 5 M3 design 9.2`).
+    #[tokio::test]
+    async fn request_script_urls_that_are_not_http_fail_closed() {
+        let cases: Vec<(&str, &str)> = vec![
+            ("ws://c.test/", "the url is not http or https"),
+            ("not a url", "the url cannot be read"),
+            ("http:///x", "the url cannot be read"),
+            (
+                "https://c.test/y",
+                "the url needs TLS, which this version cannot set up for a script without a rewrite section",
+            ),
+        ];
+        for (url, why) in cases {
+            let origin = TestServer::spawn().await;
+            let fake = FakeHttp::new();
+            let url = url.to_string();
+            fake.answer(move |_| Answered {
+                answer: RequestAnswer::Change {
+                    url: Some(url.clone()),
+                    headers: None,
+                    body: None,
+                },
+                log: Vec::new(),
+            });
+            let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+            rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+            rig.client
+                .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+                .await
+                .unwrap();
+            let (head, body) = rig.client.response().await;
+            assert!(head.starts_with("HTTP/1.1 502"), "{why}: {head}");
+            let page = String::from_utf8_lossy(&body);
+            assert!(
+                page.contains(
+                    "An http-request script gave back something that cannot be sent, so the request was not sent."
+                ),
+                "{why}: {page}"
+            );
+            assert_eq!(rig.fake.dials(), 0, "{why}: nothing was dialled");
+            assert!(rig.fake.retargets().is_empty(), "{why}: no new target");
+            let handle = rig.fake.finished(0).await;
+            let expected = format!("http-request script `s` failed: {why}");
+            assert_eq!(
+                handle.outcome(),
+                Some(SessionOutcome::Failed(expected.clone()))
+            );
+            assert_eq!(script_notes(&handle), [expected], "{:?}", handle.notes());
+        }
+    }
+
+    /// A `headers` a script gives replaces the end-to-end ones (`phase 5 M3
+    /// design 7.5`, 9.3).
+    #[tokio::test]
+    async fn request_scripts_replace_the_headers() {
+        let (addr, records) = recording_origin().await;
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: Some(vec![
+                    ("x-a".to_string(), b"1".to_vec()),
+                    ("X-A".to_string(), b"2".to_vec()),
+                    ("host".to_string(), b"b.test".to_vec()),
+                    ("keep-alive".to_string(), b"timeout=1".to_vec()),
+                ]),
+                body: None,
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\nX-E2e: 1\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(header_lines(&seen[0].head, "x-a"), ["1", "2"]);
+        assert_eq!(
+            header_value(&seen[0].head, "host").as_deref(),
+            Some("b.test")
+        );
+        assert!(
+            header_value(&seen[0].head, "x-e2e").is_none(),
+            "{}",
+            seen[0].head
+        );
+        assert!(
+            header_value(&seen[0].head, "keep-alive").is_none(),
+            "a hop-by-hop header a script wrote does not go: {}",
+            seen[0].head
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s` changed the headers"],
+            "{:?}",
+            handle.notes()
+        );
+
+        // a `host` the script dropped comes back, with a note
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: Some(vec![("x-a".to_string(), b"1".to_vec())]),
+                body: None,
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(
+            header_value(&seen[1].head, "host").as_deref(),
+            Some("a.test")
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            [
+                "http-request script `s`: Host cannot be removed",
+                "http-request script `s` changed the headers"
+            ],
+            "{:?}",
+            handle.notes()
+        );
+    }
+
+    /// A header a script gave that is no header fails closed, with a page when
+    /// the generation has one and a closed connection when it has none
+    /// (`phase 5 M3 design 9.2`).
+    #[tokio::test]
+    async fn request_script_headers_that_are_not_valid_fail_closed() {
+        let cases: Vec<(scripts::Fields, &str)> = vec![
+            (
+                vec![("bad name".to_string(), b"1".to_vec())],
+                "a header name is not valid",
+            ),
+            (
+                vec![("x-a".to_string(), b"x\r\nS3CR3T: 1".to_vec())],
+                "a header value is not valid",
+            ),
+            (
+                vec![("x-a".to_string(), vec![b'x', 0, b'y'])],
+                "a header value is not valid",
+            ),
+        ];
+        for (headers, why) in cases {
+            let guarded = guarded_origin().await;
+            let fake = FakeHttp::new();
+            let answer = headers.clone();
+            fake.answer(move |_| Answered {
+                answer: RequestAnswer::Change {
+                    url: None,
+                    headers: Some(answer.clone()),
+                    body: None,
+                },
+                log: Vec::new(),
+            });
+            let mut rig = connected(Entry::Sniffed, guarded.addr).await;
+            rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+            rig.client
+                .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+                .await
+                .unwrap();
+            let (head, body) = rig.client.response().await;
+            assert!(head.starts_with("HTTP/1.1 502"), "{why}: {head}");
+            let page = String::from_utf8_lossy(&body);
+            assert!(
+                page.contains(
+                    "An http-request script gave back something that cannot be sent, so the request was not sent."
+                ),
+                "{why}: {page}"
+            );
+            let handle = rig.fake.finished(0).await;
+            let expected = format!("http-request script `s` failed: {why}");
+            assert_eq!(
+                handle.outcome(),
+                Some(SessionOutcome::Failed(expected.clone()))
+            );
+            assert_eq!(script_notes(&handle), [expected], "{:?}", handle.notes());
+            assert!(
+                !handle.notes().iter().any(|note| note.contains("S3CR3T")),
+                "{:?}",
+                handle.notes()
+            );
+
+            // the same without a page: the connection closes
+            let guarded = guarded_origin().await;
+            let fake = FakeHttp::new();
+            let answer = headers.clone();
+            fake.answer(move |_| Answered {
+                answer: RequestAnswer::Change {
+                    url: None,
+                    headers: Some(answer.clone()),
+                    body: None,
+                },
+                log: Vec::new(),
+            });
+            let mut rig = connected(Entry::Sniffed, guarded.addr).await;
+            rig.fake.go_pages(Pages {
+                error: false,
+                reject: true,
+            });
+            rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+            rig.client
+                .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(
+                rig.client.until_eof().await,
+                "",
+                "{why}: the connection is closed"
+            );
+            assert_eq!(rig.fake.dials(), 0, "{why}: nothing was dialled");
+            let handle = rig.fake.finished(0).await;
+            let expected = format!("http-request script `s` failed: {why}");
+            assert_eq!(
+                handle.outcome(),
+                Some(SessionOutcome::Failed(expected.clone()))
+            );
+            assert_eq!(script_notes(&handle), [expected], "{:?}", handle.notes());
+        }
+    }
+
+    /// A `body` a script gives goes out with its own length, and one that does
+    /// not agree with the headers fails closed (`phase 5 M3 design 7.5`,
+    /// 9.1).
+    #[tokio::test]
+    async fn request_scripts_change_the_body() {
+        let (addr, records) = recording_origin().await;
+        let requires_body = "[Script]\ns = type=http-request, pattern=^http://a\\.test/, \
+                             script-path=http://127.0.0.1/s.js, requires-body=true";
+
+        // the body alone
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: None,
+                body: Some(Bytes::from_static(b"zzzz")),
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(requires_body, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen[0].body, b"zzzz");
+        assert_eq!(
+            header_value(&seen[0].head, "content-length").as_deref(),
+            Some("4")
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s` changed the body"],
+            "{:?}",
+            handle.notes()
+        );
+
+        // the headers naming its length too
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: Some(vec![
+                    ("host".to_string(), b"a.test".to_vec()),
+                    ("content-length".to_string(), b"4".to_vec()),
+                ]),
+                body: Some(Bytes::from_static(b"zzzz")),
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(requires_body, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen[1].body, b"zzzz");
+
+        // a length that does not name it
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: Some(vec![("content-length".to_string(), b"3".to_vec())]),
+                body: Some(Bytes::from_static(b"zzzz")),
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(requires_body, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains("An http-request script gave back something that cannot be sent"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s` failed: Content-Length does not match the body"],
+            "{:?}",
+            handle.notes()
+        );
+
+        // a framing header of its own
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: Some(vec![("transfer-encoding".to_string(), b"chunked".to_vec())]),
+                body: None,
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(requires_body, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains("An http-request script gave back something that cannot be sent"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s` failed: the headers have Transfer-Encoding"],
+            "{:?}",
+            handle.notes()
+        );
+
+        // a body over the hard limit
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: None,
+                body: Some(Bytes::from(vec![b'x'; 33_554_433])),
+            },
+            log: Vec::new(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(requires_body, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains("An http-request script gave back something that cannot be sent"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s` failed: the body is over 32 MiB"],
+            "{:?}",
+            handle.notes()
+        );
+    }
+
+    /// Without the whole body, the framing headers a script gives must be the
+    /// ones it was given (`phase 5 M3 design 9.1`).
+    #[tokio::test]
+    async fn request_framing_without_the_whole_body_must_not_change() {
+        let (addr, records) = recording_origin().await;
+
+        // the same end-to-end headers, and one more
+        let fake = FakeHttp::new();
+        fake.answer(|input| {
+            let mut headers: scripts::Fields = input
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
+                .collect();
+            headers.push(("x-a".to_string(), b"1".to_vec()));
+            Answered {
+                answer: RequestAnswer::Change {
+                    url: None,
+                    headers: Some(headers),
+                    body: None,
+                },
+                log: Vec::new(),
+            }
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let seen = records.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].body, b"abc");
+        assert_eq!(header_value(&seen[0].head, "x-a").as_deref(), Some("1"));
+
+        // a length that changed
+        for changed in [
+            vec![("content-length".to_string(), b"4".to_vec())],
+            Vec::new(),
+            vec![("transfer-encoding".to_string(), b"chunked".to_vec())],
+        ] {
+            let guarded = guarded_origin().await;
+            let fake = FakeHttp::new();
+            let answer = changed.clone();
+            fake.answer(move |_| Answered {
+                answer: RequestAnswer::Change {
+                    url: None,
+                    headers: Some(answer.clone()),
+                    body: None,
+                },
+                log: Vec::new(),
+            });
+            let mut rig = connected(Entry::Sniffed, guarded.addr).await;
+            rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+            rig.client
+                .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc")
+                .await
+                .unwrap();
+            let (head, body) = rig.client.response().await;
+            assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+            let page = String::from_utf8_lossy(&body);
+            assert!(
+                page.contains("An http-request script gave back something that cannot be sent"),
+                "{page}"
+            );
+            let expected = if changed.is_empty() || changed[0].0 == "content-length" {
+                "Content-Length changed without the whole body"
+            } else {
+                "the headers have Transfer-Encoding"
+            };
+            let handle = rig.fake.finished(0).await;
+            let expected = format!("http-request script `s` failed: {expected}");
+            assert_eq!(
+                handle.outcome(),
+                Some(SessionOutcome::Failed(expected.clone()))
+            );
+            assert_eq!(script_notes(&handle), [expected], "{:?}", handle.notes());
+        }
+    }
+
+    /// A script's `console` output goes into the record before anything else
+    /// of the run, at most sixteen lines, each cut on a character's boundary
+    /// (`phase 5 M3 design 9.5`).
+    #[tokio::test]
+    async fn request_script_debug_lines_are_noted_and_bounded() {
+        let (addr, _records) = recording_origin().await;
+        let mut log = vec!["é".repeat(300_000)];
+        for n in 2..=18 {
+            log.push(format!("line {n}"));
+        }
+        let fake = FakeHttp::new();
+        let lines = log.clone();
+        fake.answer(move |_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: None,
+                body: None,
+            },
+            log: lines.clone(),
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let handle = rig.fake.finished(0).await;
+        let notes = script_notes(&handle);
+        assert_eq!(notes.len(), 17, "sixteen lines and the count of the rest");
+        assert_eq!(
+            notes[0],
+            format!(
+                "http-request script `s`: {} [truncated]",
+                "é".repeat(262_144)
+            ),
+            "the longest start on a character's boundary"
+        );
+        for (i, n) in (2..=16).enumerate() {
+            assert_eq!(notes[i + 1], format!("http-request script `s`: line {n}"));
+        }
+        assert_eq!(notes[16], "http-request script `s`: … 2 more lines");
+
+        // what a script printed comes before what it said
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::NoEffect("x".to_string()),
+            log: vec!["a".to_string(), "b".to_string()],
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            [
+                "http-request script `s`: a",
+                "http-request script `s`: b",
+                "http-request script `s` ended without effect (x)"
+            ],
+            "{:?}",
+            handle.notes()
+        );
+    }
+
+    /// A script whose name is no name — the modern form's left side may be a
+    /// link with a token in it — is named by no note, and nothing of it is
+    /// written (`phase 5 M3 design 12`).
+    #[tokio::test]
+    async fn request_script_names_that_are_not_names_are_not_noted() {
+        let (addr, _records) = recording_origin().await;
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::NoEffect("x".to_string()),
+            log: vec!["l".to_string()],
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(
+            "[Script]\nhttps://u:S3CR3T@h.test/x = type=http-request, pattern=^http://a\\.test/, \
+             script-path=http://127.0.0.1/s.js",
+            &fake,
+        ));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let calls = fake.calls();
+        assert_eq!(
+            calls[0].0, "https://u:S3CR3T@h.test/x",
+            "the name is the left side"
+        );
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            [
+                "an http-request script: l",
+                "an http-request script ended without effect (x)"
+            ],
+            "{:?}",
+            handle.notes()
+        );
+        assert!(
+            !handle.notes().iter().any(|note| note.contains("S3CR3T")),
+            "{:?}",
+            handle.notes()
+        );
+    }
+
+    /// An HTTP/2 client's request is scripted too (`phase 5 M3 design 7.4`):
+    /// its authority is the `host` the script reads, its streams are reset one
+    /// by one, and a `host` it sets is what the HTTP/1.1 upstream is told.
+    #[tokio::test]
+    async fn h2_request_scripts() {
+        let (addr, records) = recording_origin().await;
+        let rig = rig_h2(addr, Duration::from_secs(5), Duration::from_secs(5)).await;
+        let fake = FakeHttp::new();
+        fake.answer(|input| {
+            let answer = if input.url.ends_with("/abort") {
+                RequestAnswer::Abort
+            } else if input.url.ends_with("/answer") {
+                RequestAnswer::Respond(Reply {
+                    status: Some(201),
+                    headers: None,
+                    body: Some(Bytes::from_static(b"ok")),
+                })
+            } else if input.url.ends_with("/host") {
+                RequestAnswer::Change {
+                    url: None,
+                    headers: Some(vec![("host".to_string(), b"b.test".to_vec())]),
+                    body: None,
+                }
+            } else {
+                RequestAnswer::Change {
+                    url: None,
+                    headers: None,
+                    body: None,
+                }
+            };
+            Answered {
+                answer,
+                log: Vec::new(),
+            }
+        });
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        let (mut sender, conn) = h2_client(rig.client).await;
+        // the authority of the request target is the `host` it reads
+        let resp = sender
+            .send_request(h2_request(http::Method::GET, "http://a.test/x"))
+            .await
+            .expect("an answer");
+        assert_eq!(resp.status(), 200);
+        let _ = body_of(resp).await;
+        let calls = fake.calls();
+        assert_eq!(
+            header_of(&calls[0].1.headers, "host").as_deref(),
+            Some("a.test"),
+            "an HTTP/2 request's authority is its host"
+        );
+
+        // an abort resets this stream alone
+        let error = sender
+            .send_request(h2_request(http::Method::GET, "http://a.test/abort"))
+            .await
+            .expect_err("the stream was reset");
+        assert!(h2_reason_of(&error).is_some(), "{error}");
+        let handle = rig.fake.finished(1).await;
+        assert_eq!(
+            handle.outcome(),
+            Some(SessionOutcome::Failed(
+                "aborted by http-request script `s`".to_string()
+            ))
+        );
+
+        // a direct answer, on the same connection
+        let resp = sender
+            .send_request(h2_request(http::Method::GET, "http://a.test/answer"))
+            .await
+            .expect("an answer on the same connection");
+        assert_eq!(resp.status(), 201);
+        assert_eq!(body_of(resp).await, b"ok");
+
+        // a `host` the script set goes to the HTTP/1.1 upstream
+        let resp = sender
+            .send_request(h2_request(http::Method::GET, "http://a.test/host"))
+            .await
+            .expect("an answer");
+        assert_eq!(resp.status(), 200);
+        let _ = body_of(resp).await;
+        let seen = records.lock().unwrap().clone();
+        let last = seen.last().expect("the last request reached the origin");
+        assert_eq!(
+            header_value(&last.head, "host").as_deref(),
+            Some("b.test"),
+            "{}",
+            last.head
+        );
+        assert_eq!(rig.fake.dials(), 1, "one upstream connection for all");
+        drop(sender);
+        conn.abort();
+        let _ = served_within(rig.served, Duration::from_secs(5)).await;
     }
 }

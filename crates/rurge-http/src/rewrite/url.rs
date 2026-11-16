@@ -144,6 +144,14 @@ impl NewUrl {
         self.parts.scheme == "https" || self.parts.scheme == "wss"
     }
 
+    /// The scheme as the URL wrote it, lowercased: `http`, `https`, `ws` or
+    /// `wss` (`phase 5 M3 design 7.5`, the phase 5 / M3a plan's execution
+    /// record row 5). A script may give any of the four; only the first two are
+    /// ones a request is sent to.
+    pub(crate) fn scheme(&self) -> &str {
+        &self.parts.scheme
+    }
+
     /// Where the request is dialled.
     pub(crate) fn target(&self) -> rurge_net::connector::Target {
         rurge_net::connector::Target::new(self.parts.host.clone(), self.parts.port)
@@ -239,6 +247,27 @@ pub(crate) fn retarget_request<B>(req: &mut Request<B>, new: &NewUrl, h2_client:
     if req.headers().contains_key(http::header::HOST) || !h2_client {
         req.headers_mut()
             .insert(http::header::HOST, new.parts.host_value.clone());
+    }
+}
+
+/// Sends `req` to the path and query of `new`, keeping the form the request
+/// came in and its `Host` (`phase 5 M3 design 7.5`, the phase 5 / M3a plan's
+/// P5, its eighth step): an absolute request line keeps its scheme and
+/// authority, and an origin-form one becomes the new path and query alone. A
+/// script's URL moves where the request goes, not the `Host` it names.
+pub(crate) fn retarget_path<B>(req: &mut Request<B>, new: &NewUrl) {
+    let target = match (req.uri().scheme_str(), req.uri().authority()) {
+        (Some(scheme), Some(authority)) => {
+            format!("{scheme}://{authority}{}", new.parts.origin).parse::<Uri>()
+        }
+        // an origin-form request line is only the path and query
+        _ => Ok(new.parts.origin.clone()),
+    };
+    match target {
+        Ok(target) => *req.uri_mut() = target,
+        // every part was read from a URI that parsed, so they cannot fail to
+        // make one (`the phase 4 / M3a plan's execution record row 28`)
+        Err(_) => debug_assert!(false, "a request target made of parts already read"),
     }
 }
 

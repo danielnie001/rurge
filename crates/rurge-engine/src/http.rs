@@ -169,6 +169,8 @@ impl Upstreams for ConnUpstreams {
                         // REJECT keeps it, so that the refusal its dial gives
                         // it (`M3-D27`) is captured too
                         capture: self.engine.capture_for(handle),
+                        // no script host until phase 5 M3b
+                        scripts: None,
                     }
                 }
                 Err(refused) => {
