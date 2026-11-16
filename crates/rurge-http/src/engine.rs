@@ -949,13 +949,18 @@ impl<U: Upstreams> Requests<U> {
                                     note_rewrites(&handle, rules, notes);
                                     rules.counters().failed();
                                 }
-                                let script = request_script.as_ref().map(|(script, _)| {
-                                    let limit = script_limit
-                                        .expect("a script that reads the body has a limit");
-                                    format!(
-                                        "{}: the request body is over {limit} bytes",
-                                        label("http-request", &script.name)
-                                    )
+                                let script = request_script.as_ref().and_then(|(script, _)| {
+                                    // a script that reads no body has no limit to
+                                    // be over (`phase 5 M3 design 7.3`, its second
+                                    // step)
+                                    reads_a_script.then(|| {
+                                        let limit = script_limit
+                                            .expect("a script that reads the body has a limit");
+                                        format!(
+                                            "{}: the request body is over {limit} bytes",
+                                            label("http-request", &script.name)
+                                        )
+                                    })
                                 });
                                 if let Some(note) = &script {
                                     handle.add_note(note.clone());
@@ -1005,13 +1010,16 @@ impl<U: Upstreams> Requests<U> {
             headers::strip(&mut headers, Keep::NONE);
             // an HTTP/2 client's request names its authority in the target, not
             // in a header: the script reads `Host` on both versions
-            // (`phase 5 M3 design 7.4`)
+            // (`phase 5 M3 design 7.4`). Only the one added here goes again
+            // below: a client that named one itself keeps it.
+            let mut host_added = false;
             if self.shared.conn.h2
                 && !headers.contains_key(header::HOST)
                 && let Some(authority) = req.uri().authority()
                 && let Ok(value) = HeaderValue::from_str(&headers::host_port(authority))
             {
                 headers.insert(header::HOST, value);
+                host_added = true;
             }
             // what the script was given, kept for the framing check a `headers`
             // it gives back is put through (`phase 5 M3 design 9.1`)
@@ -1144,6 +1152,12 @@ impl<U: Upstreams> Requests<U> {
                                 );
                             }
                             match whole {
+                                // a request that named no length, and a script
+                                // that wrote none, keeps none: rurge writes one
+                                // only where one is (`phase 5 M3 design 9.1`)
+                                Some(0)
+                                    if !handed.contains_key(header::CONTENT_LENGTH)
+                                        && !map.contains_key(header::CONTENT_LENGTH) => {}
                                 Some(len) => {
                                     if let Err(why) = scripts::frame_whole(&mut map, len) {
                                         return self.script_failed(
@@ -1206,6 +1220,14 @@ impl<U: Upstreams> Requests<U> {
                         named.push("url");
                     }
                     if let Some(mut map) = new_fields {
+                        // a script writes end-to-end headers: the hop-by-hop
+                        // ones are this engine's, and the ones it writes go
+                        // (`phase 5 M3 design 7.5`, 9.1). `Connection` goes
+                        // first: `strip` reads it as naming the headers of this
+                        // hop, and a script's word about one is not that — the
+                        // request's own hop-by-hop headers come back below.
+                        map.remove(header::CONNECTION);
+                        headers::strip(&mut map, Keep::NONE);
                         // the request's own hop-by-hop headers come back: the
                         // script was never given them, so it cannot drop them
                         // (`phase 5 M3 design 7.5`)
@@ -1237,8 +1259,9 @@ impl<U: Upstreams> Requests<U> {
                             }
                         }
                         // an HTTP/2 client named its authority in the target:
-                        // the header rurge added for the script goes again
-                        if self.shared.conn.h2 {
+                        // the header rurge added for the script goes again, not
+                        // one the client sent itself (`phase 5 M3 design 7.4`)
+                        if host_added {
                             map.remove(header::HOST);
                         }
                         *req.headers_mut() = map;
@@ -12923,6 +12946,38 @@ mod tests {
             "{:?}",
             handle.notes()
         );
+
+        // a script that reads no body has no limit to be over: a body a
+        // rewrite matched and found over the hard limit leaves its own note
+        // alone (`phase 5 M3 design 7.3`, its second step)
+        let (rules, _counters) = rewrite_of(
+            "[Body Rewrite]\nhttp-request ^http://a\\.test/ a b",
+            roots_of("rurge test rewrite CA"),
+        );
+        let fake = FakeHttp::new();
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        rig.fake.rewrite(rules);
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 33554433\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(rig.client.until_eof().await, "", "the connection is closed");
+        assert_eq!(rig.fake.dials(), 0, "nothing was dialled");
+        assert!(fake.calls().is_empty(), "the script did not run");
+        let handle = rig.fake.finished(0).await;
+        assert!(
+            rewrite_notes(&handle)
+                .iter()
+                .any(|note| note.starts_with("Body Rewrite failed: ")),
+            "the rewrite's own note is there: {:?}",
+            handle.notes()
+        );
+        assert!(
+            script_notes(&handle).is_empty(),
+            "a script that reads no body has no limit: {:?}",
+            handle.notes()
+        );
     }
 
     /// A script is given the body its rewrite left (`phase 5 M3 design 7.3`,
@@ -13519,6 +13574,55 @@ mod tests {
             "{:?}",
             handle.notes()
         );
+
+        // a script's hop-by-hop headers do not go, and its `Connection` does
+        // not name an end-to-end one away (`phase 5 M3 design 7.5`, 9.1)
+        let fake = FakeHttp::new();
+        fake.answer(|input| {
+            let mut headers: scripts::Fields = input
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
+                .collect();
+            headers.push(("proxy-authorization".to_string(), b"Basic S3CR3T".to_vec()));
+            headers.push(("connection".to_string(), b"x-e2e".to_vec()));
+            headers.push(("x-e2e".to_string(), b"1".to_vec()));
+            Answered {
+                answer: RequestAnswer::Change {
+                    url: None,
+                    headers: Some(headers),
+                    body: None,
+                },
+                log: Vec::new(),
+            }
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let seen = records.lock().unwrap().clone();
+        let last = seen.last().expect("the request reached the origin");
+        assert!(
+            header_value(&last.head, "proxy-authorization").is_none(),
+            "a hop-by-hop header a script wrote does not go: {}",
+            last.head
+        );
+        assert_eq!(
+            header_value(&last.head, "x-e2e").as_deref(),
+            Some("1"),
+            "a `Connection` a script wrote does not name an end-to-end header away: {}",
+            last.head
+        );
+        let handle = rig.fake.finished(0).await;
+        assert!(
+            !handle.notes().iter().any(|note| note.contains("S3CR3T")),
+            "{:?}",
+            handle.notes()
+        );
     }
 
     /// A header a script gave that is no header fails closed, with a page when
@@ -13777,6 +13881,47 @@ mod tests {
             ["http-request script `s` failed: the body is over 32 MiB"],
             "{:?}",
             handle.notes()
+        );
+
+        // a request that named no length and a script that wrote none: rurge
+        // adds none either (`phase 5 M3 design 9.1`)
+        let fake = FakeHttp::new();
+        fake.answer(|input| {
+            let mut headers: scripts::Fields = input
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
+                .collect();
+            headers.push(("x-a".to_string(), b"1".to_vec()));
+            Answered {
+                answer: RequestAnswer::Change {
+                    url: None,
+                    headers: Some(headers),
+                    body: None,
+                },
+                log: Vec::new(),
+            }
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(requires_body, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let seen = records.lock().unwrap().clone();
+        let last = seen.last().expect("the request reached the origin");
+        assert_eq!(
+            header_value(&last.head, "x-a").as_deref(),
+            Some("1"),
+            "{}",
+            last.head
+        );
+        assert!(
+            header_value(&last.head, "content-length").is_none(),
+            "a length no one wrote is not added: {}",
+            last.head
         );
     }
 
