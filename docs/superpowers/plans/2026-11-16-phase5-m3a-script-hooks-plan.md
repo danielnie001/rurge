@@ -1079,6 +1079,7 @@ struct Run {
 | 34 | 4 | 执行者的裁定：第 4 条 `responses_that_are_not_scripted` 与第 18 条 `response_framing_without_the_whole_body_must_not_change` 不含 `response_script`，过滤词选不中它们（同第 25 行）；循环二十遍与聚焦跑各选中 18 条，两条单跑 | 本提交 |
 | 35 | 4 | 任务 4 之后的门禁：97 个结果行、5768 通过、0 失败、33 忽略（比任务 3 之后多 20），一台机器上的一次运行、不是 CI。第一遍全量里 `rurge-external-tests --test engine` 以 `STATUS_HEAP_CORRUPTION` 退出（登记的那一条），单跑 8 条全过（`gate-task-4-rerun-external-engine.log`）；fmt 第一遍红在折行（`gate-task-4-fmt.log`，重跑 `gate-task-4-fmt-rerun.log`），clippy 第一遍红在一处 `useless_format`（`gate-task-4-clippy.log`），改后按要提交的树重跑三步（`gate-task-4-final-*`）全绿、97 / 5768 / 0 / 33；循环二十遍 18 条全过、每遍 2.7 ～ 10.5 秒（`loop-task-4.log`） | 本提交 |
 | 36 | 4 | P8 表里任务 4 没有行：现有用例与快照一个字没改（`engine::tests` 184 条、`--test rewrite` 52、`--test http` 39、`--test mitm` 60、`--test capture` 16、`--test corpus` 2、`--test modules` 1 全过，`git status` 里没有 `.snap`） | 本提交 |
+| 37 | 4 | 修正第 1 轮。协调者的裁定：评审 `ce9aed1` 的生产代码没有找到要改的地方；执行者的顾虑 ① 是对的——应答一侧文本模式、正文不是 UTF-8 而脚本交回了 `body` 的那一支（P6 ⑥ 的 `body` 一条：不套用、记 Q8）没有用例走到，第 11 条没有让替身交回正文。只补用例：第 11 条的文本模式那一半让替身交回 `body`，断言客户端收到的还是上游原来的三个字节、`Content-Length` 是 3、备注是 Q7 与 Q8 两条；一写就绿（生产代码已经这样做），改坏验证是临时让记 Q7 的那一支同时算「缓冲了」、看它红，改回之后绿。生产代码没有改 | 本提交 |
 
 ## 延后事项
 

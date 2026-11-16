@@ -15433,13 +15433,31 @@ mod tests {
         let text = "[Script]\ns = type=http-response, pattern=^http://a\\.test/, \
                     script-path=http://127.0.0.1/s.js, requires-body=true";
         let fake = FakeHttp::new();
+        fake.response_answer(|_| Answered {
+            answer: ResponseAnswer::Change {
+                status: None,
+                headers: None,
+                body: Some(Bytes::from_static(b"other")),
+            },
+            log: Vec::new(),
+        });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(text, &fake));
         rig.client
             .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
             .await
             .unwrap();
-        rig.client.response().await;
+        let (head, sent) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(
+            header_value(&head, "content-length").as_deref(),
+            Some("3"),
+            "{head}"
+        );
+        assert_eq!(
+            sent, binary,
+            "the body it gave back is not applied: the body was not buffered"
+        );
         let calls = fake.response_calls();
         assert_eq!(calls.len(), 1, "the script ran");
         assert!(
@@ -15449,7 +15467,10 @@ mod tests {
         let handle = rig.fake.finished(0).await;
         assert_eq!(
             script_notes(&handle),
-            ["http-response script `s`: the body is not UTF-8, so it was not given to the script"],
+            [
+                "http-response script `s`: the body is not UTF-8, so it was not given to the script",
+                "http-response script `s`: the body it gave back was not applied, because the body was not buffered for it"
+            ],
             "{:?}",
             handle.notes()
         );
