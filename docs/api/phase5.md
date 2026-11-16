@@ -1,8 +1,8 @@
 # rurge HTTP API（阶段 5）
 
-阶段 5 / M1（模块）与 M2a（脚本里不要引擎的部分）的 API 参考；M2a 的设计、计划与它新增和变了的写在后面「M2a」一节，这一段与下一段说的是 M1。M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
+阶段 5 / M1（模块）、M2a（脚本里不要引擎的部分）与 M3a（不要引擎的挂接）的 API 参考；M2a 与 M3a 的设计、计划与它们新增和变了的写在后面「M2a」「M3a」两节，这一段与下一段说的是 M1。M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
 
-**这一份写的是本地提交的行为：M1 与 M2a 的提交都在本地，CI 没有见过。** 下面每一处行为都只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI），没有手工验收。`modules/` 与 `modules.json` 在 Unix 上的权限（`0o700` 与 `0o600`）本机编译不到，CI 也还没有编译过；M2a 的 `scripts/store/` 与 `scripts/logs/` 同样。
+**这一份写的是本地提交的行为：M1、M2a 与 M3a 的提交都在本地，CI 没有见过。** 下面每一处行为都只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI），没有手工验收。`modules/` 与 `modules.json` 在 Unix 上的权限（`0o700` 与 `0o600`）本机编译不到，CI 也还没有编译过；M2a 的 `scripts/store/` 与 `scripts/logs/` 同样。
 
 ## M1 模块
 
@@ -534,3 +534,65 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 - 没有手工验收（M2a 没有看得见的运行行为，三个平台上跑脚本的条目在 M2b 收尾时加）；**M2a 的提交都在本地，CI 没有见过**，上面每一条只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过。
 - Unix 上的权限（`scripts/store/`、`scripts/logs/` 的 `0o700` 与其中文件的 `0o600`）与两条只在 Unix 上编译的用例本机编译不到，CI 也还没有编译过。
 - 设计第 17 节归项目所有者的几条里，落在 M2a 的代码上的是三条：夏令时结束时重复的那一小时里比一小时更密的 cron 停一小时；机器睡过、时钟往前跳，迟于 60 秒才发现到点的 cron 不跑；`$persistentStore` 的键不分脚本，任何脚本（包括装上的模块里的）给出同一个键就读写同一项。其余两条（`surge-build` 的取法、`console` 上只有 `log`）在 M2b。
+
+## M3a 不要引擎的挂接
+
+设计是 `docs/superpowers/specs/2026-11-15-phase5-m3-script-hooks-design.md`，计划是 `docs/superpowers/plans/2026-11-16-phase5-m3a-script-hooks-plan.md`。M3a 做的是 `http-request`、`http-response`、`rule`、`dns` 四种脚本的挂接里用不到 JavaScript 引擎的那一半：载入时检查 `SCRIPT` 规则与 `[Host]` 的 `script:` 引用的脚本名；规则求值、DNS 查找与 HTTP 引擎里各留一个挂点，挂点经一个注入的宿主去跑脚本、照它的答复往下走。宿主是三个 trait：`rurge_rules::RuleScripts`、`rurge_dns::DnsScripts` 与 `rurge_http::scripts::HttpScripts`。
+
+**M3a 做完时还没有任何脚本会运行**：三个 trait 在生产里都没有实现，守护进程与离线的命令都不注入宿主（M3b，在 M2b 之后；M2b 等项目所有者回答总设计 Q1）。挂点的行为只由用例里的替身走到，没有经过真的脚本，也没有经过真的浏览器。所以这一节里看得见的变化只有两处：两个新的错误 `E0025`、`E0026`，与 `W0027` 的消息少写了一种名字。
+
+### `E0025` 与 `E0026`：引用的脚本名
+
+载入时检查（`crates/rurge-config/src/config.rs` 的 `script_references`），两个都是错误：Profile 自己有这样一条时载不进来，`rurge check` 以失败退出。
+
+| 码 | 何时 | 消息的样子 |
+| -- | ---- | ---------- |
+| `E0025` | `SCRIPT` 规则引用的名字没有脚本定义 | ``rule references unknown script `<名字>` `` |
+| `E0025` | `[Host]` 的 `script:` 引用的名字没有脚本定义 | ``[Host] `<键>` references unknown script `<名字>` `` |
+| `E0026` | `SCRIPT` 规则引用的脚本不是 `rule` 类型 | ``rule references script `<名字>` of type `<类型>`, not `rule` `` |
+| `E0026` | `[Host]` 的 `script:` 引用的脚本不是 `dns` 类型 | ``[Host] `<键>` references script `<名字>` of type `<类型>`, not `dns` `` |
+
+- 提示：`E0025` 是 ``define the script in `[Script]`, or correct the name``，`E0026` 是 ``a SCRIPT rule uses a script of type `rule`, and `script:` in `[Host]` one of type `dns` ``。
+- 名字照写的样子比，区分大小写。写在名字位置上的文字不是一个名字（空的，或带着不该出现在名字里的字符——例如一段带口令的链接）时，消息不复述它：`unknown script` 一句写成 `an unknown script`，类型不对的一句写成 ``a script of type `<类型>`, not `rule` ``。
+- 查哪里：`[Rule]` 的每一行，`AND` / `OR` / `NOT` 的每一层，内联规则集（`[Ruleset 名字]`）的每一行（诊断指那个规则集），`[Host]` 的每一行。**规则集文件（`RULE-SET` 指的文件与 URL）不查**：那里引用不存在或类型不对的名字不报错，运行时不匹配（设计第 5.7 节，归项目所有者的一条）。
+- 什么算定义了：这一次载入认下来的 `[Script]` 行；另外，只因为本机路径被 `Reach` 拒绝（`W0033`）的 `[Script]` 行也算定义了它的名字与类型——拒绝本机路径是 rurge 自己的规矩，写了它的 Profile 在 Surge 里是好的，所以托管配置的副本照样载得进来（设计第 3.3 节）。因为别的原因没有认下来的行（`W0050`、`W0012`、`W0051`）不算。
+- 带 `pre-matching` 的 `SCRIPT` 规则照旧是 `E0014`。
+- 模块：模块里的规则或 `[Host]` 引用了不存在或类型不对的脚本，同模块里别的错误一样——这个模块不叠（`W0043`，原因里带 `(E0025)` 或 `(E0026)`），Profile 照原样。模块定义了与 Profile 同名的脚本、类型却让 Profile 里的引用对不上时，错在模块，模块不叠。Profile 自己引用的脚本只有模块才定义时，是 Profile 自己的 `E0025`：先类型化的是 Profile 自己，那时模块还没有叠上（同 `E0007` 的读法）。
+
+### `W0027` 的名字
+
+没有宿主时 `[Host]` 的 `script:` 条目照旧跳过并给 `W0027`，这一行之后的条目照旧能匹配同一个名字。消息照旧是 ``[Host] `<键>`: script `<名字>` is not supported in this version; entry skipped``；写在名字位置上的文字不是一个名字时不复述它，消息是 ``[Host] `<键>`: a script is not supported in this version; entry skipped``（计划 P4 ⑨）。
+
+### M3a 做完时四处各是什么样
+
+- **`SCRIPT` 规则**：过了载入检查的规则照旧不匹配，求值的备注照旧是 `SCRIPT rules are not supported in this version; treated as no match`；`rurge check` 照旧为它给 `W0013`（`SCRIPT` 还在"不生效的规则类型"的名单里）。`rurge rule match` 的输出没有变。
+- **`[Host]` 的 `script:`**：照旧 `W0027`、跳过这一条（见上）。`rurge dns lookup` 的输出没有变。
+- **`http-request` 与 `http-response` 脚本**：HTTP 引擎不为它们停下，请求与应答同 M2a 时一样地走；`[Script]` 里的这两种行只是被读进类型、列在 `GET /v1/scripting` 里。
+
+### 注入宿主之后（M3b 起）各处会怎样
+
+下面是挂点已经写好、由替身测过的行为，**M3b 注入宿主之后才看得见**；细节在设计的各节，固定的备注与日志的原文在计划「表后的原文」里（`SCRIPT` 规则的在 P3，`[Host]` 的在 P4，请求脚本的在 P5，应答脚本的在 P6），M3b 收尾时写进这一份。
+
+- **`SCRIPT` 规则**（设计第 5 节）：求值到这条规则时问宿主，答复说匹配就匹配。一次求值里同一个名字的脚本只跑一次；要进程的先问进程；带 `requires-resolve` 的顶层规则先解析目标，把地址交给脚本，不带的不给；规则集里的 `SCRIPT` 也跑；预匹配的那一遍不跑脚本。
+- **`[Host]` 的 `script:`**（设计第 6 节）：成为 DNS 查找的一支。脚本交回地址就用它；带非零 `ttl` 的答案进一份单独的缓存，不带的不进、下一次查找再跑；交回 DNS 服务器的就去问那些服务器，结果不进缓存；交回空的回到标准的解析。同一个名字同时在途的查找合并成一次运行；日志只在 DEBUG。增强模式的应答器不跑脚本。
+- **`http-request` 脚本**（设计第 7、9 节）：在请求一侧的 URL Rewrite、Header Rewrite 与 Body Rewrite 之后、拨号之前，按 `[Script]` 的次序取第一个 `pattern` 匹配的；被重写换过目标的请求只比新的 URL。带 `requires-body` 才缓冲正文（上限是 `max-size`），超限的请求在拨号之前结束。脚本可以原样放行、中止、直接答复，或改 `url`、`headers`、`body`；交回的东西 rurge 发不出去时不拨号、答 502。嗅探的连接上的隧道与绝对形式的请求行、要升级协议的请求、`[Map Local]` 答复的与 URL Rewrite 当场答复的（例如 `302`）请求不跑脚本。
+- **`http-response` 脚本**（设计第 8、9 节）：在应答一侧的 Header Rewrite 与 Body Rewrite 之后、交给客户端之前，比的是请求实际去的那个 URL。带 `requires-body` 才缓冲正文、必要时先解开 `Content-Encoding`；超过 `max-size` 或解不开的，跳过脚本、应答照原样流过去。脚本可以原样放行、中止，或改 `status`（200 到 599）、`headers`、`body`；正文的帧（`Content-Length`、`Transfer-Encoding`）由 rurge 照它手里的正文重写；不带 `requires-body` 却交回正文的按中止处理。`[Map Local]` 的答复、请求脚本直接给的答复、rurge 自己的错误页与协议升级的应答不跑脚本。
+- 文本模式（不带 `binary-body-mode`）下正文不是 UTF-8 时，两侧都不把正文交给脚本，脚本照跑，它交回的正文不套用。
+
+### 与手册不同、由设计定的
+
+登记在兼容性清单第 3、6、8 节对应的行里，这里列出来：
+
+- 手册说 `http-request` 脚本在规则匹配之前运行；rurge 在求规则之后、拨号之前跑它（总设计已登记）。脚本改了 `url` 的请求不重新求规则、不换策略，只换拨号的目标。
+- 被 URL Rewrite 或请求脚本换过目标的请求，后面的脚本只比新的 URL，不再比原来的。
+- 应答脚本交回的帧与正文不合时，rurge 换掉帧、备注一条，不给 502；请求一侧照手册给 502。
+- 请求脚本交回的头里有 `Transfer-Encoding` 一律当作发不出去（502）；交回的正文长于 32 MiB 也是，两侧一样。
+- 规则集文件里的 `SCRIPT` 不做名字检查（见上）。
+
+### 没有覆盖的
+
+- **还没有任何脚本会运行**；上面「注入宿主之后」一小节的每一条都只由替身走到。
+- 这一代配置里没有任何重写的节（Profile 里只有脚本）时，`http-request` 脚本把 `url` 改成 `https` 的请求在 M3a 的挂点里没有对上游的 TLS 配置可用，会按"发不出去"答 502；M3b 注入宿主时去掉这个限制（计划延后第 1 行）。
+- HTTP/2 的客户端自己带 `host` 头时，套用请求脚本的头只拿掉 rurge 为脚本加的那一行——这一处只改了代码，测试里造不出这样的请求，没有用例守着（计划记录第 27、28 行）。
+- 解析器的两处在途合并在两个查找恰好同时到达时可能各跑一次（计划延后第 3 行，M3b）。
+- 没有手工验收（M3a 没有看得见的运行行为）；**M3a 的提交都在本地，CI 没有见过**，上面每一条只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI）。
