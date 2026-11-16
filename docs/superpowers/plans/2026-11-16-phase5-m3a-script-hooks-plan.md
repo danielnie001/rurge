@@ -1043,6 +1043,15 @@ struct Run {
 
 | 行 | 任务 | 内容 | 提交 |
 | --- | --- | --- | --- |
+| 1 | 0 | 开工时的门禁（`HEAD` `9b43537`，`ad0e58c` 之后只有文档提交）：97 个结果行、5680 通过、0 失败、33 忽略，与 P1 ③ 的数相同；一台机器上的一次运行，不是 CI，需要参照服务端的互操作用例在本机立刻返回、算在通过的数里。数也对得上：`Cargo.lock` 521 个 `[[package]]`，两份名单 23 项与 26 项，带本机账户名的文件 26 个，`df -h /d` 剩 50 GiB。三个 `scripts.rs` 都还没有；`E0025`、`E0026` 没有用过（最大的错误码是 `E0024`，最大的告警码是 `W0052`） | 本提交 |
+| 2 | 0 | 核对对得上的项：P1 ① 列的 `script::parse`（`script.rs:466`）与它唯一的调用处（`config.rs:1094`）、`read_script` 里 `Reach` 的那一支（`script.rs:869`，此刻手上已有名字与类型）、`validate` 的调用与定义（`1194`、`1486`）、`set_kind_conflicts`（`1443`）、`collect_set_uses`（`1418`）、`collect_rule_types`（`1856`）、`policy.rs` 的 `is_name` 与 `named`（`231`、`237`）、`host.rs` 的 `raw_key`（`50`）、`diagnostic.rs` 的 `E_SET_KIND_CONFLICT`（`202`）与 `hint` 里那一支（`449`）、`WITH_DEFAULT`（`515`）、`every_code_is_decided_once`（`634`）、测试模块的 `from_text`、`load_with_remote`、`refusals`、`refused`、`local_scripts_in_downloaded_text_are_refused`（`596`、`4643`、`5968`、`5984`、`6064`）。行号偏了的只有三处：`rewrite = None` 在 `engine.rs:569`（计划约 565）、`request_body_rules` 在 `709`（它后面的 `match` 在 `723` 到 `853`，计划约 722 到 854）、第 5 步的注释在 `855`（计划 854）；`rewrite::url::candidates` 已经是 `pub(crate)`（`193`）；`is_name` 现在是 `pub(crate)`，`is_name("")` 是真 | 本提交 |
+| 3 | 2 | 核对：`git grep -n 'ResolverDeps {'` 是八处，其中 `crates/rurge-dns/src/resolver.rs:103` 是定义，字面量七处（`benches/dns.rs:67`、`resolver.rs:1509`、`4069`、`4116`、`4165`、`tests/resolver.rs:64`、`crates/rurge-engine/src/stack.rs:169`）。P4 ⑦ 与 P8 写八处字面量，按定义一处加字面量七处做 | 本提交 |
+| 4 | 3、4 | 核对：`git grep -n 'Routed::Go {'` 是四处，`engine.rs:513` 是带 `..` 的模式、不用改；要动的是 `crates/rurge-engine/src/http.rs:161`、`engine.rs:540`、`engine.rs:4104` 三处，与 P5 ① 相同 | 本提交 |
+| 5 | 3 | 核对：`NewUrl` 只有 `url()`、`tls()`、`target()`、`server_name()`、`note()`，没有问 scheme 的方法，而 `tls()` 把 `https` 与 `wss` 归成一类，P5 ⑧ 的 W2 分不出来。执行者的裁定：任务 3 给 `NewUrl` 加一个 `pub(crate) fn scheme(&self) -> &str`（`Parts.scheme` 已按 URL 里写的、小写存着），W2 用它，不加别的接口 | 本提交 |
+| 6 | 4 | 核对：`rewrite/body.rs` 的 `decode` 交回 `Result<Bytes, String>`，那句 String 是备注的原文，分不出超过上限与解不开；同一文件的 `undo` 交回 `Undo`（`Unsupported`、`Corrupt`、`Over`），分得出。任务 4 要分开时用 `layers` 加 `undo`（或照 `reason` 的写法），P6 ③ 的意思不变。`Limit` 是 `bytes: u64` 与 `text: &'static str`，与 P6 ③ 写的一样 | 本提交 |
+| 7 | 0 | 核对：`validate` 只在 `from_profile`（`config.rs:1194`）里调一次，而 `from_profile` 每次类型化调一遍——Profile 单独一遍（`module/load.rs:144`）、叠一个模块各一遍（`:155`）。一遍的错让那个模块进 `Laid::Failed`、不叠、报 `W0043`；Profile 单独那遍有错就一个模块也不叠。所以 `E0025`、`E0026` 放在 `from_profile` 里时，第 9 到 11 条用例照计划 | 本提交 |
+| 8 | 0 | P8 表里任务 0 的三条怎样改：`config.rs:3325` 的 `rule_types_that_never_match_are_reported_inside_logical_rules` 的 `never` 帮手里有 `assert!(!has_errors())`，加 `[Script]` 之前红在那一句；`[Script]` 那一段接在 `FINAL,DIRECT` 之后写，规则仍在第 4 行（用例断言的行号不变）。`hosts.rs:297`、`346` 两条经模块里的 `build(dir, host_section)` 帮手拼出 `[Host]` 与 `[Rule]`：帮手改成再多带一段 `[Script]`，两条的断言都不动。URL 的 `script-path` 载入时不下载，也不多出诊断（`I0007` 只给一小时跑过十次的 `cron`） | 本提交 |
+| 9 | 0 | 核对：`tests/corpus/valid/kitchen-sink.conf` 第 143 行的 `SCRIPT,ssid-rule` 与第 105 行的 `script:dnspod` 引的 `ssid-rule`（第 177 行，`type=rule`）与 `dnspod`（第 178 行，`type=dns`）都在、类型都对，语料库快照应当不变 | 本提交 |
 
 ## 延后事项
 
