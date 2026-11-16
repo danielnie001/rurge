@@ -172,6 +172,7 @@ pub async fn build_stack_with(
             sets: registry.clone(),
             system: opts.system.clone(),
             resources: resources.clone(),
+            scripts: None,
         },
     );
     diagnostics.extend(dns_diags);

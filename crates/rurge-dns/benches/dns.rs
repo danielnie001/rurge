@@ -70,6 +70,7 @@ fn resolver_cache_hit(c: &mut Criterion) {
                 sets,
                 system: Arc::new(StaticSystemDns::default()),
                 resources,
+                scripts: None,
             },
         );
         resolver

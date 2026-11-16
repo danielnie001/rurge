@@ -116,6 +116,7 @@ fn resolver(dir: &Path, url: &str, connector: Arc<dyn Connector>) -> Arc<Resolve
             sets,
             system: Arc::new(system),
             resources,
+            scripts: None,
         },
     );
     assert!(

@@ -3,6 +3,7 @@
 use crate::upstream::UpstreamSpec;
 use arc_swap::ArcSwap;
 use rurge_config::host::{HostEntry, HostKey, HostValue, SystemMode};
+use rurge_config::policy::is_name;
 use rurge_config::session::SessionInfo;
 use rurge_config::{Diagnostic, Diagnostics, Glob, HostName, codes};
 use rurge_rules::matcher::{EvalCtx, NoGeo, Verdict};
@@ -25,6 +26,9 @@ pub enum HostAction {
     /// configured with (the physical network's) and only `force-syslib` the
     /// library; the mode is kept for that.
     System(SystemMode),
+    /// `script:<name>`: kept only when the resolver has a host to run
+    /// scripts (design 6.1); without one the entry is skipped with W0027.
+    Script(Arc<str>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,9 +56,15 @@ pub struct HostMap {
 }
 
 impl HostMap {
-    /// Compiles the `[Host]` section. `script:` values are skipped with W0027;
-    /// unsupported `server:` upstreams are skipped with W0026.
-    pub fn build(entries: &[HostEntry], sets: &SetRegistry, diags: &mut Diagnostics) -> HostMap {
+    /// Compiles the `[Host]` section. `script:` values are skipped with W0027
+    /// when the resolver has no host to run scripts (`scripts` is false), and
+    /// so are unsupported `server:` upstreams, with W0026.
+    pub fn build(
+        entries: &[HostEntry],
+        sets: &SetRegistry,
+        scripts: bool,
+        diags: &mut Diagnostics,
+    ) -> HostMap {
         let mut rules = Vec::with_capacity(entries.len());
         for e in entries {
             let action = match &e.value {
@@ -83,14 +93,29 @@ impl HostMap {
                 }
                 HostValue::System(mode) => HostAction::System(*mode),
                 HostValue::Script(name) => {
-                    diags.push(
-                        Diagnostic::warning(
-                            codes::W_HOST_SCRIPT_SKIPPED,
-                            format!("[Host] `{}`: script `{name}` is not supported in this version; entry skipped", e.raw_key),
-                        )
-                        .at(e.span.clone()),
-                    );
-                    continue;
+                    if scripts {
+                        HostAction::Script(Arc::from(name.as_str()))
+                    } else {
+                        // A name that is no name is not repeated: a `[Script]`
+                        // name written the modern way can carry a password
+                        // (design 6.1, plan P4 (9)).
+                        let message = if !name.is_empty() && is_name(name) {
+                            format!(
+                                "[Host] `{}`: script `{name}` is not supported in this version; entry skipped",
+                                e.raw_key
+                            )
+                        } else {
+                            format!(
+                                "[Host] `{}`: a script is not supported in this version; entry skipped",
+                                e.raw_key
+                            )
+                        };
+                        diags.push(
+                            Diagnostic::warning(codes::W_HOST_SCRIPT_SKIPPED, message)
+                                .at(e.span.clone()),
+                        );
+                        continue;
+                    }
                 }
             };
             let matcher = match &e.key {
@@ -221,12 +246,24 @@ mod tests {
         script_section: &str,
         host_section: &str,
     ) -> (HostMap, Diagnostics) {
-        let scripts = if script_section.is_empty() {
+        build_map(dir, script_section, host_section, false)
+    }
+
+    /// `build_with_scripts` with the resolver's answer to whether it has a
+    /// host that runs scripts: with one a `script:` entry is kept instead of
+    /// being skipped with W0027 (`phase 5 M3 design 6.1`).
+    fn build_map(
+        dir: &Path,
+        script_section: &str,
+        host_section: &str,
+        scripts: bool,
+    ) -> (HostMap, Diagnostics) {
+        let section = if script_section.is_empty() {
             String::new()
         } else {
             format!("[Script]\n{script_section}")
         };
-        let text = format!("[Host]\n{host_section}\n{scripts}[Rule]\nFINAL,DIRECT\n");
+        let text = format!("[Host]\n{host_section}\n{section}[Rule]\nFINAL,DIRECT\n");
         let loaded = from_text(&text, &dir.join("t.conf"), &LoadOptions::for_tests());
         assert!(!loaded.diagnostics.has_errors());
         let cfg = loaded.config;
@@ -242,7 +279,7 @@ mod tests {
         );
         let (sets, _) = SetRegistry::build(&cfg, resources, dir);
         let mut diags = Diagnostics::default();
-        let map = HostMap::build(&cfg.hosts, sets.as_ref(), &mut diags);
+        let map = HostMap::build(&cfg.hosts, sets.as_ref(), scripts, &mut diags);
         (map, diags)
     }
 
@@ -570,5 +607,85 @@ DOMAIN-SET:https://al1ce:S3CR3T@sets.example/ok.txt = 1.2.3.4\n",
             "an uppercase, trailing-dot query must still hit the hosts file"
         );
         assert_eq!(hit.action, HostAction::Ips(vec![ip("127.0.0.1")]));
+    }
+
+    /// Without a host that runs scripts a `script:` entry is skipped with
+    /// W0027 and the entries after it still match the name (design 6.1).
+    #[tokio::test]
+    async fn script_entries_without_a_host_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (map, diags) = build_with_scripts(
+            dir.path(),
+            "s = type=dns, script-path=http://127.0.0.1/s.js\n",
+            "a.test = script:s\n*.test = 10.0.0.1\n",
+        );
+        let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            vec!["[Host] `a.test`: script `s` is not supported in this version; entry skipped"],
+            "one W0027 for the skipped entry"
+        );
+        assert_eq!(
+            map.lookup("a.test").unwrap().action,
+            HostAction::Ips(vec![ip("10.0.0.1")]),
+            "the entry after the skipped one still matches"
+        );
+    }
+
+    /// With a host that runs scripts a `script:` entry is kept, whether its
+    /// key is a pattern or a set (design 6.1).
+    #[tokio::test]
+    async fn script_entries_with_a_host_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("d.txt"), ".set.example\n").unwrap();
+        let (map, diags) = build_map(
+            dir.path(),
+            "s = type=dns, script-path=http://127.0.0.1/s.js\n",
+            "a.test = script:s\n*.test = 10.0.0.1\nDOMAIN-SET:d.txt = script:s\n",
+            true,
+        );
+        assert!(
+            diags.is_empty(),
+            "{:?}",
+            diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            map.lookup("a.test").unwrap().action,
+            HostAction::Script(Arc::from("s"))
+        );
+        assert_eq!(
+            map.lookup("b.test").unwrap().action,
+            HostAction::Ips(vec![ip("10.0.0.1")]),
+            "an entry the first one does not cover still matches"
+        );
+        assert_eq!(
+            map.lookup("x.set.example").unwrap().action,
+            HostAction::Script(Arc::from("s")),
+            "a set key holds a script entry too"
+        );
+    }
+
+    /// A `[Script]` name written the modern way is the whole left of its `=`
+    /// and can carry a password; W0027 does not repeat a text that is no name
+    /// (design 6.1, plan P4 (9)).
+    #[tokio::test]
+    async fn script_names_that_are_not_names_are_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (map, diags) = build_with_scripts(
+            dir.path(),
+            "https://u:MARKER@h.test/x = type=dns, script-path=http://127.0.0.1/s.js\n",
+            "a.test = script:https://u:MARKER@h.test/x\n",
+        );
+        let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            vec!["[Host] `a.test`: a script is not supported in this version; entry skipped"],
+            "one W0027 that does not repeat the name"
+        );
+        assert!(
+            messages.iter().all(|m| !m.contains("MARKER")),
+            "{messages:?}"
+        );
+        assert!(map.lookup("a.test").is_none());
     }
 }

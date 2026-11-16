@@ -69,8 +69,11 @@ impl TunDns for rurge_dns::Resolver {
     fn mapped(&self, name: &str) -> Option<Vec<IpAddr>> {
         match self.host_lookup(name)?.action {
             HostAction::Ips(addrs) => Some(addrs),
-            // an alias, a server or the system's: not an address
-            HostAction::Alias(_) | HostAction::Servers(_) | HostAction::System(_) => None,
+            // an alias, a server, the system's or a script: not an address
+            HostAction::Alias(_)
+            | HostAction::Servers(_)
+            | HostAction::System(_)
+            | HostAction::Script(_) => None,
         }
     }
 

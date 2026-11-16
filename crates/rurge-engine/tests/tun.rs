@@ -22,18 +22,24 @@
 mod common;
 use common::tun::*;
 use common::*;
+use rurge_config::config::{LoadOptions, from_text};
 use rurge_config::session::{ProcessInfo, SessionInfo, Transport};
 use rurge_config::{HijackTarget, HostName};
 use rurge_dns::fakeip::FILE_NAME;
 use rurge_dns::message::parse_response;
 use rurge_dns::testing::query_wire;
+use rurge_dns::{DnsConnectors, Resolver, ResolverConfig, ResolverDeps};
 use rurge_engine::{OwnerLookup, OwnerQuery};
 use rurge_inbound::{Dialer, UdpClient};
 use rurge_net::BoxFuture;
 use rurge_net::connector::Target;
+use rurge_net::connector::{DirectConnector, SystemResolve};
+use rurge_net::http::{HttpClient, HttpClientConfig};
 use rurge_net::quic::testing::{RFC_DCID, big_client_hello, hello_initials};
+use rurge_net::resource::{ResourceManager, ResourceOptions};
 use rurge_proto::RejectKind;
 use rurge_proto::testing::{echo_server, udp_echo_server};
+use rurge_rules::registry::SetRegistry;
 use rurge_tun::device::MemoryDevice;
 use rurge_tun::testing::packets::{self, IcmpSeen, UdpSeen};
 use rurge_tun::testing::{FakePinger, PingScript};
@@ -1049,4 +1055,81 @@ async fn the_tuns_settings_carry_the_dns_settings_of_the_profile() {
     assert!(settings.hijack_dns.is_empty());
     assert!(settings.always_real_ip.is_empty());
     assert!(settings.ip_rewrite.is_empty());
+}
+
+/// A `DnsScripts` that answers every name with an address and writes down
+/// every run: the test below can tell that nothing ran.
+struct AnsweringScripts {
+    calls: Mutex<usize>,
+}
+
+impl rurge_dns::DnsScripts for AnsweringScripts {
+    fn run<'a>(&'a self, _name: &'a str, _domain: &'a str) -> BoxFuture<'a, rurge_dns::DnsAnswer> {
+        *self.calls.lock().expect("calls") += 1;
+        Box::pin(std::future::ready(rurge_dns::DnsAnswer::Addresses {
+            addrs: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+            ttl: None,
+        }))
+    }
+}
+
+/// `[Host]`'s `script:` entries are not addresses: the responder's `mapped`,
+/// which has to answer at once, reads the entries of the generation and runs
+/// no script (phase 5 M3 design 6.5).
+#[tokio::test]
+async fn script_entries_are_not_mapped() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = "[Host]\na.test = script:s\nb.test = 10.0.0.2\n\
+[Script]\ns = type=dns, script-path=http://127.0.0.1/s.js\n\
+[Rule]\nFINAL,DIRECT\n";
+    let loaded = from_text(
+        profile,
+        &dir.path().join("t.conf"),
+        &LoadOptions::for_tests(),
+    );
+    assert!(
+        !loaded.diagnostics.has_errors(),
+        "{:?}",
+        loaded
+            .diagnostics
+            .iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>()
+    );
+    let cfg = loaded.config;
+    let connector = Arc::new(DirectConnector::new(Arc::new(SystemResolve)));
+    let client = Arc::new(HttpClient::new(connector.clone(), HttpClientConfig::default()).unwrap());
+    let resources = ResourceManager::with_options(
+        dir.path().to_path_buf(),
+        client,
+        ResourceOptions {
+            offline: true,
+            ..ResourceOptions::default()
+        },
+    );
+    let (sets, _) = SetRegistry::build(&cfg, resources.clone(), dir.path());
+    let scripts = Arc::new(AnsweringScripts {
+        calls: Mutex::new(0),
+    });
+    let (resolver, _) = Resolver::new(
+        ResolverConfig::from_config(&cfg),
+        ResolverDeps {
+            connectors: DnsConnectors::all(connector.clone()),
+            direct: connector,
+            sets,
+            system: Arc::new(StaticSystemDns::default()),
+            resources,
+            scripts: Some(scripts.clone()),
+        },
+    );
+    assert_eq!(
+        rurge_tun::TunDns::mapped(&*resolver, "a.test"),
+        None,
+        "a script is not an address"
+    );
+    assert_eq!(
+        rurge_tun::TunDns::mapped(&*resolver, "b.test"),
+        Some(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))])
+    );
+    assert_eq!(*scripts.calls.lock().expect("calls"), 0, "no script ran");
 }

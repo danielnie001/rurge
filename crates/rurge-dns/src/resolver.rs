@@ -8,6 +8,7 @@ use crate::cache::{CacheEntry, CacheHit, CachedAddrs, DEFAULT_CAPACITY, DnsCache
 use crate::fanout::{Answers, FanoutError, FanoutOpts, forward_raw, resolve_name};
 use crate::hosts::{HostAction, HostMap, parse_hosts_file};
 use crate::message::{ANSWER_UDP_SIZE, cap_udp_size, wire_question, wire_rcode};
+use crate::scripts::{DnsAnswer, DnsScripts};
 use crate::system::SystemDns;
 use crate::upstream::doh::DohUpstream;
 use crate::upstream::doh3::Doh3Upstream;
@@ -19,6 +20,7 @@ use arc_swap::ArcSwap;
 use hickory_proto::rr::RecordType;
 use rurge_config::general::{DnsServer, EncryptedDns};
 use rurge_config::host::{HostEntry, SystemMode};
+use rurge_config::policy::is_name;
 use rurge_config::{Config, Diagnostic, Diagnostics, codes};
 use rurge_net::BoxFuture;
 use rurge_net::connector::{Connector, Resolve, Via};
@@ -41,6 +43,16 @@ use tokio::time::Instant;
 
 pub const MAX_ALIAS_HOPS: usize = 8;
 pub const AAAA_SUPPRESS_AFTER: u32 = 5;
+
+/// The longest TTL a script's answer is kept for: the cache adds it to the
+/// moment of the answer, and RFC 2181 §8's upper bound is what keeps that
+/// addition from overflowing (phase 5 M3 design 6.3).
+const MAX_SCRIPT_TTL: Duration = Duration::from_secs(2_147_483_647);
+
+/// The head of the cache source of a script's answer: `SCRIPT_SOURCE` and the
+/// script's name (design 6.3). The source of an upstream's answer is an
+/// address or a URL, so no answer of a server can be taken for one.
+const SCRIPT_SOURCE: &str = "script:";
 
 #[derive(Clone, Debug)]
 pub struct ResolverConfig {
@@ -110,6 +122,9 @@ pub struct ResolverDeps {
     pub sets: Arc<SetRegistry>,
     pub system: Arc<dyn SystemDns>,
     pub resources: Arc<ResourceManager>,
+    /// Runs the scripts `[Host]` `script:` entries name; `None` skips those
+    /// entries with W0027 (phase 5 M3 design 6.1).
+    pub scripts: Option<Arc<dyn DnsScripts>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -126,6 +141,7 @@ pub enum HostKind {
     Server,
     System,
     EtcHosts,
+    Script,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +165,7 @@ impl fmt::Display for Source {
                 HostKind::Server => f.write_str("host(server)"),
                 HostKind::System => f.write_str("host(system)"),
                 HostKind::EtcHosts => f.write_str("hosts-file"),
+                HostKind::Script => f.write_str("host(script)"),
             },
             Source::Cache { stale: false } => f.write_str("cache"),
             Source::Cache { stale: true } => f.write_str("cache(stale)"),
@@ -227,6 +244,11 @@ pub struct UpstreamDelay {
 type Shared = Result<Answers, DnsError>;
 type InflightMap = Mutex<HashMap<String, watch::Sender<Option<Shared>>>>;
 
+/// The runs of the `[Host]` scripts in flight, by the script's name and the
+/// domain: not one key made of the two, because a script's name can hold any
+/// character (design 6.4).
+type ScriptInflightMap = Mutex<HashMap<(Arc<str>, String), watch::Sender<Option<DnsAnswer>>>>;
+
 /// Owns one in-flight entry for the duration of the query. `publish` hands the
 /// answer to the waiters and removes the entry; `Drop` removes an entry that was
 /// never published, so a caller whose future is cancelled mid-query drops the
@@ -253,6 +275,36 @@ impl Drop for Inflight<'_> {
         // removes anything here.
         if !self.published {
             self.map.lock().expect("inflight").remove(&self.key);
+        }
+    }
+}
+
+/// Owns one entry of `script_inflight` for the duration of a run, the way
+/// `Inflight` owns one of `inflight`: `publish` hands the answer to the
+/// waiting lookups and removes the entry, `Drop` removes one that was never
+/// published, so a lookup whose future is cancelled mid-run does not leave
+/// its waiters parked.
+struct ScriptFlight<'a> {
+    map: &'a ScriptInflightMap,
+    key: (Arc<str>, String),
+    published: bool,
+}
+
+impl ScriptFlight<'_> {
+    fn publish(&mut self, answer: &DnsAnswer) {
+        self.published = true;
+        if let Some(tx) = self.map.lock().expect("script inflight").remove(&self.key) {
+            let _ = tx.send(Some(answer.clone()));
+        }
+    }
+}
+
+impl Drop for ScriptFlight<'_> {
+    fn drop(&mut self) {
+        // As in `Inflight`: after `publish` another lookup may already have
+        // its own entry under the key.
+        if !self.published {
+            self.map.lock().expect("script inflight").remove(&self.key);
         }
     }
 }
@@ -343,6 +395,11 @@ pub struct Resolver {
     cache: DnsCache,
     hosts: HostMap,
     inflight: InflightMap,
+    /// The runs of the `[Host]` scripts in flight (design 6.4).
+    script_inflight: ScriptInflightMap,
+    /// Runs the scripts `[Host]` `script:` entries name; `None` without a
+    /// host (see `ResolverDeps`).
+    scripts: Option<Arc<dyn DnsScripts>>,
     aaaa_failures: AtomicU32,
     aaaa_suppressed: AtomicBool,
     has_ipv6: AtomicBool,
@@ -457,7 +514,12 @@ impl Resolver {
             &mut diags,
         );
 
-        let hosts = HostMap::build(&cfg.hosts, deps.sets.as_ref(), &mut diags);
+        let hosts = HostMap::build(
+            &cfg.hosts,
+            deps.sets.as_ref(),
+            deps.scripts.is_some(),
+            &mut diags,
+        );
 
         let resolver = Arc::new(Resolver {
             connectors,
@@ -474,6 +536,8 @@ impl Resolver {
             cache: DnsCache::new(cfg.cache_capacity),
             hosts,
             inflight: Mutex::new(HashMap::new()),
+            script_inflight: Mutex::new(HashMap::new()),
+            scripts: deps.scripts.clone(),
             aaaa_failures: AtomicU32::new(0),
             aaaa_suppressed: AtomicBool::new(false),
             has_ipv6: AtomicBool::new(has_ipv6),
@@ -801,6 +865,91 @@ impl Resolver {
                         started,
                     ));
                 }
+                HostAction::Script(name) => {
+                    let host = self
+                        .scripts
+                        .as_deref()
+                        .expect("a script entry exists only with a host");
+                    // The answer of this script for this name, if it is still
+                    // fresh. Another source, an out-of-date entry and none are
+                    // all answered by running the script: there is no server
+                    // to refresh it with (design 6.3).
+                    let source = format!("{SCRIPT_SOURCE}{name}");
+                    if !opts.bypass_cache
+                        && let Some(CacheHit::Fresh(a)) = self.cache.get(&current)
+                        && a.source == source
+                    {
+                        return Ok(from_cached(&a, Source::Cache { stale: false }, started));
+                    }
+                    let (answer, own) = self.run_script(host, &name, &current, &opts).await;
+                    match answer {
+                        DnsAnswer::Addresses { addrs, ttl } => {
+                            let ttl = ttl.unwrap_or_default().min(MAX_SCRIPT_TTL);
+                            if !ttl.is_zero() {
+                                let mut v4 = Vec::new();
+                                let mut v6 = Vec::new();
+                                for ip in &addrs {
+                                    match ip {
+                                        IpAddr::V4(a) => v4.push(*a),
+                                        IpAddr::V6(a) => v6.push(*a),
+                                    }
+                                }
+                                self.cache.put(
+                                    &current,
+                                    CachedAddrs {
+                                        v4,
+                                        v6,
+                                        ttl,
+                                        // The script is asked for the name as a
+                                        // whole, not per family: no address of a
+                                        // family is its answer (design 6.3).
+                                        v6_queried: true,
+                                        source: source.clone(),
+                                    },
+                                );
+                            }
+                            if own {
+                                script_answered(&current, &name, "addresses", None);
+                            }
+                            return Ok(from_ips(
+                                &addrs,
+                                ttl,
+                                Source::Host(HostKind::Script),
+                                started,
+                            ));
+                        }
+                        DnsAnswer::Servers(servers) => {
+                            // Built afresh and used once: a script names its
+                            // servers each time and the table of `[Host]`
+                            // upstreams is never emptied within a generation
+                            // (design 6.2).
+                            let ups: Vec<UpstreamRef> = servers
+                                .iter()
+                                .filter_map(|addr| self.build_upstream(&UpstreamSpec::Udp(*addr)))
+                                .collect();
+                            if own {
+                                script_answered(&current, &name, "servers", None);
+                            }
+                            let (answers, _) =
+                                self.query_coalesced(&ups, &current, want_v6, &opts).await;
+                            let answers = answers?;
+                            return Ok(from_answers(
+                                &answers,
+                                Source::Host(HostKind::Script),
+                                started,
+                            ));
+                        }
+                        DnsAnswer::Standard(why) => {
+                            if own {
+                                script_answered(&current, &name, "standard", Some(&why));
+                            }
+                            // The standard resolution from the special names
+                            // on: the rest of the `[Host]` chain and the hosts
+                            // file are behind this entry already (design 6.2).
+                            break;
+                        }
+                    }
+                }
                 HostAction::System(mode) => {
                     // In the enhanced mode the system's DNS servers are the
                     // physical network's (design §6.2); the library, which the
@@ -862,9 +1011,14 @@ impl Resolver {
 
         // Cache. An entry recorded without asking for AAAA cannot answer a
         // caller that wants it, so such a hit falls through to the query below,
-        // whose `record` then replaces the entry with a v6-aware one.
+        // whose `record` then replaces the entry with a v6-aware one. An entry
+        // of a `[Host]` script is no old answer for a server either, fresh or
+        // not: that script has said this lookup is the standard resolution's
+        // business (design 6.3).
         if !opts.bypass_cache {
             match self.cache.get(&current) {
+                Some(CacheHit::Fresh(a) | CacheHit::Stale(a))
+                    if a.source.starts_with(SCRIPT_SOURCE) => {}
                 Some(CacheHit::Fresh(a)) if a.v6_queried || !want_v6 => {
                     return Ok(from_cached(&a, Source::Cache { stale: false }, started));
                 }
@@ -1086,6 +1240,52 @@ impl Resolver {
         (result, Query::Own)
     }
 
+    /// Runs the script of a `[Host]` `script:` entry for `domain`, or waits
+    /// for the run another lookup of the same pair already has in flight. The
+    /// second part of the result says whether this lookup ran it: only that
+    /// one leaves the event of the run. A lookup that goes round the cache
+    /// does not wait for another's run, and one whose first caller vanished
+    /// runs it itself (design 6.4).
+    async fn run_script(
+        &self,
+        host: &dyn DnsScripts,
+        name: &Arc<str>,
+        domain: &str,
+        opts: &LookupOpts,
+    ) -> (DnsAnswer, bool) {
+        let key = (name.clone(), domain.to_string());
+        let mut rx = {
+            let map = self.script_inflight.lock().expect("script inflight");
+            map.get(&key).map(|tx| tx.subscribe())
+        };
+        if let Some(rx) = rx.as_mut()
+            && !opts.bypass_cache
+        {
+            loop {
+                let value = rx.borrow().clone();
+                if let Some(v) = value {
+                    return (v, false);
+                }
+                if rx.changed().await.is_err() {
+                    break; // the first caller vanished: run it ourselves
+                }
+            }
+        }
+        let (tx, _keep) = watch::channel(None);
+        self.script_inflight
+            .lock()
+            .expect("script inflight")
+            .insert(key.clone(), tx);
+        let mut flight = ScriptFlight {
+            map: &self.script_inflight,
+            key,
+            published: false,
+        };
+        let answer = host.run(name, domain).await;
+        flight.publish(&answer);
+        (answer, true)
+    }
+
     /// The system's DNS servers when any is known, the system resolver
     /// library when none is: a single label given its search domain, and any
     /// name of a resolver that has no server to ask. In the enhanced mode
@@ -1297,6 +1497,40 @@ fn literal(ip: IpAddr, source: Source, started: Instant) -> DnsResult {
     from_ips(&[ip], Duration::ZERO, source, started)
 }
 
+/// The name of a script as a log line says it: a name that is no name is not
+/// written out — a `[Script]` name written the modern way can carry a password
+/// (plan P4 (9)).
+fn script_shown(name: &str) -> &str {
+    if name.is_empty() || !is_name(name) {
+        "-"
+    } else {
+        name
+    }
+}
+
+/// One DEBUG event per run of a `[Host]` script, saying which script answered
+/// for which name and how (design 6.2). The name of the domain goes no higher
+/// than DEBUG, as every other DNS log line of a lookup.
+fn script_answered(host: &str, name: &str, answer: &str, why: Option<&str>) {
+    match why {
+        Some(why) => tracing::debug!(
+            target: "rurge_dns::resolver",
+            host = %host,
+            script = %script_shown(name),
+            answer = %answer,
+            why = %why,
+            "[Host] script answered"
+        ),
+        None => tracing::debug!(
+            target: "rurge_dns::resolver",
+            host = %host,
+            script = %script_shown(name),
+            answer = %answer,
+            "[Host] script answered"
+        ),
+    }
+}
+
 fn from_ips(ips: &[IpAddr], ttl: Duration, source: Source, started: Instant) -> DnsResult {
     let mut r = DnsResult {
         v4: Vec::new(),
@@ -1428,6 +1662,9 @@ mod tests {
         resources: Arc<ResourceManager>,
         sets: Arc<SetRegistry>,
         cfg: Config,
+        /// The host that runs the `[Host]` `script:` entries, if the test
+        /// gives one (`phase 5 M3 design 6.1`).
+        scripts: Option<Arc<dyn DnsScripts>>,
     }
 
     fn env(profile: &str) -> Env {
@@ -1457,6 +1694,7 @@ mod tests {
             resources,
             sets,
             cfg,
+            scripts: None,
         }
     }
 
@@ -1514,6 +1752,7 @@ mod tests {
                 sets: e.sets.clone(),
                 system,
                 resources: e.resources.clone(),
+                scripts: e.scripts.clone(),
             },
         )
     }
@@ -4072,6 +4311,7 @@ https://dns.example/dns-query"
                     sets: e.sets.clone(),
                     system: Arc::new(StaticSystemDns::default()),
                     resources: e.resources.clone(),
+                    scripts: None,
                 },
             );
             r.lookup("a.test", LookupOpts::default())
@@ -4119,6 +4359,7 @@ https://dns.example/dns-query"
                     sets: e.sets.clone(),
                     system: Arc::new(StaticSystemDns::default()),
                     resources: e.resources.clone(),
+                    scripts: None,
                 },
             );
             r.bootstrap.set_upstreams(vec![bootstrap.upstream()]);
@@ -4168,6 +4409,7 @@ https://dns.example/dns-query"
                     sets: e.sets.clone(),
                     system: Arc::new(StaticSystemDns::default()),
                     resources: e.resources.clone(),
+                    scripts: None,
                 },
             );
             r.bootstrap.set_upstreams(vec![bootstrap.upstream()]);
@@ -4469,6 +4711,354 @@ https://dns.example/dns-query"
         }
     }
 
+    /// A profile that defines the `dns` scripts the `[Host]` entries of a
+    /// test name: `s`, `t`, and a name written the modern way that is no name
+    /// (an address with a password). Every one is defined, so no reference is
+    /// `E0025` (`phase 5 M3 design 3.1`).
+    fn scripted_profile(general: &str, hosts: &str) -> String {
+        format!(
+            "[General]\n{general}\n[Proxy]\nProxyA = http, proxy.example, 8080\n[Host]\n{hosts}\n[Script]\ns = type=dns, script-path=http://127.0.0.1/s.js\nt = type=dns, script-path=http://127.0.0.1/t.js\nhttps://u:MARKER@h.test/x = type=dns, script-path=http://127.0.0.1/y.js\n[Rule]\nFINAL,DIRECT\n"
+        )
+    }
+
+    /// A host that answers each script name with what the test gave it, else
+    /// `Standard("missing")`, writes down every run it was asked for, and can
+    /// hold its answers until the test releases them (`phase 5 M3 design
+    /// 4.2`, plan P4 (8)).
+    struct FakeHost {
+        answers: Mutex<HashMap<String, DnsAnswer>>,
+        calls: Mutex<Vec<(String, String)>>,
+        gate_tx: watch::Sender<bool>,
+        gate: Mutex<watch::Receiver<bool>>,
+        started: tokio::sync::Notify,
+    }
+
+    impl FakeHost {
+        fn new() -> Arc<FakeHost> {
+            let (gate_tx, gate) = watch::channel(false);
+            Arc::new(FakeHost {
+                answers: Mutex::new(HashMap::new()),
+                calls: Mutex::new(Vec::new()),
+                gate_tx,
+                gate: Mutex::new(gate),
+                started: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn answer(&self, name: &str, answer: DnsAnswer) {
+            self.answers
+                .lock()
+                .expect("answers")
+                .insert(name.to_string(), answer);
+        }
+
+        /// Holds every run from now on until `release`.
+        fn hold(&self) {
+            self.gate_tx.send(true).expect("hold");
+        }
+
+        fn release(&self) {
+            self.gate_tx.send(false).expect("release");
+        }
+
+        /// Resolves once a run has started: one notification per run.
+        async fn started(&self) {
+            self.started.notified().await;
+        }
+
+        fn calls(&self) -> Vec<(String, String)> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    impl DnsScripts for FakeHost {
+        fn run<'a>(&'a self, name: &'a str, domain: &'a str) -> BoxFuture<'a, DnsAnswer> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push((name.to_string(), domain.to_string()));
+            let answer = self
+                .answers
+                .lock()
+                .expect("answers")
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| DnsAnswer::Standard("missing".to_string()));
+            let mut gate = self.gate.lock().expect("gate").clone();
+            self.started.notify_one();
+            Box::pin(async move {
+                while *gate.borrow() {
+                    if gate.changed().await.is_err() {
+                        break;
+                    }
+                }
+                answer
+            })
+        }
+    }
+
+    /// A profile of a `script:` entry and a host that answers it.
+    fn scripted(general: &str, hosts: &str) -> (Env, Arc<FakeHost>) {
+        let mut e = env(&scripted_profile(general, hosts));
+        let fake = FakeHost::new();
+        e.scripts = Some(fake.clone());
+        (e, fake)
+    }
+
+    /// The addresses a script answers are the lookup's answer; without a TTL
+    /// they are in no cache, so every lookup runs the script again (design
+    /// 6.2, 6.3).
+    #[tokio::test]
+    async fn script_entries_answer_with_addresses() {
+        let (e, fake) = scripted("", "a.test = script:s\n");
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1"), ip("fd00::1")],
+                ttl: None,
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        let first = r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(first.addrs(), vec![ip("10.0.0.1"), ip("fd00::1")]);
+        assert_eq!(first.source, Source::Host(HostKind::Script));
+        assert_eq!(first.source.to_string(), "host(script)");
+        r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(fake.calls().len(), 2, "no ttl: the script runs again");
+        assert!(r.cache_snapshot().is_empty(), "no ttl: nothing cached");
+
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: Some(Duration::ZERO),
+            },
+        );
+        r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(fake.calls().len(), 4, "a ttl of zero is no ttl");
+        assert!(r.cache_snapshot().is_empty());
+
+        assert_eq!(
+            r.host_lookup("a.test").unwrap().action,
+            HostAction::Script(Arc::from("s")),
+            "the engine's use-local-host-item-for-proxy takes only addresses"
+        );
+    }
+
+    /// An answer with a TTL is kept for it, its source is the script, and an
+    /// out-of-date entry is neither served nor followed by a refresh: the
+    /// script runs again (design 6.3).
+    #[tokio::test(start_paused = true)]
+    async fn script_answers_with_a_ttl_are_cached() {
+        let (e, fake) = scripted("", "a.test = script:s\n");
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: Some(Duration::from_secs(60)),
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        let first = r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(first.source, Source::Host(HostKind::Script));
+        let second = r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(second.source, Source::Cache { stale: false });
+        assert_eq!(fake.calls().len(), 1, "the cached answer is served");
+        let snap = r.cache_snapshot();
+        let entry = snap
+            .iter()
+            .find(|e| e.name == "a.test")
+            .expect("the answer is cached");
+        assert_eq!(entry.source, "script:s");
+        assert_eq!(entry.v4, vec![v4("10.0.0.1")]);
+        assert!(entry.v6.is_empty());
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let third = r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(third.source, Source::Host(HostKind::Script));
+        assert_eq!(fake.calls().len(), 2, "the entry is out of date");
+    }
+
+    /// Servers a script names are asked, the answer is the script's, and it
+    /// is in no cache: the script names them afresh each time (design 6.2).
+    #[tokio::test]
+    async fn script_answers_with_servers_ask_them() {
+        let mock = MockDns::spawn().await;
+        mock.set("a.test", &["10.0.0.9"], &[], 60);
+        let (e, fake) = scripted(
+            &format!("dns-server = {}", mock.addr()),
+            "a.test = script:s\n",
+        );
+        fake.answer("s", DnsAnswer::Servers(vec![mock.addr()]));
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        let first = r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(first.addrs(), vec![ip("10.0.0.9")]);
+        assert_eq!(first.source, Source::Host(HostKind::Script));
+        assert_eq!(mock.query_count("a.test", Qtype::A), 1);
+        assert!(r.cache_snapshot().is_empty());
+        r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(
+            mock.query_count("a.test", Qtype::A),
+            2,
+            "the answer of a server is not cached for the script"
+        );
+    }
+
+    /// `Standard` is the standard resolution: the main servers answer, not the
+    /// `[Host]` entries after this one, and that answer is cached as usual
+    /// (design 6.2).
+    #[tokio::test]
+    async fn script_answers_standard_fall_back() {
+        let mock = MockDns::spawn().await;
+        mock.set("a.test", &["10.0.0.9"], &[], 60);
+        let (e, fake) = scripted(
+            &format!("dns-server = {}", mock.addr()),
+            "a.test = script:s\n*.test = 10.0.0.1\n",
+        );
+        fake.answer("s", DnsAnswer::Standard("missing".to_string()));
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        let got = r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(
+            got.addrs(),
+            vec![ip("10.0.0.9")],
+            "the main server, not the entry after this one"
+        );
+        assert!(matches!(got.source, Source::Upstream(_)));
+        let snap = r.cache_snapshot();
+        let entry = snap.iter().find(|e| e.name == "a.test").expect("cached");
+        assert!(!entry.source.starts_with("script:"), "{}", entry.source);
+    }
+
+    /// An out-of-date entry of a script is no old answer for the standard
+    /// resolution either: it asks, and replaces it (design 6.3).
+    #[tokio::test(start_paused = true)]
+    async fn script_entries_out_of_date_are_not_served() {
+        let mock = MockDns::spawn().await;
+        mock.set("a.test", &["10.0.0.9"], &[], 60);
+        let (e, fake) = scripted(
+            &format!("dns-server = {}", mock.addr()),
+            "a.test = script:s\n",
+        );
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: Some(Duration::from_secs(60)),
+            },
+        );
+        let r = resolver_in_memory(&e, &mock, StaticSystemDns::default());
+        let first = r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(first.addrs(), vec![ip("10.0.0.1")]);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        fake.answer("s", DnsAnswer::Standard("disabled".to_string()));
+        let again = r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(again.addrs(), vec![ip("10.0.0.9")]);
+        assert!(
+            matches!(again.source, Source::Upstream(_)),
+            "not an old answer: {:?}",
+            again.source
+        );
+        let snap = r.cache_snapshot();
+        let entry = snap.iter().find(|e| e.name == "a.test").expect("cached");
+        assert_eq!(
+            entry.source,
+            format!("memory://{}", mock.addr()),
+            "the main server's name replaced the script's"
+        );
+    }
+
+    /// The TTL of an answer is cut at RFC 2181's upper bound: the cache adds
+    /// it to the moment of the answer, and a larger one overflows (design
+    /// 6.3).
+    #[tokio::test(start_paused = true)]
+    async fn script_ttls_too_large_do_not_panic() {
+        let (e, fake) = scripted("", "a.test = script:s\nb.test = script:t\n");
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: Some(Duration::MAX),
+            },
+        );
+        fake.answer(
+            "t",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.2")],
+                ttl: Some(Duration::from_secs(u64::MAX)),
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        assert_eq!(
+            r.lookup("a.test", LookupOpts::default())
+                .await
+                .unwrap()
+                .addrs(),
+            vec![ip("10.0.0.1")]
+        );
+        assert_eq!(
+            r.lookup("b.test", LookupOpts::default())
+                .await
+                .unwrap()
+                .addrs(),
+            vec![ip("10.0.0.2")]
+        );
+        let snap = r.cache_snapshot();
+        for entry in &snap {
+            let left = entry.expires_in.expect("a positive ttl is cached");
+            assert!(
+                left <= Duration::from_secs(2_147_483_647),
+                "{}: {left:?}",
+                entry.name
+            );
+        }
+        assert_eq!(snap.len(), 2);
+    }
+
+    /// A forward neither runs the script nor asks the servers it names: it is
+    /// a lookup's business (design 6.1).
+    #[tokio::test]
+    async fn script_entries_are_not_forwarded() {
+        let mock = MockDns::spawn().await;
+        mock.set("a.test", &["10.0.0.9"], &[], 60);
+        let (e, fake) = scripted(
+            &format!("dns-server = {}", mock.addr()),
+            "a.test = script:s\n",
+        );
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: None,
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        let reply = r.forward(&query_wire(7, "a.test", 1, None)).await.unwrap();
+        assert_eq!(mock.query_count("a.test", Qtype::A), 1);
+        assert_eq!(
+            parse_response(&reply).expect("a reply that reads").v4,
+            [(v4("10.0.0.9"), 60)]
+        );
+        assert!(fake.calls().is_empty(), "the script did not run");
+    }
+
+    /// The script is asked for the name after the `[Host]` aliases, normalised
+    /// (design 6.2).
+    #[tokio::test]
+    async fn script_lookups_ask_for_the_name_after_aliases() {
+        let (e, fake) = scripted("", "b.test = a.test\na.test = script:s\n");
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: None,
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        r.lookup("B.Test.", LookupOpts::default()).await.unwrap();
+        assert_eq!(fake.calls(), vec![("s".to_string(), "a.test".to_string())]);
+    }
+
     /// Above DEBUG a forward says nothing of what it was asked.
     #[tokio::test(start_paused = true)]
     async fn forward_names_nothing_at_info_or_above() {
@@ -4486,5 +5076,213 @@ https://dns.example/dns-query"
             .await
             .unwrap_err();
         assert!(lines.said("t.test").is_empty(), "{:?}", lines.said(""));
+    }
+
+    /// Two lookups of one name at once run the script once: the second waits
+    /// for the first's answer (design 6.4).
+    #[tokio::test]
+    async fn script_runs_are_coalesced() {
+        let (e, fake) = scripted("", "a.test = script:s\n");
+        fake.hold();
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: None,
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        let one = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("the first lookup runs the script");
+        let two = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        // What this waits for is the second lookup to get as far as the
+        // table of runs in flight; 200 ms is plenty for it on any machine.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fake.calls().len(), 1, "one run for both lookups");
+        fake.release();
+        let one = tokio::time::timeout(Duration::from_secs(5), one)
+            .await
+            .expect("the first lookup ends")
+            .expect("no panic")
+            .expect("an answer");
+        let two = tokio::time::timeout(Duration::from_secs(5), two)
+            .await
+            .expect("the second lookup ends")
+            .expect("no panic")
+            .expect("an answer");
+        assert_eq!(one.addrs(), vec![ip("10.0.0.1")]);
+        assert_eq!(two.addrs(), vec![ip("10.0.0.1")]);
+        assert_eq!(fake.calls().len(), 1, "still one run");
+    }
+
+    /// A waiting lookup runs the script itself when the lookup it waited on
+    /// is gone (design 6.4).
+    #[tokio::test]
+    async fn script_runs_after_a_cancelled_first() {
+        let (e, fake) = scripted("", "a.test = script:s\n");
+        fake.hold();
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: None,
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        let one = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("the first lookup runs the script");
+        let two = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        // As in the test above: the 200 ms lets the second lookup reach the
+        // table of runs in flight before the first one is cancelled.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        one.abort();
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("the waiting lookup runs the script itself");
+        assert_eq!(fake.calls().len(), 2);
+        fake.release();
+        let two = tokio::time::timeout(Duration::from_secs(5), two)
+            .await
+            .expect("the second lookup ends")
+            .expect("no panic")
+            .expect("an answer");
+        assert_eq!(two.addrs(), vec![ip("10.0.0.1")]);
+    }
+
+    /// A lookup that goes round the cache does not wait for one that is
+    /// running the script (design 6.4).
+    #[tokio::test]
+    async fn script_runs_bypassing_the_cache_do_not_wait() {
+        let (e, fake) = scripted("", "a.test = script:s\n");
+        fake.hold();
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: None,
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        let one = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("the first lookup runs the script");
+        let two = tokio::spawn({
+            let r = r.clone();
+            async move {
+                r.lookup(
+                    "a.test",
+                    LookupOpts {
+                        bypass_cache: true,
+                        want_v6: None,
+                    },
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("a lookup that bypasses the cache does not wait");
+        assert_eq!(fake.calls().len(), 2);
+        fake.release();
+        for handle in [one, two] {
+            let got = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("the lookup ends")
+                .expect("no panic")
+                .expect("an answer");
+            assert_eq!(got.addrs(), vec![ip("10.0.0.1")]);
+        }
+    }
+
+    /// Every run of a script leaves one DEBUG event that says which script
+    /// answered for which name and how, and the name of a script that is no
+    /// name is not written out (design 6.2, plan P4 (9)).
+    #[tokio::test]
+    async fn script_lookups_log_at_debug() {
+        let events = Events::default();
+        let _logging = events.capture();
+        let mock = MockDns::spawn().await;
+        mock.set("a.test", &["10.0.0.9"], &[], 60);
+        let (e, fake) = scripted(
+            &format!("dns-server = {}", mock.addr()),
+            "a.test = script:s\nc.test = script:https://u:MARKER@h.test/x\n",
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+        let said = |events: &Events| -> Vec<BTreeMap<String, String>> {
+            events
+                .of("rurge_dns::resolver")
+                .into_iter()
+                .filter(|fields| fields["message"] == "[Host] script answered")
+                .collect()
+        };
+
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: None,
+            },
+        );
+        r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        let first = said(&events);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0]["host"], "a.test");
+        assert_eq!(first[0]["script"], "s");
+        assert_eq!(first[0]["answer"], "addresses");
+        assert!(!first[0].contains_key("why"), "{first:?}");
+
+        fake.answer("s", DnsAnswer::Servers(vec![mock.addr()]));
+        r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        let second = said(&events);
+        assert_eq!(second.len(), 2, "{second:?}");
+        assert_eq!(second[1]["answer"], "servers");
+        assert!(!second[1].contains_key("why"), "{second:?}");
+
+        fake.answer("s", DnsAnswer::Standard("missing".to_string()));
+        r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        let third = said(&events);
+        assert_eq!(third.len(), 3, "{third:?}");
+        assert_eq!(third[2]["answer"], "standard");
+        assert_eq!(third[2]["why"], "missing");
+
+        fake.answer(
+            "https://u:MARKER@h.test/x",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.2")],
+                ttl: None,
+            },
+        );
+        r.lookup("c.test", LookupOpts::default()).await.unwrap();
+        let all = said(&events);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert_eq!(all[3]["script"], "-", "a name that is no name is not read");
+        for target in ["rurge_dns::resolver", "rurge_dns::fanout"] {
+            for event in events.of(target) {
+                assert!(
+                    !event.values().any(|text| text.contains("MARKER")),
+                    "{target}: {event:?}"
+                );
+            }
+        }
     }
 }

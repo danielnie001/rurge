@@ -67,6 +67,7 @@ fn resolver_saying(
             sets,
             system: Arc::new(system),
             resources,
+            scripts: None,
         },
     )
 }
