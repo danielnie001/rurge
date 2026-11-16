@@ -228,7 +228,7 @@ fn unknown_type(name: &str, type_kw: &str) -> String {
 /// name has one, and an item of a group line that holds one is a member only
 /// when it is wholly in quotes — a value, which can be a password
 /// (line-splitting design LS-D6).
-pub(crate) fn is_name(name: &str) -> bool {
+pub fn is_name(name: &str) -> bool {
     !name.contains("://") && !name.contains(['=', '＝', '，'])
 }
 

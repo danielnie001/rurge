@@ -3,6 +3,7 @@
 //! already an IP or the rule carries `no-resolve`.
 
 use crate::registry::MAX_NESTING;
+use crate::scripts::RuleAnswer;
 use crate::set_format::SetKind;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rurge_config::rule::{
@@ -10,6 +11,7 @@ use rurge_config::rule::{
 };
 use rurge_config::session::{ProcessInfo, SessionInfo, Transport};
 use rurge_config::{Glob, GlobOptions, NetworkFacts, SubnetExpr};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -28,6 +30,8 @@ pub enum Verdict {
     /// Only a session that has no connection yet, a DNS query pre-matched,
     /// is given this.
     NeedsConnection,
+    /// The rule cannot be decided before a script has run.
+    NeedsScript,
 }
 
 impl From<bool> for Verdict {
@@ -87,11 +91,29 @@ pub(crate) enum ProcessState {
     Asked(Option<ProcessInfo>),
 }
 
+/// The script a rule waits for (design 5.1): its name as written, and whether
+/// the line that asked for it is one of a rule set — a `SCRIPT` in a set is
+/// not resolved for the script, whatever `requires-resolve` says of the line
+/// referring to the set (design 5.7).
+pub(crate) struct PendingScript {
+    pub(crate) name: Arc<str>,
+    pub(crate) in_set: bool,
+}
+
 /// State of one `evaluate` call.
 pub struct EvalCtx<'a> {
     pub resolved: Option<ResolvedAddrs>,
     /// The process of the session, once the engine has asked for it.
     pub(crate) process: ProcessState,
+    /// Whether this evaluation runs `SCRIPT` rules (the engine was given a
+    /// host). Without one such a rule does not match, as before phase 5 M3.
+    pub(crate) scripts_on: bool,
+    /// What the host said of each name run in this evaluation, by the name as
+    /// written: a name runs at most once per evaluation (design 5.5).
+    pub(crate) script_answers: HashMap<Arc<str>, RuleAnswer>,
+    /// The script the rule being evaluated waits for, if any: the first one
+    /// it comes across that this evaluation has not run yet (design 5.1).
+    pub(crate) pending_script: Option<PendingScript>,
     /// Runtime notes (unsupported rule kinds, missing databases); the engine
     /// de-duplicates them per rule.
     pub notes: Vec<String>,
@@ -125,6 +147,9 @@ impl<'a> EvalCtx<'a> {
         EvalCtx {
             resolved: None,
             process: ProcessState::NotAsked,
+            scripts_on: false,
+            script_answers: HashMap::new(),
+            pending_script: None,
             notes: Vec::new(),
             sub_hit: None,
             before_connection: false,
@@ -236,6 +261,9 @@ pub enum Matcher {
     Or(Vec<CompiledSubRule>),
     Not(Box<CompiledSubRule>),
     Set(SetRef),
+    /// A `SCRIPT` rule: its own script decides, through the host the engine
+    /// was given (design 5.1).
+    Script(Arc<str>),
     /// Rule kinds without runtime support in this milestone: no match + one note.
     Unsupported(&'static str),
     /// CELLULAR-RADIO / CELLULAR-CARRIER: never match, silently.
@@ -317,7 +345,7 @@ impl Matcher {
                 Matcher::Or(subs.iter().map(|s| compile_subrule(s, sets)).collect())
             }
             RuleKind::Not(sub) => Matcher::Not(Box::new(compile_subrule(sub, sets))),
-            RuleKind::Script(_) => Matcher::Unsupported("SCRIPT"),
+            RuleKind::Script(name) => Matcher::Script(Arc::from(name.as_str())),
             RuleKind::RuleSet(r) => Matcher::Set(sets.lookup(r, SetKind::RuleSet)),
             RuleKind::Final => Matcher::Final,
         }
@@ -420,33 +448,35 @@ impl Matcher {
                 .is_some_and(|(facts, wifi_always_match)| expr.matches(facts, wifi_always_match))
                 .into(),
             Matcher::And(subs) => ctx.in_branches(|ctx| {
-                let (mut needs_connection, mut needs_process, mut needs_resolve) =
-                    (false, false, false);
+                let (mut needs_connection, mut needs_process, mut needs_resolve, mut needs_script) =
+                    (false, false, false, false);
                 for sub in subs {
                     match sub.eval(s, ctx) {
                         Verdict::NoMatch => return Verdict::NoMatch,
                         Verdict::NeedsConnection => needs_connection = true,
                         Verdict::NeedsProcess => needs_process = true,
                         Verdict::NeedsResolve => needs_resolve = true,
+                        Verdict::NeedsScript => needs_script = true,
                         Verdict::Match => {}
                     }
                 }
-                still_needs(needs_connection, needs_process, needs_resolve)
+                still_needs(needs_connection, needs_process, needs_resolve, needs_script)
                     .unwrap_or(Verdict::Match)
             }),
             Matcher::Or(subs) => ctx.in_branches(|ctx| {
-                let (mut needs_connection, mut needs_process, mut needs_resolve) =
-                    (false, false, false);
+                let (mut needs_connection, mut needs_process, mut needs_resolve, mut needs_script) =
+                    (false, false, false, false);
                 for sub in subs {
                     match sub.eval(s, ctx) {
                         Verdict::Match => return Verdict::Match,
                         Verdict::NeedsConnection => needs_connection = true,
                         Verdict::NeedsProcess => needs_process = true,
                         Verdict::NeedsResolve => needs_resolve = true,
+                        Verdict::NeedsScript => needs_script = true,
                         Verdict::NoMatch => {}
                     }
                 }
-                still_needs(needs_connection, needs_process, needs_resolve)
+                still_needs(needs_connection, needs_process, needs_resolve, needs_script)
                     .unwrap_or(Verdict::NoMatch)
             }),
             Matcher::Not(sub) => {
@@ -459,9 +489,10 @@ impl Matcher {
                 match verdict {
                     Verdict::Match => Verdict::NoMatch,
                     Verdict::NoMatch => Verdict::Match,
-                    Verdict::NeedsConnection | Verdict::NeedsResolve | Verdict::NeedsProcess => {
-                        verdict
-                    }
+                    Verdict::NeedsConnection
+                    | Verdict::NeedsResolve
+                    | Verdict::NeedsProcess
+                    | Verdict::NeedsScript => verdict,
                 }
             }
             Matcher::Set(set) => {
@@ -483,6 +514,30 @@ impl Matcher {
                     });
                 }
                 v.verdict
+            }
+            Matcher::Script(name) => {
+                if !ctx.scripts_on {
+                    // No host: no script runs, and the rule misses with the
+                    // note it gave before phase 5 M3 (design 5.1 step 1).
+                    ctx.notes.push(
+                        "SCRIPT rules are not supported in this version; treated as no match"
+                            .to_string(),
+                    );
+                    return Verdict::NoMatch;
+                }
+                if let Some(answer) = ctx.script_answers.get(name.as_ref()) {
+                    return match answer {
+                        RuleAnswer::Matched(true) => Verdict::Match,
+                        RuleAnswer::Matched(false) | RuleAnswer::NoEffect(_) => Verdict::NoMatch,
+                    };
+                }
+                if ctx.pending_script.is_none() {
+                    ctx.pending_script = Some(PendingScript {
+                        name: name.clone(),
+                        in_set: ctx.set_depth > 0,
+                    });
+                }
+                Verdict::NeedsScript
             }
             Matcher::Unsupported(kind) => {
                 ctx.notes.push(format!(
@@ -513,15 +568,23 @@ impl Matcher {
 /// What a rule that none of its parts decided still waits for: the
 /// connection first, since until it exists neither of the others can be
 /// asked, then the process before the lookup, since the process is found on
-/// this machine at once and may make the lookup unnecessary. `None`: it waits
-/// for nothing.
-pub(crate) fn still_needs(connection: bool, process: bool, resolve: bool) -> Option<Verdict> {
+/// this machine at once and may make the lookup unnecessary — and the script
+/// last, since the answers before it may make running it unnecessary.
+/// `None`: it waits for nothing.
+pub(crate) fn still_needs(
+    connection: bool,
+    process: bool,
+    resolve: bool,
+    script: bool,
+) -> Option<Verdict> {
     if connection {
         Some(Verdict::NeedsConnection)
     } else if process {
         Some(Verdict::NeedsProcess)
     } else if resolve {
         Some(Verdict::NeedsResolve)
+    } else if script {
+        Some(Verdict::NeedsScript)
     } else {
         None
     }

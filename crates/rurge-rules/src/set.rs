@@ -243,7 +243,8 @@ impl CompiledSet {
                 }
             }
         }
-        let (mut needs_connection, mut needs_process, mut needs_resolve) = (false, false, false);
+        let (mut needs_connection, mut needs_process, mut needs_resolve, mut needs_script) =
+            (false, false, false, false);
         for (i, rule) in &self.linear {
             match rule.matcher.eval(
                 s,
@@ -255,6 +256,7 @@ impl CompiledSet {
                 Verdict::NeedsConnection => needs_connection = true,
                 Verdict::NeedsProcess => needs_process = true,
                 Verdict::NeedsResolve => needs_resolve = true,
+                Verdict::NeedsScript => needs_script = true,
                 Verdict::NoMatch => {}
             }
         }
@@ -287,7 +289,7 @@ impl CompiledSet {
             }
         }
         SetVerdict {
-            verdict: still_needs(needs_connection, needs_process, needs_resolve)
+            verdict: still_needs(needs_connection, needs_process, needs_resolve, needs_script)
                 .unwrap_or(Verdict::NoMatch),
             entry: None,
         }

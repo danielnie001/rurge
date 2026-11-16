@@ -9,12 +9,14 @@ use crate::matcher::{
 };
 use crate::pre_matching::{PreMatch, PreMatchingSet};
 use crate::registry::SetRegistry;
+use crate::scripts::{RuleAnswer, RuleScriptInput, RuleScripts};
 use rurge_config::policy::Builtin;
 use rurge_config::rule::{PolicyRef, RuleParams};
 use rurge_config::session::{PreMatchLayer, ProcessInfo, SessionInfo};
 use rurge_config::{Config, NetworkCell, NetworkFacts, Span};
 use rurge_net::BoxFuture;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -200,6 +202,10 @@ pub struct RuleEngine {
     /// otherwise be fine. `None` when built via `build` from a bare
     /// `&dyn SetLookup`; set when built via `build_with_registry`.
     registry: Option<Arc<SetRegistry>>,
+    /// The host `SCRIPT` rules run their scripts through; `None` (production
+    /// in phase 5 M3a) until `with_scripts` is given one, and then such a rule
+    /// does not match, as before phase 5 M3.
+    scripts: Option<Arc<dyn RuleScripts>>,
 }
 
 fn verdict_name(v: Verdict) -> &'static str {
@@ -209,7 +215,52 @@ fn verdict_name(v: Verdict) -> &'static str {
         Verdict::NeedsResolve => "needs-resolve",
         Verdict::NeedsProcess => "needs-process",
         Verdict::NeedsConnection => "needs-connection",
+        Verdict::NeedsScript => "needs-script",
     }
+}
+
+/// The one address of a destination that already is an address (design 5.4):
+/// the script of a rule with `requires-resolve` is told it, and the evaluation
+/// resolves nothing.
+fn addrs_of(ip: IpAddr) -> ResolvedAddrs {
+    match ip {
+        IpAddr::V4(v4) => ResolvedAddrs {
+            v4: vec![v4],
+            v6: Vec::new(),
+        },
+        IpAddr::V6(v6) => ResolvedAddrs {
+            v4: Vec::new(),
+            v6: vec![v6],
+        },
+    }
+}
+
+/// The note of one run of a `SCRIPT` rule's script (design 5.6): one per run,
+/// whatever the rule made of the answer. A name that is no name — a `SCRIPT`
+/// line of a rule set is not checked when the profile is loaded (design 3.2) —
+/// is not written out, as the loader's `E0025` does not, so a link with a
+/// password in it does not reach the notes.
+fn script_note(name: &str, answer: &RuleAnswer) -> String {
+    let what = if rurge_config::policy::is_name(name) {
+        format!("SCRIPT `{name}`")
+    } else {
+        "SCRIPT".to_string()
+    };
+    match answer {
+        RuleAnswer::Matched(true) => format!("{what}: matched"),
+        RuleAnswer::Matched(false) => format!("{what}: not matched"),
+        RuleAnswer::NoEffect(why) => {
+            format!("{what}: ended without effect ({why}), treated as no match")
+        }
+    }
+}
+
+/// A lookup the driver gave up on: the name, why, and when the rule's step
+/// started.
+struct FailedLookup {
+    host: String,
+    error: ResolveError,
+    started: Instant,
 }
 
 impl RuleEngine {
@@ -261,6 +312,7 @@ impl RuleEngine {
             wifi_always_match: cfg.general.subnet_exp_wifi_always_match,
             pre,
             registry: None,
+            scripts: None,
         })
     }
 
@@ -270,6 +322,14 @@ impl RuleEngine {
     /// every generation of a running profile is given the same one.
     pub fn with_network(mut self, network: Arc<NetworkCell>) -> RuleEngine {
         self.network = network;
+        self
+    }
+
+    /// Makes the `SCRIPT` rules run their scripts through `scripts`. An
+    /// engine never given one does not run them: a `SCRIPT` rule does not
+    /// match and says so in a note, as before phase 5 M3 (design 5.1 step 1).
+    pub fn with_scripts(mut self, scripts: Arc<dyn RuleScripts>) -> RuleEngine {
+        self.scripts = Some(scripts);
         self
     }
 
@@ -364,39 +424,136 @@ impl RuleEngine {
         let facts = self.network.load();
         let mut ctx = EvalCtx::with_network(self.geo.as_ref(), &facts, self.wifi_always_match);
         let mut notes: Vec<String> = Vec::new();
+        ctx.scripts_on = self.scripts.is_some();
         if let Some(decision) = self.pre_pass(s, &mut ctx, &mut notes, trace.as_deref_mut()) {
             return decision;
         }
         for (pos, rule) in self.rules.iter().enumerate() {
             let started = Instant::now();
             ctx.sub_hit = None;
-            let mut verdict = self.eval_rule(rule, s, &mut ctx);
-            if verdict == Verdict::NeedsProcess {
-                // asked for once: the rules after this one read the answer
-                ctx.process = ProcessState::Asked(process.process().await);
-                verdict = self.eval_rule(rule, s, &mut ctx);
-            }
-            if verdict == Verdict::NeedsResolve {
-                let host = s.dst_host.as_domain().unwrap_or_default().to_string();
-                match resolver.resolve(&host).await {
-                    Ok(addrs) => {
-                        ctx.resolved = Some(addrs);
-                        verdict = self.eval_rule(rule, s, &mut ctx);
-                    }
-                    Err(e) => {
-                        notes.push(format!("DNS lookup for {host} failed: {e}"));
-                        Self::collect_notes(rule, &mut ctx, &mut notes);
-                        if let Some(t) = trace.as_mut() {
-                            t.push(TraceStep {
-                                rule: rule.index,
-                                verdict: "dns-failed",
-                                elapsed: started.elapsed(),
-                            });
+            // Every turn knows one thing more — the process, the addresses of
+            // the destination, or the answer of one script — and none of them
+            // twice, so the loop ends: at most one turn per script name of
+            // the rule, plus a few.
+            let verdict = loop {
+                ctx.pending_script = None;
+                let verdict = self.eval_rule(rule, s, &mut ctx);
+                match verdict {
+                    Verdict::NeedsProcess => {
+                        if matches!(ctx.process, ProcessState::Asked(_)) {
+                            debug_assert!(
+                                false,
+                                "a rule waits for a process this evaluation already has"
+                            );
+                            break Verdict::NoMatch;
                         }
-                        return self.dns_failed(rule, ctx, notes);
+                        // asked for once: the rules after this one read the answer
+                        ctx.process = ProcessState::Asked(process.process().await);
                     }
+                    Verdict::NeedsResolve => {
+                        if ctx.resolved.is_some() {
+                            debug_assert!(
+                                false,
+                                "a rule waits for a lookup this evaluation already made"
+                            );
+                            break Verdict::NoMatch;
+                        }
+                        let host = s.dst_host.as_domain().unwrap_or_default().to_string();
+                        match resolver.resolve(&host).await {
+                            Ok(addrs) => ctx.resolved = Some(addrs),
+                            Err(e) => {
+                                return self.dns_failed_on(
+                                    rule,
+                                    ctx,
+                                    notes,
+                                    trace,
+                                    FailedLookup {
+                                        host,
+                                        error: e,
+                                        started,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Verdict::NeedsScript => {
+                        let Some(pending) = ctx.pending_script.take() else {
+                            debug_assert!(
+                                false,
+                                "a rule waits for a script its evaluation did not write down"
+                            );
+                            break Verdict::NoMatch;
+                        };
+                        // the script is given the process: ask for it once,
+                        // as a `PROCESS-NAME` rule does
+                        if s.process.is_none() && matches!(ctx.process, ProcessState::NotAsked) {
+                            ctx.process = ProcessState::Asked(process.process().await);
+                        }
+                        let found = match s.process.as_ref() {
+                            Some(p) => Some(p.clone()),
+                            None => match &ctx.process {
+                                ProcessState::Asked(p) => p.clone(),
+                                ProcessState::NotAsked => None,
+                            },
+                        };
+                        // `requires-resolve` of the rule decides what the
+                        // script is told of the destination (design 5.4); a
+                        // `SCRIPT` line of a rule set inside it never gets
+                        // addresses (design 5.7)
+                        let mut resolved = None;
+                        if rule.params.requires_resolve && !pending.in_set {
+                            match s.dst_host.as_ip() {
+                                None => {
+                                    if ctx.resolved.is_none() {
+                                        let host =
+                                            s.dst_host.as_domain().unwrap_or_default().to_string();
+                                        match resolver.resolve(&host).await {
+                                            Ok(addrs) => ctx.resolved = Some(addrs),
+                                            Err(e) => {
+                                                return self.dns_failed_on(
+                                                    rule,
+                                                    ctx,
+                                                    notes,
+                                                    trace,
+                                                    FailedLookup {
+                                                        host,
+                                                        error: e,
+                                                        started,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    resolved = ctx.resolved.clone();
+                                }
+                                // already an address: the script gets it, and
+                                // the evaluation resolved nothing
+                                Some(ip) => resolved = Some(addrs_of(ip)),
+                            }
+                        }
+                        let Some(host) = self.scripts.as_ref() else {
+                            debug_assert!(
+                                false,
+                                "a rule waits for a script but the engine has no host"
+                            );
+                            break Verdict::NoMatch;
+                        };
+                        let input = RuleScriptInput {
+                            session: s,
+                            process: found.as_ref(),
+                            resolved: resolved.as_ref(),
+                        };
+                        let answer = host.run(&pending.name, input).await;
+                        let note = script_note(&pending.name, &answer);
+                        tracing::debug!(rule = rule.index, "{note}");
+                        notes.push(note);
+                        // the rules after this one read it instead of running
+                        // the script again (design 5.5)
+                        ctx.script_answers.insert(pending.name, answer);
+                    }
+                    other => break other,
                 }
-            }
+            };
             // only the pre-match of a DNS query is without a connection; a
             // session decided here has one, and the verdict is a miss if it
             // ever comes
@@ -448,6 +605,32 @@ impl RuleEngine {
             rule.params.no_resolve,
             rule.params.extended_matching,
         )
+    }
+
+    /// A lookup the rule waited for that failed: the note, the one step of the
+    /// trace, and the decision — as for an IP rule, wherever the rule waited
+    /// for the addresses (design 5.4).
+    fn dns_failed_on(
+        &self,
+        rule: &CompiledRule,
+        mut ctx: EvalCtx<'_>,
+        mut notes: Vec<String>,
+        mut trace: Option<&mut Vec<TraceStep>>,
+        failed: FailedLookup,
+    ) -> Decision {
+        notes.push(format!(
+            "DNS lookup for {} failed: {}",
+            failed.host, failed.error
+        ));
+        Self::collect_notes(rule, &mut ctx, &mut notes);
+        if let Some(t) = trace.as_mut() {
+            t.push(TraceStep {
+                rule: rule.index,
+                verdict: "dns-failed",
+                elapsed: failed.started.elapsed(),
+            });
+        }
+        self.dns_failed(rule, ctx, notes)
     }
 
     /// Rules flagged `pre-matching` have the highest priority: each is
@@ -598,6 +781,7 @@ mod tests {
     use super::*;
     use crate::geoip::{COUNTRY_FILE, DbKind, GeoDb};
     use crate::matcher::{GeoResult, NoGeo, SetRef};
+    use crate::scripts::{RuleAnswer, RuleScriptInput};
     use crate::set::{CompiledSet, SetHandle};
     use crate::set_format::{ParsedSet, SetKind, SetLine, internal_set_source, parse_set};
     use rurge_config::Reach;
@@ -607,6 +791,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::net::IpAddr;
     use std::path::Path;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
     mod pre_match;
@@ -2041,6 +2226,539 @@ AND,((RULE-SET,Y),(OR,((DEST-PORT,1),(DEST-PORT,443)))),P\nFINAL,DIRECT\n\
     #[tokio::test]
     async fn no_process_answers_nothing() {
         assert_eq!(NoProcess.process().await, None);
+    }
+
+    // ---- `SCRIPT` rules (phase 5 M3 design 5, phase 5 / M3a plan P3) ----
+
+    /// A host that answers each name with what the test gave it, else
+    /// `otherwise`, and writes down every run it was asked for.
+    struct Scripted {
+        answers: Mutex<HashMap<String, RuleAnswer>>,
+        otherwise: RuleAnswer,
+        runs: Mutex<Vec<Run>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Run {
+        name: String,
+        process: Option<ProcessInfo>,
+        resolved: Option<ResolvedAddrs>,
+    }
+
+    impl Scripted {
+        fn new(otherwise: RuleAnswer) -> Arc<Scripted> {
+            Arc::new(Scripted {
+                answers: Mutex::new(HashMap::new()),
+                otherwise,
+                runs: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn answer(&self, name: &str, answer: RuleAnswer) {
+            self.answers
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), answer);
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.runs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.name.clone())
+                .collect()
+        }
+
+        fn runs(&self) -> Vec<Run> {
+            self.runs.lock().unwrap().clone()
+        }
+    }
+
+    impl RuleScripts for Scripted {
+        fn run<'a>(
+            &'a self,
+            name: &'a str,
+            input: RuleScriptInput<'a>,
+        ) -> BoxFuture<'a, RuleAnswer> {
+            self.runs.lock().unwrap().push(Run {
+                name: name.to_string(),
+                process: input.process.cloned(),
+                resolved: input.resolved.cloned(),
+            });
+            let answer = match self.answers.lock().unwrap().get(name) {
+                Some(a) => a.clone(),
+                None => self.otherwise.clone(),
+            };
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// A profile whose `[Rule]` section is `rules` (with `FINAL`) and whose
+    /// `[Script]` section defines each of `names` as a `rule` script at a URL
+    /// (nothing is read or downloaded while loading).
+    fn with_scripts_profile(rules: &str, names: &[&str]) -> String {
+        let mut text = format!("[Proxy]\nP = direct\n[Rule]\n{rules}\n[Script]\n");
+        for n in names {
+            text.push_str(&format!(
+                "{n} = type=rule, script-path=http://127.0.0.1/{n}.js\n"
+            ));
+        }
+        text
+    }
+
+    /// A host that answers `SCRIPT,s,P` in a profile that defines `s`.
+    fn scripted_engine(rules: &str, names: &[&str], fake: &Arc<Scripted>) -> RuleEngine {
+        engine(&with_scripts_profile(rules, names)).with_scripts(fake.clone())
+    }
+
+    /// Without a host a `SCRIPT` rule does not match and says so once, as
+    /// before phase 5 M3.
+    #[tokio::test]
+    async fn script_rules_without_a_host_do_not_match() {
+        let e = engine(&with_scripts_profile(
+            "SCRIPT,s,REJECT\nFINAL,DIRECT",
+            &["s"],
+        ));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!((d.reason, d.matched), (Reason::Final, Some(1)));
+        assert_eq!(
+            d.notes,
+            ["SCRIPT rules are not supported in this version; treated as no match"]
+        );
+        // the note of a rule is recorded once, as for any other rule
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(d.matched, Some(1));
+        assert!(d.notes.is_empty());
+    }
+
+    /// A `SCRIPT` rule decided by the host's answer: matched, not matched, or
+    /// no effect, each with its own note and never the one of a missing host.
+    #[tokio::test]
+    async fn script_rules_take_the_hosts_answer() {
+        let fake = Scripted::new(RuleAnswer::NoEffect("missing".to_string()));
+        let e = scripted_engine("SCRIPT,s,REJECT\nFINAL,DIRECT", &["s"], &fake);
+        fake.answer("s", RuleAnswer::Matched(true));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!((d.reason, d.matched), (Reason::Rule, Some(0)));
+        assert_eq!(d.notes, ["SCRIPT `s`: matched"]);
+        fake.answer("s", RuleAnswer::Matched(false));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!((d.reason, d.matched), (Reason::Final, Some(1)));
+        assert_eq!(d.notes, ["SCRIPT `s`: not matched"]);
+        fake.answer("s", RuleAnswer::NoEffect("timeout".to_string()));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!((d.reason, d.matched), (Reason::Final, Some(1)));
+        assert_eq!(
+            d.notes,
+            ["SCRIPT `s`: ended without effect (timeout), treated as no match"]
+        );
+    }
+
+    /// A name runs once per evaluation: the second rule of it reads the first
+    /// answer; a second evaluation runs it again and says so again.
+    #[tokio::test]
+    async fn script_rules_run_a_name_once_per_evaluation() {
+        let fake = Scripted::new(RuleAnswer::Matched(false));
+        let e = scripted_engine(
+            "SCRIPT,s,REJECT\nSCRIPT,s,REJECT\nFINAL,DIRECT",
+            &["s"],
+            &fake,
+        );
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(fake.names(), ["s"]);
+        assert_eq!((d.reason, d.matched), (Reason::Final, Some(2)));
+        assert_eq!(d.notes, ["SCRIPT `s`: not matched"]);
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(fake.names(), ["s", "s"]);
+        assert_eq!(d.notes, ["SCRIPT `s`: not matched"]);
+    }
+
+    /// An `AND` whose other half misses never runs the script; an `OR` whose
+    /// other half matches does not either.
+    #[tokio::test]
+    async fn script_rules_skip_what_another_part_decides() {
+        // an `AND` one of whose other branches misses never runs the script
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine(
+            "AND,((SCRIPT,a),(DOMAIN,b.test)),REJECT\nFINAL,DIRECT",
+            &["a"],
+            &fake,
+        );
+        let d = e
+            .evaluate(&session("c.test"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!((d.reason, d.matched), (Reason::Final, Some(1)));
+        assert!(fake.names().is_empty());
+        // an `OR` another branch of which matches does not run it either
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine(
+            "OR,((SCRIPT,a),(DOMAIN,b.test)),REJECT\nFINAL,DIRECT",
+            &["a"],
+            &fake,
+        );
+        let d = e
+            .evaluate(&session("b.test"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!((d.reason, d.matched), (Reason::Rule, Some(0)));
+        assert!(fake.names().is_empty());
+        assert!(d.notes.is_empty());
+    }
+
+    /// The scripts of one rule run in the written order, one after the other,
+    /// until one of them decides the rule.
+    #[tokio::test]
+    async fn script_rules_run_each_script_of_a_rule_in_turn() {
+        let fake = Scripted::new(RuleAnswer::Matched(false));
+        let e = scripted_engine(
+            "OR,((SCRIPT,a),(SCRIPT,b)),REJECT\nFINAL,DIRECT",
+            &["a", "b"],
+            &fake,
+        );
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(fake.names(), ["a", "b"]);
+        assert_eq!(
+            d.notes,
+            ["SCRIPT `a`: not matched", "SCRIPT `b`: not matched"]
+        );
+        assert_eq!((d.reason, d.matched), (Reason::Final, Some(1)));
+        fake.answer("b", RuleAnswer::Matched(true));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(fake.names(), ["a", "b", "a", "b"]);
+        assert_eq!((d.reason, d.matched), (Reason::Rule, Some(0)));
+        assert_eq!(d.notes, ["SCRIPT `a`: not matched", "SCRIPT `b`: matched"]);
+    }
+
+    /// Under a `NOT`, what did not match matches; an answer without effect is
+    /// a miss, so it matches too.
+    #[tokio::test]
+    async fn script_rules_under_not() {
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine("NOT,((SCRIPT,a)),REJECT\nFINAL,DIRECT", &["a"], &fake);
+        let matched = |d: &Decision| d.matched;
+        fake.answer("a", RuleAnswer::Matched(true));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(matched(&d), Some(1));
+        fake.answer("a", RuleAnswer::Matched(false));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(matched(&d), Some(0));
+        fake.answer("a", RuleAnswer::NoEffect("missing".to_string()));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(matched(&d), Some(0));
+    }
+
+    /// A `SCRIPT` line of an inline rule set runs too, and reports the line
+    /// it found; without effect it does not match the rule.
+    #[tokio::test]
+    async fn script_rules_in_a_rule_set_run_too() {
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine(
+            "RULE-SET,Inline,REJECT\nFINAL,DIRECT\n[Ruleset Inline]\nSCRIPT,a",
+            &["a"],
+            &fake,
+        );
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!((d.reason, d.matched), (Reason::Rule, Some(0)));
+        let hit = d.sub_rule.expect("the line of the set that matched");
+        assert_eq!(
+            (hit.set.as_str(), hit.entry.as_str()),
+            ("Inline", "SCRIPT,a")
+        );
+        fake.answer("a", RuleAnswer::NoEffect("missing".to_string()));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!((d.reason, d.matched), (Reason::Final, Some(1)));
+        assert_eq!(
+            d.notes,
+            ["SCRIPT `a`: ended without effect (missing), treated as no match"]
+        );
+    }
+
+    /// The process is looked up once, before the first script runs, and every
+    /// run of the evaluation is given it; a session that carries its own is
+    /// not asked about.
+    #[tokio::test]
+    async fn script_rules_ask_for_the_process_first() {
+        let fake = Scripted::new(RuleAnswer::Matched(false));
+        let e = scripted_engine(
+            "SCRIPT,a,REJECT\nPROCESS-NAME,y,REJECT\nSCRIPT,b,REJECT\nFINAL,DIRECT",
+            &["a", "b"],
+            &fake,
+        );
+        let found = ProcessInfo {
+            pid: Some(4242),
+            name: "x".to_string(),
+            path: Some("/usr/bin/x".to_string()),
+        };
+        let process = CountedProcess {
+            calls: AtomicUsize::new(0),
+            answer: Some(found.clone()),
+        };
+        let d = decide_with(&e, "example.com", &Panicking, &process).await;
+        assert_eq!((d.reason, d.matched), (Reason::Final, Some(3)));
+        assert_eq!(process.asked(), 1);
+        let runs = fake.runs();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].name, "a");
+        assert_eq!(runs[1].name, "b");
+        assert_eq!(runs[0].process.as_ref(), Some(&found));
+        assert_eq!(runs[1].process.as_ref(), Some(&found));
+        let mine = ProcessInfo {
+            pid: None,
+            name: "curl".to_string(),
+            path: Some("/usr/bin/curl".to_string()),
+        };
+        let mut s = session("example.com");
+        s.process = Some(mine.clone());
+        let other = CountedProcess::is("wget");
+        let d = e
+            .evaluate_with_process(&s, OutboundMode::Rule, &Panicking, &other)
+            .await;
+        assert_eq!(d.matched, Some(3));
+        assert_eq!(other.asked(), 0);
+        let runs = fake.runs();
+        assert_eq!(runs[2].process.as_ref(), Some(&mine));
+        assert_eq!(runs[3].process.as_ref(), Some(&mine));
+    }
+
+    /// `requires-resolve` hands the script the addresses the rule asked for,
+    /// and the address itself when the target already is one.
+    #[tokio::test]
+    async fn script_rules_with_requires_resolve_get_the_addresses() {
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine(
+            "SCRIPT,a,REJECT,requires-resolve\nFINAL,DIRECT",
+            &["a"],
+            &fake,
+        );
+        let r = Counting::v4("10.1.1.1");
+        let d = e.evaluate(&session("x.test"), OutboundMode::Rule, &r).await;
+        assert_eq!((d.reason, d.matched), (Reason::Rule, Some(0)));
+        assert_eq!(r.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(d.resolved.as_ref().map(|a| a.v4.len()), Some(1));
+        let found = ResolvedAddrs {
+            v4: vec!["10.1.1.1".parse().unwrap()],
+            v6: vec![],
+        };
+        assert_eq!(fake.runs()[0].resolved.as_ref(), Some(&found));
+        // a target that already is an address: that address, without a lookup
+        let d = e
+            .evaluate(&session("192.0.2.7"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(d.matched, Some(0));
+        assert!(d.resolved.is_none());
+        let found = ResolvedAddrs {
+            v4: vec!["192.0.2.7".parse().unwrap()],
+            v6: vec![],
+        };
+        assert_eq!(fake.runs()[1].resolved.as_ref(), Some(&found));
+    }
+
+    /// Without `requires-resolve` a script gets no addresses: not those the
+    /// evaluation resolved for another rule, and not those of a `SCRIPT` line
+    /// of a rule set, whose line says `requires-resolve`.
+    #[tokio::test]
+    async fn script_rules_without_requires_resolve_get_no_addresses() {
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine(
+            "IP-CIDR,192.168.0.0/16,REJECT\nSCRIPT,a,REJECT\nFINAL,DIRECT",
+            &["a"],
+            &fake,
+        );
+        let r = Counting::v4("10.1.1.1");
+        let d = e.evaluate(&session("x.test"), OutboundMode::Rule, &r).await;
+        assert_eq!(r.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(d.matched, Some(1));
+        assert!(fake.runs()[0].resolved.is_none());
+        // the second line of the name reads the first answer: the script is
+        // not run again and the resolver is not asked
+        let fake = Scripted::new(RuleAnswer::Matched(false));
+        let e = scripted_engine(
+            "SCRIPT,a,REJECT\nSCRIPT,a,REJECT,requires-resolve\nFINAL,DIRECT",
+            &["a"],
+            &fake,
+        );
+        let d = e
+            .evaluate(&session("x.test"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(d.matched, Some(2));
+        assert_eq!(fake.names(), ["a"]);
+        assert!(fake.runs()[0].resolved.is_none());
+        // a `SCRIPT` line of a rule set is not resolved for the script
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine(
+            "RULE-SET,Inline,REJECT,requires-resolve\nFINAL,DIRECT\n[Ruleset Inline]\nSCRIPT,a",
+            &["a"],
+            &fake,
+        );
+        let d = e
+            .evaluate(&session("x.test"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(d.matched, Some(0));
+        assert!(fake.runs()[0].resolved.is_none());
+    }
+
+    /// A lookup a rule asked for that fails fails the session as it does for
+    /// an IP rule, and the script does not run.
+    #[tokio::test]
+    async fn script_rules_with_requires_resolve_follow_dns_failed() {
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine(
+            "SCRIPT,a,REJECT,requires-resolve\nFINAL,P,dns-failed",
+            &["a"],
+            &fake,
+        );
+        let d = e
+            .evaluate(&session("x.test"), OutboundMode::Rule, &NoResolve)
+            .await;
+        assert!(fake.names().is_empty());
+        assert_eq!(d.reason, Reason::DnsFailedFallback);
+        assert_eq!(d.policy().map(named).as_deref(), Some("P"));
+        assert_eq!(d.notes, ["DNS lookup for x.test failed: DNS disabled"]);
+        let (d, trace) = e
+            .evaluate_traced(&session("x.test"), OutboundMode::Rule, &NoResolve)
+            .await;
+        assert_eq!(steps(&trace), [(0, "dns-failed")]);
+        assert_eq!(d.reason, Reason::DnsFailedFallback);
+        // without `dns-failed` on FINAL the session fails
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine(
+            "SCRIPT,a,REJECT,requires-resolve\nFINAL,DIRECT",
+            &["a"],
+            &fake,
+        );
+        let d = e
+            .evaluate(&session("x.test"), OutboundMode::Rule, &NoResolve)
+            .await;
+        assert_eq!(
+            (d.reason, d.outcome),
+            (Reason::DnsFailed, Outcome::DnsFailed)
+        );
+        assert!(fake.names().is_empty());
+    }
+
+    /// However often a rule is evaluated, the trace shows it once, with the
+    /// verdict it ended on.
+    #[tokio::test]
+    async fn script_rules_leave_the_trace_one_step_a_rule() {
+        let fake = Scripted::new(RuleAnswer::Matched(false));
+        let e = scripted_engine(
+            "SCRIPT,a,REJECT\nSCRIPT,b,REJECT\nFINAL,DIRECT",
+            &["a", "b"],
+            &fake,
+        );
+        fake.answer("b", RuleAnswer::Matched(true));
+        let (d, trace) = e
+            .evaluate_traced(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(steps(&trace), [(0, "no-match"), (1, "match")]);
+        assert_eq!(d.matched, Some(1));
+    }
+
+    /// A `SCRIPT` of a `pre-matching` rule set is not decided before the
+    /// connection: the pre-pass and the pre-match of a DNS query run no
+    /// script, and say nothing about one either; the evaluation where the rule
+    /// is written does.
+    #[tokio::test]
+    async fn script_rules_do_not_run_in_the_pre_pass() {
+        let fake = Scripted::new(RuleAnswer::Matched(true));
+        let e = scripted_engine(
+            "RULE-SET,Inline,REJECT,pre-matching\nFINAL,DIRECT\n[Ruleset Inline]\nSCRIPT,a",
+            &["a"],
+            &fake,
+        );
+        assert_eq!(e.pre_matching().len(), 1);
+        let s = session("example.com");
+        assert!(e.pre_match(&s, PreMatchLayer::Syn).is_none());
+        assert!(e.pre_match(&s, PreMatchLayer::Dns).is_none());
+        assert!(fake.names().is_empty());
+        let d = e.evaluate(&s, OutboundMode::Rule, &Panicking).await;
+        assert_eq!(fake.names(), ["a"]);
+        assert_eq!((d.reason, d.matched), (Reason::Rule, Some(0)));
+        assert_eq!(d.notes, ["SCRIPT `a`: matched"]);
+    }
+
+    /// Hands every lookup the same set: these tests look one set up.
+    struct OneSet(SetRef);
+
+    impl SetLookup for OneSet {
+        fn lookup(&self, _: &ResourceRef, _: SetKind) -> SetRef {
+            self.0.clone()
+        }
+    }
+
+    /// A `SCRIPT` line of a rule set is not checked when the profile is loaded
+    /// (phase 5 M3 design 3.2), so what stands where the name goes can be
+    /// anything, a link with a password among it: the note says no name then.
+    #[tokio::test]
+    async fn script_rule_notes_show_no_text_that_is_no_name() {
+        const TEXT: &str = "[Proxy]\nP = direct\n[Rule]\n\
+                            RULE-SET,http://127.0.0.1/s.list,REJECT\nFINAL,DIRECT\n";
+        let cfg = load(TEXT);
+        let names: HashSet<String> = HashSet::new();
+        let ctx = ParseCtx {
+            inline_rulesets: &names,
+            base_dir: Path::new("."),
+            reach: Reach::Anywhere,
+        };
+        let parsed = parse_set(SetKind::RuleSet, "SCRIPT,https://u:S3CR3T@h.test/x\n", &ctx);
+        let set = SetHandle::new(CompiledSet::compile(
+            "s.list",
+            SetKind::RuleSet,
+            &parsed,
+            &NoNested,
+            1,
+        ));
+        let fake = Scripted::new(RuleAnswer::NoEffect("missing".to_string()));
+        let e = RuleEngine::build(&cfg, &OneSet(Arc::new(set)), Arc::new(NoGeo))
+            .unwrap()
+            .with_scripts(fake.clone());
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!((d.reason, d.matched), (Reason::Final, Some(1)));
+        assert_eq!(
+            d.notes,
+            ["SCRIPT: ended without effect (missing), treated as no match"]
+        );
+        fake.answer("https://u:S3CR3T@h.test/x", RuleAnswer::Matched(true));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(d.notes, ["SCRIPT: matched"]);
+        fake.answer("https://u:S3CR3T@h.test/x", RuleAnswer::Matched(false));
+        let d = e
+            .evaluate(&session("example.com"), OutboundMode::Rule, &Panicking)
+            .await;
+        assert_eq!(d.notes, ["SCRIPT: not matched"]);
+        assert!(!d.notes.iter().any(|n| n.contains("S3CR3T")));
     }
 
     fn assert_send<T: Send>(_: &T) {}
