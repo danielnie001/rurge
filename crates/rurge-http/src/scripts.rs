@@ -374,6 +374,9 @@ pub(crate) const W8: &str = "Content-Length changed without the whole body";
 pub(crate) const W9: &str = "the status is not between 200 and 999";
 /// A body over the hard limit of a request.
 pub(crate) const W10: &str = "the body is over 32 MiB";
+/// A status an answer cannot have (`phase 5 M3 design 8.4`): `200` to `599`
+/// alone, so that `1xx` and `101` are none of a script's.
+pub(crate) const Y1: &str = "the status is not between 200 and 599";
 
 #[cfg(test)]
 mod tests {
