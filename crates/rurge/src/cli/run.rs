@@ -391,6 +391,27 @@ fn failed_report() -> ReloadReport {
     }
 }
 
+/// Carries out one `Command::EnhancedMode` (phase 5 M4 design 5.2).
+async fn switch_enhanced_for<F, Fut>(
+    enabled: bool,
+    reply: oneshot::Sender<Result<(), String>>,
+    switch: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if reply.is_closed() {
+        return false;
+    }
+    let result = switch().await;
+    if let Err(e) = &result {
+        tracing::error!(error = %e, enabled, "cannot switch the enhanced mode");
+    }
+    let _ = reply.send(result);
+    true
+}
+
 impl Control for LoopControl {
     fn reload(&self) -> BoxFuture<'_, ReloadReport> {
         Box::pin(async move {
@@ -1992,6 +2013,10 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
             system_proxy: sysproxy.flag(),
             enhanced: enhanced.shared(),
         });
+        // The scripts of this run reach the modes and the switches through
+        // the same control the API does, held weakly so no cycle forms
+        // (phase 5 M4 design 5.2).
+        engine.attach_control(Arc::downgrade(&control));
         // The API comes up right after the listeners and before the summary
         // line, so `api on` is the third startup line (the CLI tests and
         // `rurge status` users read it there).
@@ -2224,13 +2249,10 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                     Some(Command::EnhancedMode(enabled, reply)) => {
                         // on a paused network this only notes the request (M4
                         // design 9.9)
-                        let result = takeover
-                            .switch_enhanced(&engine, &mut enhanced, ipv6_usable, enabled)
-                            .await;
-                        if let Err(e) = &result {
-                            tracing::error!(error = %e, enabled, "cannot switch the enhanced mode");
-                        }
-                        let _ = reply.send(result);
+                        switch_enhanced_for(enabled, reply, || {
+                            takeover.switch_enhanced(&engine, &mut enhanced, ipv6_usable, enabled)
+                        })
+                        .await;
                     }
                     Some(Command::TunEnded(sequence)) => {
                         // a failure of an open that has been closed, or of one
@@ -2263,6 +2285,10 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
         }
         // nothing is told of the network any more
         drop(following_the_network);
+        // and nothing is taken from the API's channel any more: a `$surge`
+        // call that comes in during the stop is told rurge is shutting down
+        // instead of waiting on a queue nobody reads (phase 5 M4 design 5.2)
+        drop(cmd_rx);
 
         #[cfg(unix)]
         println!("shutting down (Ctrl-C or SIGTERM again to exit now)");
@@ -2894,5 +2920,101 @@ mod tests {
             }
         };
         assert!(again.is_some(), "the lock file is lockable again");
+    }
+
+    /// A control of the shape the run loop builds, over a channel of `capacity`.
+    fn loop_control(capacity: usize) -> (Arc<LoopControl>, mpsc::Receiver<Command>) {
+        let (_layer, handle): (reload::Layer<LevelFilter, Registry>, LevelHandle) =
+            reload::Layer::new(LevelFilter::OFF);
+        let (tx, rx) = mpsc::channel(capacity);
+        let control = Arc::new(LoopControl {
+            tx,
+            log_level: handle,
+            system_proxy: Arc::new(AtomicBool::new(false)),
+            enhanced: Arc::new(crate::cli::enhanced::Shared::new()),
+        });
+        (control, rx)
+    }
+
+    /// The run loop drops the command channel at once when it ends: a script
+    /// that asks for the enhanced mode during the stop is told rurge is
+    /// shutting down and gives up instead of waiting on a queue nobody reads
+    /// (phase 5 M4 design 5.2). Nothing here may hang: every answer has to be
+    /// there within the short limit, whether the command was queued before the
+    /// end or came in after it.
+    #[tokio::test]
+    async fn loop_control_enhanced_mode_does_not_hang_when_shutdown_drops_cmd_rx() {
+        const LIMIT: Duration = Duration::from_millis(500);
+
+        // a command that comes in after the loop has gone
+        let (control, rx) = loop_control(4);
+        drop(rx);
+        let answer = tokio::time::timeout(LIMIT, control.set_enhanced_mode(true))
+            .await
+            .expect("an answer within the limit");
+        assert_eq!(answer, Err("rurge is shutting down".to_string()));
+
+        // more asks than the channel holds: some are queued, some are still
+        // waiting for room when the loop ends
+        let (control, rx) = loop_control(4);
+        let mut asks = Vec::new();
+        for _ in 0..6 {
+            let control = control.clone();
+            asks.push(tokio::spawn(async move {
+                control.set_enhanced_mode(true).await
+            }));
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        drop(rx);
+        for ask in asks {
+            let answer = tokio::time::timeout(LIMIT, ask)
+                .await
+                .expect("an answer within the limit")
+                .expect("the task did not panic");
+            assert_eq!(answer, Err("rurge is shutting down".to_string()));
+        }
+    }
+
+    /// A caller that has gone — the script's run timed out, so the future that
+    /// waited for the answer was dropped — leaves nothing for the run loop to
+    /// switch: the guard is looked at before the switch is asked for (phase 5
+    /// M4 design 5.2). A caller that is still there gets the switch and its
+    /// answer.
+    #[tokio::test]
+    async fn enhanced_mode_command_skips_switch_when_caller_dropped_reply() {
+        let (tx, mut rx) = mpsc::channel::<Command>(4);
+        let (reply, answer) = oneshot::channel();
+        tx.send(Command::EnhancedMode(true, reply)).await.unwrap();
+        drop(answer);
+        let Some(Command::EnhancedMode(enabled, reply)) = rx.recv().await else {
+            panic!("the command that was sent");
+        };
+        let asked = Arc::new(AtomicBool::new(false));
+        let flag = asked.clone();
+        let went = switch_enhanced_for(enabled, reply, || {
+            flag.store(true, Ordering::SeqCst);
+            std::future::ready(Ok(()))
+        })
+        .await;
+        assert!(!went, "nothing was switched for a caller that had gone");
+        assert!(
+            !asked.load(Ordering::SeqCst),
+            "the switch was not asked for"
+        );
+
+        // a caller that waits for the answer still gets one
+        let (reply, answer) = oneshot::channel();
+        let asked = Arc::new(AtomicBool::new(false));
+        let flag = asked.clone();
+        let went = switch_enhanced_for(true, reply, || {
+            flag.store(true, Ordering::SeqCst);
+            std::future::ready(Err("no adapter".to_string()))
+        })
+        .await;
+        assert!(went, "the switch was asked for");
+        assert!(asked.load(Ordering::SeqCst));
+        assert_eq!(answer.await.unwrap(), Err("no adapter".to_string()));
     }
 }

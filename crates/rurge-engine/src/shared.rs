@@ -219,6 +219,11 @@ pub struct EngineShared {
     /// lifetime, kept across reloads; `rurge run` replaces it with one of the
     /// limits its options give.
     pub capture: Arc<rurge_http::capture::CaptureStore>,
+    /// The notifications the scripts of every generation post (`phase 5 M4
+    /// design 6.3`): the `identifier` counter and the sink in use, kept across
+    /// reloads. `rurge run` registers the sink that runs the notification
+    /// event scripts.
+    pub notifications: Arc<crate::script_host::NotificationHub>,
 }
 
 impl EngineShared {
@@ -238,6 +243,7 @@ impl EngineShared {
             mitm: Arc::new(MitmShared::new()),
             rewrite: Arc::new(rurge_http::RewriteCounters::default()),
             capture: rurge_http::capture::CaptureStore::new(rurge_http::capture::Limits::default()),
+            notifications: Arc::new(crate::script_host::NotificationHub::new()),
         }
     }
 }

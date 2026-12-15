@@ -236,6 +236,11 @@ pub struct Engine {
     /// shares, and read by `http_counts`.
     pub(crate) request_count: AtomicU64,
     state: OnceLock<Arc<StateStore>>,
+    /// The control surface of the run (`phase 5 M4 design 5.2`): what a script
+    /// may ask `$surge` to switch. Held weakly: `LoopControl` reaches the
+    /// engine through the enhanced mode's adapter, so a strong reference here
+    /// would be a cycle. `rurge run` holds the only strong one.
+    control: OnceLock<std::sync::Weak<dyn crate::control::Control>>,
     shared: EngineShared,
     /// Held while a registry or a whole generation is published, and while
     /// every dial reads the runtime and the registry as one pair
@@ -312,6 +317,7 @@ impl Engine {
             mitm_counts: crate::mitm::MitmCounters::default(),
             request_count: AtomicU64::new(0),
             state: OnceLock::new(),
+            control: OnceLock::new(),
             shared,
             generation: std::sync::Mutex::new(()),
             me: me.clone(),
@@ -749,6 +755,32 @@ impl Engine {
     /// The attached state store, if any (`attach_state`).
     pub(crate) fn state_store(&self) -> Option<&Arc<StateStore>> {
         self.state.get()
+    }
+
+    /// Attaches the control surface a script's `$surge` calls reach
+    /// (`phase 5 M4 design 5.2`): `rurge run` hands in `Arc::downgrade` of the
+    /// control it keeps for the whole run, so that no cycle forms. Only the
+    /// first attachment is kept.
+    pub fn attach_control(&self, control: std::sync::Weak<dyn crate::control::Control>) {
+        let _ = self.control.set(control);
+    }
+
+    /// The control surface, while the run that attached it still holds it.
+    pub(crate) fn control(&self) -> Option<Arc<dyn crate::control::Control>> {
+        self.control.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// The host a script asks the engine through (`phase 5 M4 design 9.2`):
+    /// `$network`, `$utils`, `$surge`, `$notification` and `$httpClient`.
+    /// `logs` is where the script's own log lines go; `None` writes none.
+    pub fn script_host(
+        self: &Arc<Self>,
+        logs: Option<Arc<rurge_script::logs::Logs>>,
+    ) -> Arc<crate::script_host::EngineScriptHost> {
+        Arc::new(crate::script_host::EngineScriptHost::new(
+            Arc::clone(self),
+            logs,
+        ))
     }
 
     pub fn mode(&self) -> Mode {

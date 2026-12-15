@@ -20,6 +20,7 @@ mod quic_adaptive;
 pub mod relay;
 mod reload;
 pub mod runtime;
+pub mod script_host;
 mod scripting;
 mod serve;
 pub mod shared;
