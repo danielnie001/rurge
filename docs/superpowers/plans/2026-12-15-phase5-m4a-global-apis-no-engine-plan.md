@@ -392,6 +392,15 @@
 
 | 行 | 任务 | 内容 | 提交 |
 | --- | --- | --- | --- |
+| 1 | 0 | 开工前核对：`git status --short` 为空，分支 `phase5-m4`，`HEAD` `0921275`，`git log --oneline 63d6411..HEAD` 恰为 `0921275` 与 `fa00aaa` 两个提交，`git diff --stat 63d6411 HEAD -- crates tests Cargo.toml Cargo.lock .github` 为空，D 盘剩 24.01 GiB | 本提交 |
+| 2 | 0 | 基线数：`Cargo.lock` 的 `[[package]]` 521、`unsafe_functions.rs` 的 `LISTED` 23 项、`sockets.rs` 的 `LISTED` 26 行、带本机账户名的文件 26（只以 `git grep -l $env:USERNAME` 计数，账户名与带它的命令未写进任何文件） | 本提交 |
+| 3 | 0 | 基线门禁在动代码之前跑：`gate-task-0-fmt.log` 退出 0、`gate-task-0-clippy.log` 退出 0；`gate-task-0.log` 第一次是 96 个结果行 / 5730 通过 / 8 失败 / 33 忽略，其中 `--test sniff` 以 `STATUS_HEAP_CORRUPTION` 退出（本机已知的注入 DLL 问题）；8 条失败与 `sniff` 单独重跑全绿，全量重跑 `gate-task-0-rerun.log` 为 97 / 5768 / 0 / 33，与基线预期一致 | 本提交 |
+| 4 | 0 | P1 ② 核对 `crates/rurge-config/src/script.rs`：`Script` 第 199 行、`read_script` 第 579 行、`Script` 字面量第 939 行（与计划的 939 一致）、`entry.origin.reach()` 第 900 行；`Reach` 在 `crates/rurge-config/src/reach.rs:12`，`Origin::reach` 在 `crates/rurge-config/src/text/mod.rs:46` | 本提交 |
+| 5 | 0 | P1 ② 核对 `crates/rurge-platform/src/netenv/`：`Snapshot` 在 `mod.rs:79`、`Quick` 在 `mod.rs:114`、`Snapshot::quick` 在 `mod.rs:96`、`quick_on` 在 `mod.rs:185`、`file_snapshot` 在 `mod.rs:213`、`read` 与 `read_quick` 在 `mod.rs:169,178`；三平台 `quick` 在 `linux.rs:35`、`macos.rs:71`、`windows.rs:91`，`pick_primary` 在 `windows.rs:55`；测试字面量 `Snapshot {` 3 处（`mod.rs:301,333,510`）、`Quick {` 1 处（`watch.rs:378`），加上 `cli/network.rs` 的 3 处 `Snapshot {` 共 6 处 `Snapshot` 与 1 处 `Quick`，与 P8 一致 | 本提交 |
+| 6 | 0 | P1 ② 核对 `NetworkFacts {` 共 19 处：生产 1 处 `crates/rurge/src/cli/network.rs:47`；测试 18 处为 `rurge-config/src/config.rs:6793`、`network.rs:85`、`policy.rs:1062`、`rurge-engine/src/stack.rs:597,612`、`rurge-engine/tests/network.rs:16,32`、`outbounds.rs:592`、`pipeline.rs:573`、`rewrite.rs:36`、`subscriptions.rs:170`、`rurge-policy/src/registry.rs:3186,3202,3226,3258,3301`、`rurge-rules/src/engine.rs:1510`、`matcher.rs:799`，与 P8 的 11 个文件一致；`NetworkFacts` 定义在 `crates/rurge-config/src/network.rs:49` | 本提交 |
+| 7 | 0 | P1 ② 核对 `crates/rurge/src/cli/`：`facts_of` 在 `network.rs:46`、`NetworkChange` 在 `network.rs:68`、`follow` 在 `network.rs:262`、`tell` 在 `network.rs:340`；`LoopControl` 在 `run.rs:374`，`control` 在 `run.rs:1982` 建好，`Command::EnhancedMode` 分支在 `run.rs:2217`，主循环退出处 `drop(following_the_network)` 在 `run.rs:2258`，其后的 `enhanced.disable()` 在 `run.rs:2266` | 本提交 |
+| 8 | 0 | P1 ② 核对 `crates/rurge-engine/src/`：`Engine` 在 `engine.rs:178`、`attach_state` 在 `engine.rs:736`、`route_session` 在 `engine.rs:1806`、`dial_route` 在 `engine.rs:1906`、`EngineShared` 在 `shared.rs:173`、`EngineFactory` 在 `outbounds.rs:36`；`EngineShared.network` 是 `Arc<NetworkCell>`（`shared.rs:201`） | 本提交 |
+| 9 | 0 | 任务 2 ～ 5 要建的东西在开工时都不存在：`crates/rurge-script/src/{host,utils,cookies}.rs`、`crates/rurge-script/src/webapi/`、`crates/rurge-engine/src/script_host/` 都没有（`Test-Path` 均为 false）；`rurge-script/src` 现有 `files.rs`、`lib.rs`、`log_capture.rs`、`logs.rs`、`runner.rs`、`schedule.rs`、`store.rs` | 本提交 |
 
 ## 延后事项
 
