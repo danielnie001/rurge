@@ -3317,7 +3317,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "bytes",
  "criterion",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -3332,6 +3334,7 @@ dependencies = [
  "rurge-proto-ssh",
  "rurge-proto-wireguard",
  "rurge-rules",
+ "rurge-script",
  "rurge-tun",
  "rustls",
  "serde",
@@ -3633,13 +3636,18 @@ dependencies = [
 name = "rurge-script"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
+ "flate2",
+ "ring",
  "rurge-config",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

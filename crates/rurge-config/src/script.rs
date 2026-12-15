@@ -10,6 +10,7 @@
 //! `argument` may stay where it is (`CLAUDE.md`, one line how it is cut into
 //! its items).
 
+use crate::Reach;
 use crate::cron::{self, CronSpec};
 use crate::diagnostic::{Diagnostic, Diagnostics, codes};
 use crate::rule::Pattern;
@@ -205,6 +206,9 @@ pub struct Script {
     /// `argument`; `Debug` does not show it.
     pub argument: Option<Secret<String>>,
     pub debug: bool,
+    /// What the text that holds the line may make rurge do on this machine
+    /// (`phase 5 M4 design 5.1`), decided by where the text came from.
+    pub reach: Reach,
     /// The line; a module's line names its module through the span's origin.
     pub span: Span,
 }
@@ -943,6 +947,7 @@ fn read_script(
         timeout,
         argument,
         debug,
+        reach: entry.origin.reach(),
         span: entry.span.clone(),
     })
 }

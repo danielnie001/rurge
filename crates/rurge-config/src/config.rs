@@ -6251,6 +6251,146 @@ copy-url = type=generic, script-path=https://example.com/c.js\n",
         assert_eq!(read.as_ref().expect("a.js").as_str(), "// a test script\n");
     }
 
+    /// A module's stored setting: on, with no argument.
+    fn module_enabled(name: &str) -> crate::module::ModuleInput {
+        let mut input = crate::module::ModuleInput::default();
+        input.settings.insert(
+            name.to_string(),
+            crate::module::ModuleSetting {
+                enabled: true,
+                arguments: Default::default(),
+            },
+        );
+        input
+    }
+
+    /// What a load of `main` with the given modules says each script's text
+    /// may make rurge do on this machine, by the script's name.
+    fn reaches_of(main: &Path, modules: crate::module::ModuleInput) -> Vec<(String, crate::Reach)> {
+        let mut opts = LoadOptions::for_tests();
+        opts.modules = Some(Arc::new(modules));
+        let loaded = load(main, &opts).unwrap();
+        loaded
+            .config
+            .scripts
+            .iter()
+            .map(|s| (s.name.clone(), s.reach))
+            .collect()
+    }
+
+    /// The user's own text, whatever holds the line, may name any local file
+    /// and run any program: the profile, a file it includes, and a local
+    /// module are all `Reach::Anywhere`, whether the script's `script-path` is
+    /// a URL or a local path (the phase 5 / M4a plan's P2 (2)).
+    #[test]
+    fn script_reach_is_anywhere_for_profile_local_include_and_local_module() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("inc.conf"),
+            "[Script]\ninc = type=generic, script-path=https://example.com/inc.js\ninc-local = type=generic, script-path=inc.js\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("m.sgmodule"),
+            "#!name=m\n[Script]\nmod = type=generic, script-path=https://example.com/mod.js\nmod-local = type=generic, script-path=mod.js\n",
+        )
+        .unwrap();
+        let main = dir.path().join("t.conf");
+        std::fs::write(
+            &main,
+            "[Script]\nmain = type=generic, script-path=https://example.com/main.js\nmain-local = type=generic, script-path=main.js\n#!include inc.conf\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let reaches = reaches_of(&main, module_enabled("m"));
+        let reach = |name: &str| {
+            reaches
+                .iter()
+                .find(|(one, _)| one == name)
+                .map(|(_, reach)| *reach)
+        };
+        for name in ["main", "main-local", "inc", "inc-local", "mod", "mod-local"] {
+            assert_eq!(
+                reach(name),
+                Some(crate::Reach::Anywhere),
+                "{name}: {reaches:?}"
+            );
+        }
+    }
+
+    /// The downloaded copy of a managed profile is downloaded text: a URL its
+    /// `[Script]` line names is `Reach::ManagedCopy`, which may not name a
+    /// local file or a program of this machine (the phase 5 / M4a plan's P2
+    /// (2)).
+    #[test]
+    fn script_reach_is_managed_copy_for_managed_profile_remote_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = format!(
+            "{}\n[Script]\ncopy-url = type=generic, script-path=https://example.com/c.js\ncopy-local = type=generic, script-path=c.js\n[Rule]\nDOMAIN,copy.example,DIRECT\nFINAL,DIRECT\n",
+            managed_line(MANAGED, 3600, false)
+        );
+        let l = load_copy(dir.path(), &copy);
+        let reaches: Vec<(&str, crate::Reach)> = l
+            .config
+            .scripts
+            .iter()
+            .map(|s| (s.name.as_str(), s.reach))
+            .collect();
+        // the local line is dropped for its own reason, the URL one stays
+        assert_eq!(
+            reaches,
+            [("copy-url", crate::Reach::ManagedCopy)],
+            "{:#?}",
+            l.config.scripts
+        );
+    }
+
+    /// A downloaded file is downloaded text: a URL its `[Script]` line names
+    /// is `Reach::Nowhere`, both in a remote `#!include` and in an installed
+    /// module (the phase 5 / M4a plan's P2 (2)).
+    #[test]
+    fn script_reach_is_nowhere_for_remote_include_and_installed_module() {
+        let link = "https://example.com/scripts.conf";
+        let remote = "[Script]\ninc-url = type=generic, script-path=https://example.com/i.js\n";
+        let fake = Arc::new(Fake::new().text(link, remote));
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let file = installed.join("i.sgmodule");
+        std::fs::write(
+            &file,
+            "#!name=i\n[Script]\ninst-url = type=generic, script-path=https://example.com/i.js\n",
+        )
+        .unwrap();
+        let mut modules = module_enabled("i");
+        modules.installed.push(crate::module::InstalledModule {
+            file,
+            fallback_name: "i".to_string(),
+        });
+        let main = dir.path().join("t.conf");
+        std::fs::write(
+            &main,
+            format!("[Script]\n#!include {link}\n[Rule]\nFINAL,DIRECT\n"),
+        )
+        .unwrap();
+        let mut opts = LoadOptions::for_tests();
+        opts.remote = Some(fake);
+        opts.modules = Some(Arc::new(modules));
+        let l = load(&main, &opts).unwrap();
+        let reaches: Vec<(&str, crate::Reach)> = l
+            .config
+            .scripts
+            .iter()
+            .map(|s| (s.name.as_str(), s.reach))
+            .collect();
+        for name in ["inc-url", "inst-url"] {
+            let reach = reaches
+                .iter()
+                .find(|(one, _)| *one == name)
+                .map(|(_, reach)| *reach);
+            assert_eq!(reach, Some(crate::Reach::Nowhere), "{name}: {reaches:?}");
+        }
+    }
+
     /// A downloaded text cannot name a local file as a set: a `[Rule]` line
     /// that does is ignored whole, at any depth of a logical rule (a set that
     /// matched nothing would make a `NOT` match everything), and the lines
