@@ -186,6 +186,7 @@ impl CookieJar {
                 Some(index) => {
                     let cookie = &mut bucket.cookies[index];
                     cookie.value = spec.value;
+                    cookie.host_only = spec.host_only;
                     cookie.secure = spec.secure;
                     cookie.expires = spec.expires;
                     cookie.accessed = stamp;
@@ -437,7 +438,10 @@ fn read_max_age(value: &str) -> Option<i64> {
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let magnitude: i64 = digits.parse().ok()?;
+    // More digits than an `i64` holds stay at its largest: a `Max-Age` past
+    // the clock is still a `Max-Age`, capped where it is stored and never
+    // silently taken for a session cookie (design 7.5).
+    let magnitude = digits.parse::<i64>().unwrap_or(i64::MAX);
     Some(if negative { -magnitude } else { magnitude })
 }
 
@@ -475,8 +479,10 @@ fn sends(cookie: &Cookie, host: &str, path: &str, secure: bool) -> bool {
     } else {
         host == cookie.domain || host.ends_with(&format!(".{}", cookie.domain))
     };
-    let path_fits =
-        path == cookie.path || cookie.path == "/" || path.starts_with(&format!("{}/", cookie.path));
+    let path_fits = path == cookie.path
+        || (path.starts_with(&cookie.path)
+            && (cookie.path.ends_with('/')
+                || path.as_bytes().get(cookie.path.len()) == Some(&b'/')));
     domain_fits && path_fits && (!cookie.secure || secure)
 }
 
@@ -535,6 +541,22 @@ mod tests {
         assert_eq!(
             jar.header_for("s", &host, at(T0)).as_deref(),
             Some("a=1; b=2")
+        );
+        // The same name, path and domain stored first without `Domain=` is
+        // host-only; a later `Domain=example.com` line replaces it and the
+        // subdomain then hears of it (design 7.5).
+        let bare = url("https://example.com/a");
+        jar.store_from_headers("s", &bare, &[b"a=1"], at(T0 + 1));
+        assert_eq!(
+            jar.header_for("s", &url("https://sub.example.com/a"), at(T0 + 1))
+                .as_deref(),
+            Some("b=2")
+        );
+        jar.store_from_headers("s", &bare, &[b"a=2; Domain=example.com"], at(T0 + 1));
+        assert_eq!(
+            jar.header_for("s", &url("https://sub.example.com/a"), at(T0 + 1))
+                .as_deref(),
+            Some("b=2; a=2")
         );
     }
 
@@ -607,6 +629,23 @@ mod tests {
                 .as_deref(),
             Some("root=2")
         );
+        // A `Path=` that ends with a slash matches a path below it: `/app/`
+        // takes `/app/page`, not `/app` or `/apple` (RFC 6265 5.1.4). The
+        // `Path=/` cookie is the only one left on those two.
+        let app = url("https://example.com/app/index.html");
+        jar.store_from_headers("s", &app, &[b"app=3; Path=/app/"], at(T0));
+        assert_eq!(
+            jar.header_for("s", &url("https://example.com/app/page"), at(T0))
+                .as_deref(),
+            Some("app=3; root=2")
+        );
+        for target in ["https://example.com/app", "https://example.com/apple"] {
+            assert_eq!(
+                jar.header_for("s", &url(target), at(T0)).as_deref(),
+                Some("root=2"),
+                "{target}"
+            );
+        }
     }
 
     #[test]
@@ -642,6 +681,33 @@ mod tests {
         jar.store_from_headers("s", &host, &[b"m=3"], at(T0));
         jar.store_from_headers("s", &host, &[b"m=4; Max-Age=-5"], at(T0));
         assert_eq!(jar.len_for("s"), 0);
+        // A `Max-Age` too large for the clock is capped at ten years, not
+        // dropped to a session cookie (design 7.5).
+        jar.store_from_headers(
+            "s",
+            &host,
+            &[b"big=1; Max-Age=999999999999999999999"],
+            at(T0),
+        );
+        // A negative one too large for the clock still deletes.
+        jar.store_from_headers("s", &host, &[b"n=1"], at(T0));
+        assert_eq!(
+            jar.header_for("s", &host, at(T0)).as_deref(),
+            Some("big=1; n=1")
+        );
+        jar.store_from_headers(
+            "s",
+            &host,
+            &[b"n=2; Max-Age=-999999999999999999999"],
+            at(T0),
+        );
+        assert_eq!(jar.header_for("s", &host, at(T0)).as_deref(), Some("big=1"));
+        assert_eq!(
+            jar.header_for("s", &host, at(T0 + MAX_AGE_CAP - 1))
+                .as_deref(),
+            Some("big=1")
+        );
+        assert_eq!(jar.header_for("s", &host, at(T0 + MAX_AGE_CAP + 1)), None);
     }
 
     #[test]
