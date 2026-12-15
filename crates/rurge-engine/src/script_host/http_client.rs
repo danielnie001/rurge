@@ -153,7 +153,7 @@ async fn run(
                             && !name.eq_ignore_ascii_case("cookie")
                             && !name.eq_ignore_ascii_case("host")
                     });
-                } else if !user.is_empty() {
+                } else if !user.is_empty() || password.is_some() {
                     // same origin: the URL's own credentials go on to the next
                     // hop, as `rurge_net`'s downloader keeps them
                     let _ = next.set_username(&user);
@@ -243,26 +243,33 @@ async fn dial(
         let ctx = SelectCtx {
             host: Some(dst.to_string()),
         };
-        let resolution =
-            match crate::auto::resolve_ready(&registry, &PolicyRef::parse(name), &ctx).await {
-                Ok(resolution) => resolution,
-                Err(chain) => {
-                    handle.set_policy_chain(chain);
-                    handle.finish(SessionOutcome::Failed(
-                        crate::auto::EVALUATION_FAILED.to_string(),
-                    ));
-                    return Err(HttpError::Policy("unknown policy".to_string()));
-                }
-            };
+        // a group that waits for its first round, or a name a resolver is slow
+        // with, is still bound by the request's deadline and its stop signal
+        let resolution = within(
+            deadline,
+            handle,
+            crate::auto::resolve_ready(&registry, &PolicyRef::parse(name), &ctx),
+        )
+        .await?
+        .map_err(|chain| {
+            handle.set_policy_chain(chain);
+            handle.finish(SessionOutcome::Failed(
+                crate::auto::EVALUATION_FAILED.to_string(),
+            ));
+            HttpError::Policy(crate::auto::EVALUATION_FAILED.to_string())
+        })?;
         handle.set_policy_chain(resolution.chain.clone());
         if let Some(note) = &resolution.note {
             handle.set_error(note.to_string());
         }
         resolved_way(&rt, &registry, dst, port, resolution, forwardable)
     } else {
-        match engine
-            .route_session(&rt, &registry, handle, forwardable)
-            .await
+        match within(
+            deadline,
+            handle,
+            engine.route_session(&rt, &registry, handle, forwardable),
+        )
+        .await?
         {
             Ok(way) => way,
             Err(refused) => return Err(finish_refused(handle, refused)),
@@ -273,10 +280,13 @@ async fn dial(
         handle.finish(SessionOutcome::Failed("the request timed out".to_string()));
         return Err(HttpError::Timeout);
     }
-    engine
-        .dial_route_with_timeout(handle, way, remaining)
-        .await
-        .map_err(|refused| finish_refused(handle, refused))
+    within(
+        deadline,
+        handle,
+        engine.dial_route_with_timeout(handle, way, remaining),
+    )
+    .await?
+    .map_err(|refused| finish_refused(handle, refused))
 }
 
 /// A plan of one attempt: the out-written policy (or the one a name resolved
@@ -604,7 +614,6 @@ async fn hop_once(
     handle.add_request_body(built.body_len as u64);
     let (status, answer_headers, trailers, answer_body) =
         exchange(&mut sender, built, handle, deadline, body_limit, method).await?;
-    handle.set_status(status);
     // the cookies of this hop are kept before the next one is decided, so a
     // redirect leaves with them (design 7.6)
     if request.auto_cookie {
@@ -627,8 +636,12 @@ async fn hop_once(
             .find(|(name, _)| name == "location")
             .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
     {
-        let next = url.join(&location).map_err(|_| HttpError::InvalidUrl)?;
+        let next = url.join(&location).map_err(|_| {
+            handle.finish(SessionOutcome::Failed("invalid redirect URL".to_string()));
+            HttpError::InvalidUrl
+        })?;
         if !matches!(next.scheme(), "http" | "https") || next.host().is_none() {
+            handle.finish(SessionOutcome::Failed("invalid redirect URL".to_string()));
             return Err(HttpError::InvalidUrl);
         }
         if hop == HTTP_MAX_REDIRECTS {
@@ -671,8 +684,15 @@ async fn within<F: std::future::Future>(
     }
     tokio::select! {
         done = step => Ok(done),
-        _ = tokio::time::sleep_until(deadline) => Err(HttpError::Timeout),
-        _ = handle.token().cancelled() => Err(HttpError::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => {
+            // the record says what ran out of time, not that it was dropped
+            handle.finish(SessionOutcome::Failed("the request timed out".to_string()));
+            Err(HttpError::Timeout)
+        }
+        _ = handle.token().cancelled() => {
+            handle.finish(SessionOutcome::Failed("cancelled".to_string()));
+            Err(HttpError::Cancelled)
+        }
     }
 }
 
@@ -778,13 +798,22 @@ fn build_request(
         if HOP_BY_HOP.iter().any(|hop| name.eq_ignore_ascii_case(hop)) {
             continue;
         }
+        // the caller's own `Cookie` fields are read by the merge below, so
+        // exactly one field goes out (design 7.5)
+        if jar_cookie.is_some() && name.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
         // HTTP/2 takes `te: trailers` and nothing else of it; it carries no
         // `Host` (`phase 4 M2 design 10.3`)
         if h2 {
             if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("content-length") {
                 continue;
             }
-            if name.eq_ignore_ascii_case("te") && !asks_for_trailers(value) {
+            // RFC 9113 §8.2.2: `te` may be exactly `trailers`
+            if name.eq_ignore_ascii_case("te") {
+                if asks_for_trailers(value) {
+                    head.append(http::header::TE, HeaderValue::from_static("trailers"));
+                }
                 continue;
             }
         }
@@ -817,35 +846,36 @@ fn build_request(
     {
         head.append(http::header::AUTHORIZATION, value);
     }
-    // the cookie jar, before whatever the caller wrote of its own (design 7.5)
+    // the cookies of the jar, ahead of the caller's own — which the loop
+    // above left out, so that one field goes out and none twice (design 7.5)
     if let Some(jar) = jar_cookie {
-        let kept = match explicit_cookie(headers) {
-            Some(manual) => {
-                let named: Vec<&str> = manual
+        let manual = explicit_cookie(headers);
+        let named: Vec<&str> = manual
+            .as_deref()
+            .map(|manual| {
+                manual
                     .split(';')
                     .filter_map(|pair| pair.split('=').next())
                     .map(str::trim)
-                    .collect();
-                let from_jar: Vec<&str> = jar
-                    .split(';')
-                    .filter(|pair| {
-                        let name = pair.split('=').next().unwrap_or_default().trim();
-                        !named.contains(&name)
-                    })
-                    .collect();
-                if from_jar.is_empty() {
-                    Some(manual.to_string())
-                } else {
-                    let mut joined = from_jar.join("; ");
-                    joined.push_str("; ");
-                    joined.push_str(manual);
-                    Some(joined)
-                }
+                    .collect()
+            })
+            .unwrap_or_default();
+        let from_jar: Vec<&str> = jar
+            .split(';')
+            .filter(|pair| {
+                let name = pair.split('=').next().unwrap_or_default().trim();
+                !named.contains(&name)
+            })
+            .collect();
+        let mut joined = from_jar.join("; ");
+        if let Some(manual) = &manual {
+            if !joined.is_empty() {
+                joined.push_str("; ");
             }
-            None => Some(jar.to_string()),
-        };
-        if let Some(value) = kept
-            && let Ok(value) = HeaderValue::from_str(&value)
+            joined.push_str(manual);
+        }
+        if !joined.is_empty()
+            && let Ok(value) = HeaderValue::from_str(&joined)
         {
             head.append(http::header::COOKIE, value);
         }
@@ -868,14 +898,20 @@ fn build_request(
     })
 }
 
-fn explicit_cookie(headers: &[(String, Vec<u8>)]) -> Option<&str> {
-    headers.iter().find_map(|(name, value)| {
-        if name.eq_ignore_ascii_case("cookie") {
-            std::str::from_utf8(value).ok()
-        } else {
-            None
-        }
-    })
+/// Every `Cookie` field the caller wrote, joined the way one field spells
+/// several pairs (design 7.5).
+fn explicit_cookie(headers: &[(String, Vec<u8>)]) -> Option<String> {
+    let fields: Vec<&str> = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            if name.eq_ignore_ascii_case("cookie") {
+                std::str::from_utf8(value).ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    (!fields.is_empty()).then(|| fields.join("; "))
 }
 
 /// Whether a `TE` field asks for trailers, in any case (RFC 9110 §10.1.4).
@@ -911,6 +947,9 @@ async fn exchange(
             handle.finish(SessionOutcome::Failed("the request failed".to_string()));
         })?;
     let status = response.status().as_u16();
+    // the status is known before the body is read: a body cut short leaves it
+    // in the record (design 7.7)
+    handle.set_status(status);
     let mut headers = Vec::new();
     for (name, value) in response.headers() {
         headers.push((name.as_str().to_string(), value.as_bytes().to_vec()));
@@ -923,9 +962,7 @@ async fn exchange(
     if bodyless {
         return Ok((status, headers, trailers, body));
     }
-    if let Some(size) = incoming.size_hint().exact()
-        && size > body_limit as u64
-    {
+    if incoming.size_hint().lower() > body_limit as u64 {
         handle.finish(SessionOutcome::Failed(
             "the answer's body is too large".to_string(),
         ));
@@ -1812,6 +1849,34 @@ mod tests {
         .await
         .expect("an answer");
         assert_eq!(answer.body, b"k=v");
+
+        // a jar entry the caller does not override goes first, and the whole
+        // thing is one `Cookie` field — the caller's own header is not sent a
+        // second time (design 7.5)
+        let merge = caller("merge", Reach::Anywhere);
+        let seed = url::Url::parse(&format!("{base}/check")).unwrap();
+        engine.shared().script_cookies.store_from_headers_now(
+            "merge",
+            &seed,
+            &[b"a=1; Path=/", b"b=2; Path=/"],
+        );
+        let mut request = get(format!("{base}/check"));
+        request.headers = Some(vec![("cookie".to_string(), b"b=override; c=3".to_vec())]);
+        execute(&engine, &merge, &run, request, HTTP_BODY_MAX)
+            .await
+            .expect("an answer");
+        let seen = origin.seen.lock().unwrap().last().unwrap().clone();
+        let cookies: Vec<&str> = seen
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            cookies,
+            ["a=1; b=override; c=3"],
+            "exactly one merged field"
+        );
     }
 
     /// A run's budget is spent, not queued: the request over the limit fails
@@ -1922,6 +1987,9 @@ mod tests {
             assert_eq!(error, HttpError::ResponseBodyTooLarge);
             let record = &engine.request_log().recent(1)[0];
             assert_eq!(record.status, RecordStatus::Failed);
+            // the answer began: its status is in the record even though its
+            // body was cut short (design 7.7)
+            assert_eq!(record.status_code, Some(200));
         }
 
         // a body under the cap goes through, and what it weighs is counted
@@ -1962,6 +2030,8 @@ mod tests {
         assert_eq!(run.available(), 1, "the permit is back");
         let record = &engine.request_log().recent(1)[0];
         assert_eq!(record.status, RecordStatus::Failed);
+        // what ran out of time says so, not that it was cancelled
+        assert_eq!(record.error.as_deref(), Some("the request timed out"));
     }
 
     /// Dropping the future cancels the request: the permit comes back at
