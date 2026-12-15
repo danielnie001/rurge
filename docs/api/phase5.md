@@ -1,8 +1,8 @@
 # rurge HTTP API（阶段 5）
 
-阶段 5 / M1（模块）、M2a（脚本里不要引擎的部分）与 M3a（不要引擎的挂接）的 API 参考；M2a 与 M3a 的设计、计划与它们新增和变了的写在后面「M2a」「M3a」两节，这一段与下一段说的是 M1。M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
+阶段 5 / M1（模块）、M2a（脚本里不要引擎的部分）、M3a（不要引擎的挂接）与 M4a（其余的全局 API，不要引擎的部分）的 API 参考；M2a、M3a 与 M4a 的设计、计划与它们新增和变了的写在后面「M2a」「M3a」「M4a」三节，这一段与下一段说的是 M1。M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
 
-**这一份写的是本地提交的行为：M1、M2a 与 M3a 的提交都在本地，CI 没有见过。** 下面每一处行为都只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI），没有手工验收。`modules/` 与 `modules.json` 在 Unix 上的权限（`0o700` 与 `0o600`）本机编译不到，CI 也还没有编译过；M2a 的 `scripts/store/` 与 `scripts/logs/` 同样。
+**这一份写的是本地提交的行为：M1、M2a、M3a 与 M4a 的提交都在本地，CI 没有见过。** 下面每一处行为都只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI），没有手工验收。`modules/` 与 `modules.json` 在 Unix 上的权限（`0o700` 与 `0o600`）本机编译不到，CI 也还没有编译过；M2a 的 `scripts/store/` 与 `scripts/logs/` 同样。
 
 ## M1 模块
 
@@ -596,3 +596,88 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 - HTTP/2 的客户端自己带 `host` 头时，套用请求脚本的头只拿掉 rurge 为脚本加的那一行——这一处只改了代码，测试里造不出这样的请求，没有用例守着（计划记录第 27、28 行）。
 - 解析器的两处在途合并在两个查找恰好同时到达时可能各跑一次（计划延后第 3 行，M3b）。
 - 没有手工验收（M3a 没有看得见的运行行为）；**M3a 的提交都在本地，CI 没有见过**，上面每一条只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI）。
+
+## M4a 其余的全局 API（不要引擎的部分）
+
+设计是 `docs/superpowers/specs/2026-12-15-phase5-m4-global-apis-design.md`，计划是 `docs/superpowers/plans/2026-12-15-phase5-m4a-global-apis-no-engine-plan.md`。M4a 做的是 `$network`、`$utils`、`$surge`、`$notification`、`$httpClient` 与 WebAPI 子集里用不到 JavaScript 引擎的那一半：平台层补全 IPv6 与 DNS 快照并支持隐私地址静默刷新；`rurge-script` 新增 `ScriptHost` trait、流式 `ungzip`、内存 Cookie 罐与 WebAPI 纯 Rust 核心；`rurge-engine` 实现 `Engine::attach_control` 与 `EngineScriptHost`。依赖只从锁文件已有包接线（`rurge-script` 加 `flate2`、`base64`、`url`、`ring`、`serde_json`，`rurge-engine` 加 `rurge-script`、`hyper`、`hyper-util`、`http-body-util`、`http`、`bytes`、`tokio-rustls`），`Cargo.lock` 仍是 521 个包，零新增 `unsafe`（23 项）与零新增直接建套接字（26 项）。
+
+**M4a 做完时还没有任何脚本会运行**：没有 JavaScript 引擎（M2b 等项目所有者回答总设计 Q1），也没有 JS 全局绑定（M4b 在 M2b 之后）。下面写的是纯 Rust 宿主与引擎里已经落地、由 Rust 单元与端到端用例测过的行为；在生产运行里真正看得见的变化只有两处：网络快照开始携带 `v4`、`v6` 与 `dns`（含 IPv6 隐私地址低 64 位轮换时的静默刷新），以及 `rurge run` 在启动建好 `Control` 后立刻向引擎挂入弱引用并在退出主循环时立即关闭命令接收端。
+
+### `$network`、三平台 IPv6 与文件后端
+
+- **快照与事实**：`rurge_platform::netenv::Snapshot` 新增 `v4: Option<V4>`、`v6: Option<V6>`（`#[serde(default)]`）；`rurge_config::NetworkFacts` 新增 `v4: Option<Ipv4Facts>`、`v6: Option<Ipv6Facts>`、`dns: Vec<String>`。`EngineScriptHost::network()` 把它们映射到 `NetworkView`（`wifi`、`v4`、`v6`、`dns`；无 `cellular-data`），缺失字段为空对象或空数组。
+- **主地址选择**：`pick_primary_v4_addr` 跳过回环、未指定与 APIPA `169.254.0.0/16`；`pick_primary_v6_addr` 严格优先 `2000::/3` 全局单播，其次 ULA（`fc00::/7`），跳过 `64:ff9b::/96`（NAT64）且绝不返回链路本地地址（`fe80::/10`）。
+- **隐私地址防误触发**：`Quick` 保留完整 128 位 IPv6 地址，使有线与 Wi-Fi 上隐私地址轮换都能唤醒 `follow`；`Snapshot::same_network` 对 IPv6 地址掩码比 `/64`。仅低 64 位变化时 `follow` 经同一通道发 `NetworkChange { silent: true }`（不打 INFO，仅记 DEBUG `ipv6_privacy_refresh = true`），主循环只调 `Engine::refresh_network_facts` 更新 `NetworkCell`，不清空 DNS 缓存、不触发策略组重测与 WireGuard 重建；`/64` 前缀、网卡或 IPv4 变化时照旧走 `Engine::network_changed`。
+- **文件后端（`RURGE_NETWORK_BACKEND=file:<路径>`）**：JSON 可显式写 `v4`、`v6`、`dns`；旧格式 JSON 省略 `"v4"` 键且 `primary` 含 IPv4 网关时，由 `file_snapshot` 自动派生 `v4`（排除 APIPA）；`cli::network::facts_of` 做纯字段映射，真实纯 IPv6 网络（`v4: None`）绝不伪造 `v4`。
+- **未在真机验证**：Windows、Linux、macOS 三个平台的 IPv6 读取器只对着 `FakeHost` 测过；`ipconfig` / `if-addrs` 不区分临时隐私地址与弃用地址，点对点无数值网关的 IPv6 默认路由得 `None`。
+
+### `$utils`
+
+- `geoip(ip)` / `ipasn(ip)` / `ipaso(ip)`：仅在输入可解析为 `IpAddr` 时查询内存中的 `GeoDb`（不查 DNS，先 `to_canonical()` 再调 `GeoDb::describe`），非法字符串、域名或未载库时静默返回 `None`，不写告警日志。
+- `ungzip(bytes)`：`rurge_script::utils::ungzip` 使用流式 `flate2::read::MultiGzDecoder` 配合 `take(limit + 1)`，支持多成员 gzip，解压上限 **128 MiB**（`UNGZIP_MAX`），超限或坏数据返回 `None`。
+
+### `$surge` 与 `Engine::attach_control`
+
+九个方法全部落在 `EngineScriptHost`：
+
+- `selectGroupDetails()` / `setSelectGroupPolicy(group, policy)`：严格只看 `GroupKind::Select` 组（不覆盖自动测试组、不认空串）；空 `select` 组在 `decisions` 中省略该键；切换后持久化到 `state.json`。
+- `retestGroup(group)`：严格只对自动测试组（`UrlTest` / `Fallback` / `LoadBalance` / `Smart`）触发一轮测试，返回 `availablePolicyNames`；未知组或非自动组返回错误。
+- `setOutboundMode(mode)`：只认精确小写 `"direct"`、`"global-proxy"`、`"rule"`（HTTP API 的 `POST /v1/outbound` 用 `"proxy"`，两处不同名）；未配置全局策略时 `"global-proxy"` 返回 `false`。
+- `setHTTPCaptureEnabled(bool)` / `setRewriteEnabled(bool)`：切换对应开关并持久化。
+- `setEnhancedModeEnabled(bool)`：先检查脚本的 `Script.reach`（载入时由 `entry.origin.reach()` 记入 `rurge_config::Script`）——只有用户本机来源（`Reach::Anywhere`）允许调用，经 `Engine::attach_control(Weak<dyn Control>)` 升级弱引用后发给主循环切换增强模式；托管配置副本与下载文本（`Reach::ManagedCopy` / `Reach::Nowhere`）记 WARN L1 并返回 `false`，不触达 `Control`。`rurge run` 退出主循环时立即 `drop(cmd_rx)`，处理 `Command::EnhancedMode` 前先检 `reply.is_closed()`，避免停机死锁或取消后误切。
+- `setCellularModeEnabled(bool)`：恒返回 `false`。
+- `logbook(text)`：按 UTF-8 字符边界截断至 **512 KiB**（`RECORD_MAX`，超出接 ` [truncated]`），以 INFO 写 L2（在阶段 6 接上持久化 Logbook 前走日志输出）。
+
+### `$notification` 与 FR-SCR-10 防环
+
+- `caller.is_notification_event` 为真时立刻返回 `NotifyError::ForbiddenInNotificationEvent`（原文 M6，M4b 转为 JS 异常），不写日志、不递增 ID、不触发 `NotificationSink`（FR-SCR-10）。
+- 载荷总大小上限 **4 MiB**（`NOTIFY_MAX_BYTES`，含 `title` / `subtitle` / `body` 与序列化后的 `script_options`），超出返回 `NotifyError::TooLarge`。
+- 成功时分配进程内单调递增的 `identifier`（`rurge-script-1`、`rurge-script-2`……），写入脚本日志文件，记 rurge INFO L3（只带脱敏脚本名与 `identifier`，绝不含正文与选项）与 DEBUG（只带 `title` / `subtitle` / `body`，不含 `script_options`），并同步派发给 `EngineShared.notifications` 上注册的 `NotificationSink`（供 M4b 触发 `notification` 事件脚本与阶段 6 桌面原生通知）。`Notification` 与 `NotificationEvent` 均手写 `Debug` 藏起内容与选项，且 `NotificationEvent::Debug` 对非合法名字的 `source_script` 经 `safe_name` 脱敏。
+
+### `$httpClient`、安全门、Cookie 罐与请求记录
+
+- **方法与限制**：支持 `GET` / `POST` / `PUT` / `DELETE` / `HEAD` / `OPTIONS` / `PATCH` 七种方法；每次脚本运行最多 **64** 个并发请求（`HTTP_MAX_CONCURRENT`，照 2026-12-15 手册 Mac 6.12.0+ 从 20 更新为 64；预算 `HttpRunBudget` 的许可活在 future 栈帧上，完成或被 drop 即释放）；请求与应答正文各上限 **256 MiB**（`HTTP_BODY_MAX`，按帧流式截停）；超时缺省 **5 秒**（`HTTP_DEFAULT_TIMEOUT`）、上限 **300 秒**（`HTTP_MAX_TIMEOUT`）；重定向最多 **10 跳**（`HTTP_MAX_REDIRECTS`）。
+- **协议与头**：经 `origin_client_config` 与缓存的 `union_root_store()`（优先 `shared.roots`）建立 HTTPS，`insecure = true` 跳过证书校验；ALPN 同时宣告 `h2` 与 `http/1.1`；支持 chunked HTTP/1.1 与 HTTP/2 应答 `trailers`（无 trailer 时为 `None`）；显式 `headers` 覆盖默认头，`HttpBody::Json` 自动补 `Content-Type: application/json`，非法头名/值立刻报 `InvalidHeader`；剥逐跳与帧头由 `hyper` 定帧，同时保留 `TE: trailers`（HTTP/2 规范化为精确 `"trailers"`）；显式 `Host` 在 HTTP/2 映射到 `:authority`，跨源重定向时连同 `Authorization`、`Proxy-Authorization`、`Cookie` 一并剥离；URL 里的 `user:pass@` 经 `take_basic_authorization` 转为 Basic 认证且跨源不带出。
+- **三种路由与安全门**：优先级为 `policy-descriptor` > `policy` > 规则匹配，三条共享 `is_suspended()`（`strict` 托管配置到期暂停时返 `HttpError::Suspended`）与 `use-local-host-item-for-proxy`；整次执行包在 `IN_SCRIPT_HTTP` task-local 作用域内（`in_script_http()` 供 M3b 防止脚本内 HTTP 递归触发 `SCRIPT` / `script:`）；全路径走 `Engine` 既有拨号（`dial_route_with_timeout` 受全阶段 deadline 与取消令牌约束），不经 `rurge-http` 代理流水线。`policy-descriptor` 设三道门：
+  1. 禁止 `external`（M1）；
+  2. 禁止 `wireguard`（M2）；
+  3. 非 `Reach::Anywhere`（下载文本脚本）禁止参数含 `client-cert`、`private-key`、`section-name`、`underlying-proxy`（M3）；本地脚本经 `PolicyRegistry` 解析 `underlying-proxy`（含订阅导入策略）；
+  4. 其余解析与构建失败一律归入固定消息 M4，绝不复述描述符原文；一次性出站的 `spec.name` 恒为 `"policy-descriptor"`。
+- **内存 Cookie 罐**（`rurge_script::cookies::CookieJar`）：按脚本名分桶的 RFC 6265 子集，随 `EngineShared.script_cookies` 跨重载保留、重启清空、不落盘不进日志。限单条 `name + value` 4096 字节、单域 50 条、单脚本 1000 条、全进程 256 桶；拒绝单标签域、跨站域、IP 主机不等域与空 `Domain=` 属性；`Max-Age` 优先于 `Expires` 且超大值饱和不溢出；`auto_cookie = true` 时每跳发送前合并罐内与手动 `Cookie` 头并去重（不发重复 `Cookie` 头），收到应答先存 `Set-Cookie` 再跟随重定向。
+- **请求记录**：每一跳在 `Engine` 里建独立 `SessionHandle`（`ListenerKind::Internal`，因此出现在 `GET /v1/requests/recent` 与 `/active`，不进内存抓包 `CaptureStore`）：`method`、`url`（已剥 `user:pass@`，保留路径与查询，同代理记录）、`statusCode`（读体前写入）、`requestBodyBytes`、`responseBodyBytes`、`remoteAddr`（经 `handle.trail().follow`）均填写；`rule` 在显式 `policy` 时为 `"script policy"`，在 `policy-descriptor` 时为 `"script policy-descriptor"`（`policy` 列只写 `["policy-descriptor"]`）；`notes` 写 N1，重定向第 2 跳起加 N2；超时、无效重定向与 drop 取消分别把记录结为 `"the request timed out"`、`"invalid redirect URL"` 与 `"cancelled"`，drop 取消同时中止连接驱动任务。
+
+### WebAPI 纯 Rust 核心
+
+位于 `crates/rurge-script/src/webapi/`（P1），M4b 将它们绑进 JS 全局：
+
+- `atob` / `btoa`（`base64.rs`）：`atob` 照 WHATWG forgiving-base64 剥 ASCII 空白并处理缺省填充；`btoa_str` 逐字符检查 `<= U+00FF`。
+- `TextEncoder` / `TextDecoder`（`encoding.rs`）：只认 6 个 UTF-8 标签别名（不区分大小写、去首尾空白），支持 `fatal` 与 `ignore_bom`（缺省剥 UTF-8 BOM）。
+- `ParsedUrl` / `UrlSearchParams`（`url.rs`）：包装 `url::Url`，`ParsedUrl` 手写 `Debug` 仅显 `origin`；`UrlSearchParams::sort` 按 UTF-16 码元序稳定排序。
+- `crypto`（`crypto.rs`）：基于 `ring`——`get_random_values`（上限 **65536** 字节，`RANDOM_MAX_BYTES`）、SHA-1 / SHA-256 / SHA-384 / SHA-512 摘要、HMAC 签验、AES-128 / AES-256-GCM 加解密；192 位密钥、非 12 字节 IV、非 128 位认证标签返回 `WebApiError::NotSupported`（已登记）。
+- `fetch`（`fetch.rs`）：复用 `ScriptHost::http_request`，默认 `auto_cookie = false`、`redirect = Follow`（支持 `Follow` / `Manual` / `Error`）；`FetchResponse` 提供 `status`、`ok`、大小写无关 `headers`、`bytes()`、`text()`、`json()`（非 JSON 正文返 `WebApiError::Type("invalid JSON body")`）。
+
+### 原文（错误、日志与请求备注）
+
+脚本名写入日志与备注前一律经 `safe_name` 过滤：非空且满足 `rurge_config::policy::is_name` 才写原名，否则写成 `<script>`（日志）或 `script`（备注）。
+
+| 号 | 位置 | 文字 |
+| -- | ---- | ---- |
+| M1 | `policy-descriptor` 含 `external` | `external policies are not allowed in policy-descriptor` |
+| M2 | `policy-descriptor` 含 `wireguard` | `wireguard policies are not allowed in policy-descriptor` |
+| M3 | 下载脚本的 `policy-descriptor` 引用 Profile | `downloaded scripts may not reference profile policies or keystore items in policy-descriptor` |
+| M4 | `policy-descriptor` 其余解析 / 构建失败 | `invalid policy-descriptor` |
+| M5 | `policy` 不存在 | `unknown policy` |
+| M6 | FR-SCR-10 禁止在通知事件里发通知 | `calling $notification.post inside a notification event script is not allowed` |
+| L1 | 下载脚本调 `setEnhancedModeEnabled`（WARN） | `script is not allowed to toggle enhanced mode`（字段 `script = <safe_name>`） |
+| L2 | `$surge.logbook`（INFO） | `script logbook`（字段 `script = <safe_name>` 与截断后的 `message`） |
+| L3 | `$notification.post`（INFO） | `script posted a notification`（字段 `script = <safe_name>`、`identifier = rurge-script-<n>`） |
+| N1 | 请求记录备注（合法脚本名） | `script: <name>`（非合法名字写 `script`） |
+| N2 | 重定向第 2 跳起备注 | `redirect` |
+
+### 没有覆盖的
+
+- **还没有任何脚本会运行**：M4a 只有纯 Rust 宿主、引擎后端与 WebAPI 核心，没有 JS 全局绑定（M4b，在 M2b 之后；M2b 等项目所有者回答总设计 Q1）。
+- **三平台 IPv6 读取没有在真机上跑过**：只对着 `FakeHost` 测过；`ipconfig` / `if-addrs` 无法区分临时隐私地址与弃用地址，点对点无数值网关的 IPv6 默认路由得 `None`。
+- **`$notification.post` 的桌面弹窗与 `$surge.logbook` 的持久化**：均在阶段 6；M4a 里 `$notification.post` 写脚本日志、分级引擎日志并交 `NotificationSink`，`$surge.logbook` 写 INFO 日志。
+- **`$httpClient` 请求不进 `CaptureStore`**：进 `GET /v1/requests/recent` 与 `/active`，是否另存进内存抓包留给项目所有者。
+- **没有手工验收**（真机网络与真实脚本的条目在 M4b 收尾时加进 `docs/acceptance/phase5-manual.md`）；**M4a 的提交都在本地，CI 没有见过**，上面每一条只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI）。
