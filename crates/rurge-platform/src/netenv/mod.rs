@@ -24,7 +24,7 @@ use crate::dns::without_rurge_space;
 use host::{Host, RealHost};
 use macos::PortCache;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 pub use watch::hints;
@@ -68,6 +68,29 @@ pub struct Wifi {
     pub bssid: Option<String>,
 }
 
+/// The IPv4 side of the network: the interface the IPv4 default route leaves
+/// by, its address there and its router (phase 5 M4 design 3.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct V4 {
+    pub interface: String,
+    /// The interface's main IPv4 address: no loopback, no unspecified and no
+    /// link-local (APIPA) one (design 3.2).
+    pub address: Option<Ipv4Addr>,
+    pub router: Option<Ipv4Addr>,
+}
+
+/// The IPv6 side of the network: the interface the IPv6 default route leaves
+/// by and the address there (phase 5 M4 design 3.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct V6 {
+    pub interface: String,
+    /// The interface's main IPv6 address, the full 128 bits: a privacy address
+    /// rotates its low 64 bits by itself (design 3.4).
+    pub address: Option<Ipv6Addr>,
+}
+
 /// The network as far as it is known. The SSID, the BSSID, the gateways and
 /// the addresses say where the machine is: they are for the debug log at
 /// most. `Snapshot::default()` knows nothing.
@@ -89,6 +112,12 @@ pub struct Snapshot {
     /// link-local — the rest of a privacy address changes by itself every few
     /// hours, and that is no change of network. Sorted, each once.
     pub addresses: Vec<IpAddr>,
+    /// The IPv4 default route's interface, address and router (phase 5 M4
+    /// design 3.1); `None` when there is no IPv4 default route.
+    pub v4: Option<V4>,
+    /// The IPv6 default route's interface and address (phase 5 M4 design
+    /// 3.1); `None` when there is no IPv6 default route.
+    pub v6: Option<V6>,
 }
 
 impl Snapshot {
@@ -98,12 +127,37 @@ impl Snapshot {
             primary: self.primary.clone(),
             dns: self.dns.clone(),
             addresses: self.addresses.clone(),
+            v4: self.v4.clone(),
+            // the full 128 bits: a privacy address that rotates its low 64
+            // bits is a change the watch has to see (design 3.4)
+            v6: self.v6.clone(),
             wireless: self
                 .wifi
                 .iter()
                 .map(|wifi| wifi.interface.clone())
                 .collect(),
         }
+    }
+
+    /// Whether `other` is the same network: the primary interface, the Wi-Fi
+    /// link, the DNS servers, the addresses that say which network it is, the
+    /// IPv4 side, and the IPv6 interface with the /64 prefix of its address.
+    /// The low 64 bits of an IPv6 address rotate by themselves, which is no
+    /// change of network (phase 5 M4 design 3.4).
+    pub fn same_network(&self, other: &Snapshot) -> bool {
+        self.primary == other.primary
+            && self.wifi == other.wifi
+            && self.dns == other.dns
+            && self.addresses == other.addresses
+            && self.v4 == other.v4
+            && self
+                .v6
+                .as_ref()
+                .map(|v6| (v6.interface.as_str(), v6.address.map(mask_v6_64)))
+                == other
+                    .v6
+                    .as_ref()
+                    .map(|v6| (v6.interface.as_str(), v6.address.map(mask_v6_64)))
     }
 }
 
@@ -115,6 +169,11 @@ pub struct Quick {
     pub(crate) primary: Option<Primary>,
     pub(crate) dns: Vec<IpAddr>,
     pub(crate) addresses: Vec<IpAddr>,
+    pub(crate) v4: Option<V4>,
+    /// The full 128-bit address: masking it here would hide a privacy address
+    /// rotating its low 64 bits, and `watch` would never wake `follow`
+    /// (design 3.4).
+    pub(crate) v6: Option<V6>,
     /// The wireless interfaces that are up — macOS: that there are —, where
     /// the Wi-Fi link is looked for. Sorted.
     pub(crate) wireless: Vec<String>,
@@ -207,6 +266,8 @@ fn read_on(os: Os, host: &dyn Host, opts: &ReadOpts, ports: &PortCache) -> Snaps
         wifi,
         dns: quick.dns,
         addresses: quick.addresses,
+        v4: quick.v4,
+        v6: quick.v6,
     }
 }
 
@@ -221,8 +282,26 @@ fn file_snapshot(path: &Path) -> Snapshot {
             return Snapshot::default();
         }
     };
-    let mut snapshot: Snapshot = serde_json::from_str(&text).unwrap_or_else(|e| {
-        // where, not what: the text may be a name that is not to be logged
+    // an old file may say nothing of `v4`: it is derived, but only when the
+    // key is left out — `"v4": null` is the file saying there is none
+    // (phase 5 M4 design 3.5)
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(e) => {
+            // where, not what: the text may be a name that is not to be logged
+            tracing::debug!(
+                category = ?e.classify(),
+                line = e.line(),
+                column = e.column(),
+                "the network file is not a network"
+            );
+            return Snapshot::default();
+        }
+    };
+    let has_v4_key = value
+        .as_object()
+        .is_some_and(|object| object.contains_key("v4"));
+    let mut snapshot: Snapshot = serde_json::from_value(value).unwrap_or_else(|e| {
         tracing::debug!(
             category = ?e.classify(),
             line = e.line(),
@@ -231,10 +310,30 @@ fn file_snapshot(path: &Path) -> Snapshot {
         );
         Snapshot::default()
     });
+    if !has_v4_key && snapshot.v4.is_none() {
+        snapshot.v4 = derived_v4(&snapshot);
+    }
     // as what the platform says is: the address space of rurge is no server
     // of the system's (design 6.3, P11)
     snapshot.dns = without_rurge_space(snapshot.dns);
     snapshot
+}
+
+/// The IPv4 side an old file implies: its primary interface, the first IPv4
+/// router of it and the interface's first usable address. `None` when the
+/// primary interface has no IPv4 router — an IPv6-only network has no IPv4
+/// side (phase 5 M4 design 3.5).
+fn derived_v4(snapshot: &Snapshot) -> Option<V4> {
+    let primary = snapshot.primary.as_ref()?;
+    let router = primary.routers.iter().find_map(|router| match router {
+        IpAddr::V4(v4) => Some(*v4),
+        IpAddr::V6(_) => None,
+    })?;
+    Some(V4 {
+        interface: primary.interface.clone(),
+        address: pick_primary_v4_addr(snapshot.addresses.iter().copied()),
+        router: Some(router),
+    })
 }
 
 /// What says which network an interface is on, out of its addresses: the IPv4
@@ -262,6 +361,58 @@ fn network_addresses(addresses: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr>
     out.sort();
     out.dedup();
     out
+}
+
+/// The first 64 bits of an IPv6 address, the rest zero: the network part of
+/// it, the interface part the privacy addresses rotate (design 3.4).
+fn mask_v6_64(address: Ipv6Addr) -> Ipv6Addr {
+    let mut segments = address.segments();
+    segments[4..].fill(0);
+    Ipv6Addr::from(segments)
+}
+
+/// Whether `a` is in the global unicast range, `2000::/3`: the first three
+/// bits of its first group are `001`. Stricter than
+/// [`crate::dns::is_global_v6`] on purpose: `64:ff9b::/96` and
+/// `::ffff:0:0/96` are not in it, so they do not take the place of a unique
+/// local address (phase 5 M4 design 3.2).
+fn is_global_unicast_v6(a: Ipv6Addr) -> bool {
+    a.segments()[0] >> 13 == 0b001
+}
+
+/// The main IPv4 address of an interface: the first one that is not a loopback,
+/// not unspecified and not link-local (APIPA, `169.254.0.0/16`).
+pub(crate) fn pick_primary_v4_addr(addrs: impl IntoIterator<Item = IpAddr>) -> Option<Ipv4Addr> {
+    addrs.into_iter().find_map(|ip| match ip {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() => {
+            Some(v4)
+        }
+        _ => None,
+    })
+}
+
+/// The main IPv6 address of an interface: the first global unicast one, else
+/// the first unique local one, never a link-local, loopback, unspecified or
+/// multicast one.
+pub(crate) fn pick_primary_v6_addr(addrs: impl IntoIterator<Item = IpAddr>) -> Option<Ipv6Addr> {
+    let mut unique_local = None;
+    for ip in addrs {
+        let IpAddr::V6(v6) = ip else { continue };
+        if v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_unicast_link_local()
+            || v6.is_multicast()
+        {
+            continue;
+        }
+        if is_global_unicast_v6(v6) {
+            return Some(v6);
+        }
+        if unique_local.is_none() && v6.is_unique_local() {
+            unique_local = Some(v6);
+        }
+    }
+    unique_local
 }
 
 /// The addresses of a list, each once, in the order they come.
@@ -311,6 +462,7 @@ mod tests {
             }),
             dns: vec![ip("192.0.2.53")],
             addresses: vec![ip("192.0.2.10")],
+            ..Snapshot::default()
         }
     }
 
@@ -335,6 +487,12 @@ mod tests {
                     interface: "eth0".to_string(),
                     kind: NetKind::Wired,
                     routers: vec![ip("10.0.0.1")],
+                }),
+                v4: Some(V4 {
+                    interface: "eth0".to_string(),
+                    // the file says nothing of the interface's addresses
+                    address: None,
+                    router: Some("10.0.0.1".parse().unwrap()),
                 }),
                 ..Snapshot::default()
             }
@@ -516,6 +674,12 @@ mod tests {
             wifi,
             dns: vec![ip("192.0.2.53")],
             addresses: vec![ip("192.0.2.10")],
+            v4: Some(V4 {
+                interface: interface.to_string(),
+                address: Some("192.0.2.10".parse().unwrap()),
+                router: Some("192.0.2.1".parse().unwrap()),
+            }),
+            v6: None,
         };
 
         let windows = FakeHost::default()
@@ -667,5 +831,156 @@ mod tests {
         );
         assert_eq!(primary_first(&wireless, None), ["wlan0", "wlan1", "wlan2"]);
         assert_eq!(primary_first(&[], Some("eth0")), Vec::<String>::new());
+    }
+
+    fn v6(interface: &str, address: &str) -> V6 {
+        V6 {
+            interface: interface.to_string(),
+            address: Some(address.parse().unwrap()),
+        }
+    }
+
+    /// A loopback, an unspecified and a link-local (APIPA) address are no
+    /// address to use; the first one left is.
+    #[test]
+    fn pick_primary_v4_addr_skips_apipa_loopback_and_unspecified() {
+        let list = [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.10.20",
+            "198.51.100.7",
+            "192.0.2.10",
+        ]
+        .map(ip);
+        assert_eq!(
+            pick_primary_v4_addr(list),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        // only APIPA addresses are none
+        assert_eq!(
+            pick_primary_v4_addr(["169.254.1.2", "169.254.10.20"].map(ip)),
+            None
+        );
+        // an IPv6 address is no IPv4 address
+        assert_eq!(pick_primary_v4_addr([ip("2001:db8::1")]), None);
+        assert_eq!(pick_primary_v4_addr([]), None);
+    }
+
+    /// A global unicast address (`2000::/3`) comes first; a unique local one
+    /// when there is none; a NAT64 prefix (`64:ff9b::/96`) is in neither, and
+    /// a link-local one is never taken.
+    #[test]
+    fn pick_primary_v6_addr_prefers_2000_slash_3_over_ula_and_ignores_64_ff9b() {
+        assert_eq!(
+            pick_primary_v6_addr([ip("64:ff9b::1"), ip("fd00::1")]),
+            Some("fd00::1".parse().unwrap())
+        );
+        assert_eq!(
+            pick_primary_v6_addr([ip("fd00::1"), ip("2001:db8::1")]),
+            Some("2001:db8::1".parse().unwrap())
+        );
+        assert_eq!(
+            pick_primary_v6_addr([ip("fd00::1")]),
+            Some("fd00::1".parse().unwrap())
+        );
+        assert_eq!(pick_primary_v6_addr([ip("fe80::1")]), None);
+        assert_eq!(pick_primary_v6_addr([ip("::1")]), None);
+        assert_eq!(pick_primary_v6_addr([ip("192.0.2.10")]), None);
+        assert_eq!(pick_primary_v6_addr([]), None);
+    }
+
+    /// The two networks differ in the low 64 bits of the IPv6 address alone:
+    /// the same network. A prefix, an interface, the IPv4 side or the DNS
+    /// servers changing is another one.
+    #[test]
+    fn snapshot_same_network_masks_v6_host_bits_but_detects_prefix_or_v4_change() {
+        let mut first = snapshot();
+        first.v6 = Some(v6("en0", "2001:db8:0:7:1111:2222:3333:4444"));
+        let mut rotated = first.clone();
+        rotated.v6 = Some(v6("en0", "2001:db8:0:7:5555:6666:7777:8888"));
+        assert!(first.same_network(&rotated));
+        assert_ne!(first, rotated, "the full address is what is kept");
+
+        let mut elsewhere = first.clone();
+        elsewhere.v6 = Some(v6("en0", "2001:db8:0:8:1111:2222:3333:4444"));
+        assert!(!first.same_network(&elsewhere), "another /64 prefix");
+
+        let mut other_interface = first.clone();
+        other_interface.v6 = Some(v6("en5", "2001:db8:0:7:1111:2222:3333:4444"));
+        assert!(!first.same_network(&other_interface), "another interface");
+
+        let mut other_v4 = first.clone();
+        other_v4.v4 = Some(V4 {
+            interface: "en0".to_string(),
+            address: Some("192.0.2.11".parse().unwrap()),
+            router: Some("192.0.2.1".parse().unwrap()),
+        });
+        assert!(!first.same_network(&other_v4), "another IPv4 side");
+
+        let mut other_dns = first.clone();
+        other_dns.dns = vec![ip("192.0.2.54")];
+        assert!(!first.same_network(&other_dns), "another DNS server");
+    }
+
+    /// `Quick` keeps the full 128 bits of the IPv6 address, so that a privacy
+    /// address rotating its low 64 bits is a change the watch sees.
+    #[test]
+    fn quick_preserves_full_v6_address_so_privacy_rotation_changes_quick() {
+        let mut first = snapshot();
+        first.v6 = Some(v6("en0", "2001:db8:0:7:1111:2222:3333:4444"));
+        let mut rotated = first.clone();
+        rotated.v6 = Some(v6("en0", "2001:db8:0:7:5555:6666:7777:8888"));
+        assert!(first.same_network(&rotated));
+        assert_ne!(
+            first.quick(),
+            rotated.quick(),
+            "the watch has to see the rotation"
+        );
+        assert_eq!(
+            rotated.quick().v6,
+            Some(v6("en0", "2001:db8:0:7:5555:6666:7777:8888"))
+        );
+    }
+
+    /// An old file that says nothing of `v4` gets one derived from its primary
+    /// interface and addresses — without APIPA —, but a file that says
+    /// `"v4": null` or has no IPv4 router does not.
+    #[test]
+    fn file_snapshot_derives_v4_only_when_v4_key_is_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("network.json");
+        let backend = Backend::File(path.clone());
+        std::fs::write(
+            &path,
+            r#"{"primary": {"interface": "eth0", "kind": "wired", "routers": ["10.0.0.1"]},
+                "addresses": ["169.254.1.1", "192.0.2.5"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&backend, &ReadOpts::default()).v4,
+            Some(V4 {
+                interface: "eth0".to_string(),
+                address: Some("192.0.2.5".parse().unwrap()),
+                router: Some("10.0.0.1".parse().unwrap()),
+            })
+        );
+
+        // a file of the new shape says what it means, even nothing
+        std::fs::write(
+            &path,
+            r#"{"primary": {"interface": "eth0", "kind": "wired", "routers": ["10.0.0.1"]},
+                "addresses": ["192.0.2.5"], "v4": null}"#,
+        )
+        .unwrap();
+        assert_eq!(read(&backend, &ReadOpts::default()).v4, None);
+
+        // an IPv6-only network has no IPv4 side to derive
+        std::fs::write(
+            &path,
+            r#"{"primary": {"interface": "wlan0", "routers": ["fe80::1"]},
+                "addresses": ["192.0.2.5"]}"#,
+        )
+        .unwrap();
+        assert_eq!(read(&backend, &ReadOpts::default()).v4, None);
     }
 }

@@ -1518,6 +1518,7 @@ DOMAIN-SUFFIX,apple.com,DIRECT\nFINAL,P\n";
                 ssid: ssid.map(str::to_string),
                 bssid: bssid.map(str::to_string),
             }),
+            ..NetworkFacts::default()
         }
     }
 

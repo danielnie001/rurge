@@ -40,6 +40,7 @@ fn with_a_gateway() -> NetworkFacts {
             routers: vec!["fe80::1".parse().unwrap(), "127.0.0.2".parse().unwrap()],
         }),
         wifi: None,
+        ..NetworkFacts::default()
     }
 }
 

@@ -596,6 +596,7 @@ async fn a_subnet_group_follows_the_network_the_engine_is_on() {
             routers: Vec::new(),
         }),
         wifi: None,
+        ..NetworkFacts::default()
     };
     // nothing is known of the network yet: the default
     assert_eq!(h.engine.group_selection("Net").unwrap(), "B");

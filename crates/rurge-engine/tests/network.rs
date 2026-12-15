@@ -5,7 +5,7 @@
 mod common;
 use common::*;
 use rurge_config::general::DnsServer;
-use rurge_config::{NetKind, NetworkFacts, Primary, WifiLink};
+use rurge_config::{Ipv6Facts, NetKind, NetworkFacts, Primary, WifiLink};
 use rurge_dns::LookupOpts;
 use rurge_dns::message::Qtype;
 use rurge_engine::stack::{DnsOverride, build_stack_with};
@@ -24,6 +24,7 @@ fn on_wifi(ssid: &str) -> NetworkFacts {
             ssid: Some(ssid.to_string()),
             bssid: None,
         }),
+        ..NetworkFacts::default()
     }
 }
 
@@ -36,6 +37,7 @@ fn on_cable() -> NetworkFacts {
             routers: Vec::new(),
         }),
         wifi: None,
+        ..NetworkFacts::default()
     }
 }
 
@@ -136,6 +138,44 @@ async fn a_network_change_flushes_the_resolver() {
         .unwrap();
     assert_eq!(answer.v6.len(), 1);
     assert_eq!(dns.query_count("fresh.test", Qtype::Aaaa), 1);
+}
+
+/// A silent refresh — the IPv6 privacy address rotated and nothing else —
+/// updates the facts the rules and the groups look at, and keeps the DNS
+/// cache: it is not another network (phase 5 M4 design 3.4).
+#[tokio::test]
+async fn refresh_network_facts_updates_cell_without_clearing_dns_cache() {
+    let dns = MockDns::spawn().await;
+    dns.set("kept.test", &["10.0.0.1"], &["fd00::1"], 60);
+    let dir = tempfile::tempdir().unwrap();
+    let profile = format!(
+        "[General]\ndns-server = {}\nipv6 = true\n[Rule]\nFINAL,DIRECT\n",
+        dns.addr()
+    );
+    let engine = Engine::new(runtime_with_ipv6(dir.path(), &profile).await);
+    let resolver = engine.resolver();
+    let answer = resolver
+        .lookup("kept.test", LookupOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(answer.v4.len(), 1);
+    assert_eq!(resolver.cache_snapshot().len(), 1);
+
+    let rotated = NetworkFacts {
+        v6: Some(Ipv6Facts {
+            interface: "wlan0".to_string(),
+            address: Some("2001:db8:0:7:5555:6666:7777:8888".parse().unwrap()),
+        }),
+        dns: vec!["192.0.2.53".parse().unwrap()],
+        ..on_cable()
+    };
+    engine.refresh_network_facts(rotated.clone());
+    assert_eq!(*engine.network(), rotated);
+    assert_eq!(resolver.cache_snapshot().len(), 1, "the DNS cache stands");
+
+    // `network_changed` is the one that flushes it
+    engine.network_changed(on_cable());
+    assert!(resolver.cache_snapshot().is_empty());
 }
 
 /// What is flushed is the resolver of the generation in use, not the one the

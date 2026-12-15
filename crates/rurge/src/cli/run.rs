@@ -368,7 +368,9 @@ enum Command {
     /// says whether that open is the one that is on).
     TunEnded(u64),
     /// The machine is on another network (`network::spawn` tells).
-    NetworkChanged(network::NetworkChange),
+    /// The change is boxed: it carries the whole of the network's facts, and
+    /// a command of this size would make every command that size.
+    NetworkChanged(Box<network::NetworkChange>),
 }
 
 struct LoopControl {
@@ -994,7 +996,12 @@ async fn network_changed(
     let network::NetworkChange {
         facts,
         ipv6_usable: on_this_network,
+        silent,
     } = change;
+    if silent {
+        d.engine.refresh_network_facts(facts);
+        return;
+    }
     // The interface and its kind are said at INFO. What says where the
     // machine is (the name of the network, the access point, the gateways) is
     // said at DEBUG only.
@@ -2127,7 +2134,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
             started,
             exclude,
             cmd_tx.clone(),
-            Command::NetworkChanged,
+            |change| Command::NetworkChanged(Box::new(change)),
         );
 
         loop {
@@ -2241,7 +2248,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                     Some(Command::NetworkChanged(change)) => {
                         network_changed(
                             &daemon,
-                            change,
+                            *change,
                             &listeners,
                             &mut sysproxy,
                             &mut takeover,

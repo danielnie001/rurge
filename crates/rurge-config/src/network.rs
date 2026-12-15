@@ -7,7 +7,7 @@
 //! the machine, and how often, is the platform layer's and the daemon's
 //! business.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, PoisonError, RwLock};
 
 /// What kind of link the primary interface is.
@@ -39,6 +39,25 @@ pub struct WifiLink {
     pub bssid: Option<String>,
 }
 
+/// The IPv4 side of the network: the interface of the IPv4 default route, its
+/// address there and its router (phase 5 M4 design 3.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ipv4Facts {
+    pub interface: String,
+    pub address: Option<Ipv4Addr>,
+    pub router: Option<Ipv4Addr>,
+}
+
+/// The IPv6 side of the network: the interface of the IPv6 default route and
+/// its address there (phase 5 M4 design 3.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ipv6Facts {
+    pub interface: String,
+    /// The full 128-bit address: a privacy address rotates its low 64 bits by
+    /// itself (design 3.4).
+    pub address: Option<Ipv6Addr>,
+}
+
 /// The network as far as it is known. Its `Debug` shows the SSID, the BSSID
 /// and the gateways in full: they are no credentials, but they say where the
 /// machine is, so a caller keeps them out of the logs above DEBUG.
@@ -52,6 +71,14 @@ pub struct NetworkFacts {
     pub primary: Option<Primary>,
     /// The Wi-Fi link, when an adapter is associated with an access point.
     pub wifi: Option<WifiLink>,
+    /// The IPv4 default route's interface, address and router; `None` when
+    /// there is no IPv4 default route.
+    pub v4: Option<Ipv4Facts>,
+    /// The IPv6 default route's interface and address; `None` when there is
+    /// no IPv6 default route.
+    pub v6: Option<Ipv6Facts>,
+    /// The DNS servers of the system, the first one the preferred.
+    pub dns: Vec<IpAddr>,
 }
 
 /// The network now, for the readers that evaluate expressions to look at.
@@ -89,6 +116,7 @@ mod tests {
                 routers: vec!["10.0.0.1".parse().unwrap()],
             }),
             wifi: None,
+            ..NetworkFacts::default()
         }
     }
 

@@ -3194,6 +3194,7 @@ Sm = smart, A, B, C\n[Rule]\nFINAL,Net\n";
                 ssid: Some(ssid.to_string()),
                 bssid: None,
             }),
+            ..NetworkFacts::default()
         }
     }
 
@@ -3206,6 +3207,7 @@ Sm = smart, A, B, C\n[Rule]\nFINAL,Net\n";
                 routers: Vec::new(),
             }),
             wifi: None,
+            ..NetworkFacts::default()
         }
     }
 
@@ -3258,6 +3260,7 @@ Sm = smart, A, B, C\n[Rule]\nFINAL,Net\n";
         let away = NetworkFacts {
             primary: wired_facts().primary,
             wifi: wifi_facts("Home").wifi,
+            ..NetworkFacts::default()
         };
         for (setting, member) in [("true", "A"), ("false", "B")] {
             let text = format!("[General]\nsubnet-exp-wifi-always-match = {setting}\n{NETWORK}");

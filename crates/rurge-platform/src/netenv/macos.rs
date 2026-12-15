@@ -3,8 +3,8 @@
 
 use super::host::{Ask, Host, say_once};
 use super::{
-    NetKind, Primary, Quick, ReadOpts, Wifi, network_addresses, parse, primary_first,
-    unique_in_order,
+    NetKind, Primary, Quick, ReadOpts, V4, V6, Wifi, network_addresses, parse,
+    pick_primary_v4_addr, pick_primary_v6_addr, primary_first, unique_in_order,
 };
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
@@ -69,12 +69,12 @@ fn default_route(host: &dyn Host, cmd: &[&str], opts: &ReadOpts) -> Option<(Stri
 /// `route` names the best default route only: when its interface is left out
 /// there is no next one to take, and the network of that kind is not known.
 pub(crate) fn quick(host: &dyn Host, opts: &ReadOpts, ports: &PortCache) -> Quick {
-    let v4 = default_route(host, &["route", "-n", "get", "default"], opts);
-    let v6 = default_route(host, &["route", "-n", "get", "-inet6", "default"], opts);
+    let route4 = default_route(host, &["route", "-n", "get", "default"], opts);
+    let route6 = default_route(host, &["route", "-n", "get", "-inet6", "default"], opts);
     // the interface of the IPv4 default route, else of the IPv6 one
-    let interface = v4
+    let interface = route4
         .as_ref()
-        .or(v6.as_ref())
+        .or(route6.as_ref())
         .map(|(interface, _)| interface.clone());
     let addresses = host.addresses();
     let mut interfaces: Vec<String> = addresses.iter().map(|(name, _)| name.clone()).collect();
@@ -86,7 +86,7 @@ pub(crate) fn quick(host: &dyn Host, opts: &ReadOpts, ports: &PortCache) -> Quic
             .unwrap_or_default()
     });
     let primary = interface.as_ref().map(|interface| {
-        let routers = [&v4, &v6]
+        let routers = [&route4, &route6]
             .into_iter()
             .flatten()
             .filter(|(on, _)| on == interface)
@@ -114,6 +114,30 @@ pub(crate) fn quick(host: &dyn Host, opts: &ReadOpts, ports: &PortCache) -> Quic
         .collect();
     wireless.sort();
     wireless.dedup();
+    // each default route has its own interface, and the address there is what
+    // the `$network` view says (phase 5 M4 design 3.3)
+    let v4 = route4.as_ref().map(|(interface, router)| V4 {
+        interface: interface.clone(),
+        address: pick_primary_v4_addr(
+            addresses
+                .iter()
+                .filter(|(name, _)| name == interface)
+                .map(|(_, ip)| *ip),
+        ),
+        router: match router {
+            IpAddr::V4(router) => Some(*router),
+            IpAddr::V6(_) => None,
+        },
+    });
+    let v6 = route6.as_ref().map(|(interface, _)| V6 {
+        interface: interface.clone(),
+        address: pick_primary_v6_addr(
+            addresses
+                .iter()
+                .filter(|(name, _)| name == interface)
+                .map(|(_, ip)| *ip),
+        ),
+    });
     Quick {
         primary,
         dns,
@@ -123,6 +147,8 @@ pub(crate) fn quick(host: &dyn Host, opts: &ReadOpts, ports: &PortCache) -> Quic
                 .filter(|(name, _)| Some(name) == interface.as_ref())
                 .map(|(_, ip)| ip),
         ),
+        v4,
+        v6,
         wireless,
     }
 }
@@ -160,6 +186,7 @@ pub(crate) fn wifi(host: &dyn Host, quick: &Quick) -> Option<Wifi> {
 #[cfg(test)]
 mod tests {
     use super::super::host::testing::FakeHost;
+    use super::super::{V4, V6};
     use super::*;
 
     fn ip(text: &str) -> IpAddr {
@@ -437,5 +464,61 @@ VLAN Configurations\n===================\n";
         let host = base().with_command("ipconfig getsummary en0", SUMMARY);
         let quick = super::quick(&host, &exclude(&["en0"]), &PortCache::new());
         assert_eq!(wifi(&host, &quick), None);
+    }
+
+    /// The IPv4 default route (`en0`) and the IPv6 one (`en1`) may leave by
+    /// different interfaces: each side says its own interface and address.
+    #[test]
+    fn macos_quick_dual_stack_separate_interfaces_fills_v4_and_v6() {
+        let host = FakeHost::default()
+            .with_command(ROUTE_V4, &route("192.0.2.1", "en0"))
+            .with_command(ROUTE_V6, &route("fe80::1%en1", "en1"))
+            .with_command(PORTS_COMMAND, PORTS)
+            .with_address("en0", "192.0.2.10")
+            .with_address("en1", "2001:db8::9")
+            .with_address("en1", "fd00::5");
+
+        let quick = quick(&host, &ReadOpts::default(), &PortCache::new());
+        assert_eq!(
+            quick
+                .primary
+                .as_ref()
+                .map(|primary| primary.interface.as_str()),
+            Some("en0")
+        );
+        assert_eq!(
+            quick.v4,
+            Some(V4 {
+                interface: "en0".to_string(),
+                address: Some("192.0.2.10".parse().unwrap()),
+                router: Some("192.0.2.1".parse().unwrap()),
+            })
+        );
+        assert_eq!(
+            quick.v6,
+            Some(V6 {
+                interface: "en1".to_string(),
+                address: Some("2001:db8::9".parse().unwrap()),
+            })
+        );
+    }
+
+    /// Without an IPv4 default route there is no IPv4 side; a link-local IPv6
+    /// address is no address to use though the interface is the IPv6 one.
+    #[test]
+    fn macos_quick_ipv6_only_and_link_local_only_behavior() {
+        let host = FakeHost::default()
+            .with_command(ROUTE_V6, &route("fe80::1%en1", "en1"))
+            .with_command(PORTS_COMMAND, PORTS)
+            .with_address("en1", "fe80::9");
+        let quick = quick(&host, &ReadOpts::default(), &PortCache::new());
+        assert_eq!(quick.v4, None);
+        assert_eq!(
+            quick.v6,
+            Some(V6 {
+                interface: "en1".to_string(),
+                address: None,
+            })
+        );
     }
 }

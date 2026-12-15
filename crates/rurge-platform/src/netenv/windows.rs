@@ -4,7 +4,10 @@
 //! every host.
 
 use super::host::{Ask, Host, say_once};
-use super::{NetKind, Primary, Quick, ReadOpts, Wifi, network_addresses, parse, unique_in_order};
+use super::{
+    NetKind, Primary, Quick, ReadOpts, V4, V6, Wifi, network_addresses, parse,
+    pick_primary_v4_addr, pick_primary_v6_addr, unique_in_order,
+};
 use std::ffi::OsStr;
 use std::net::IpAddr;
 
@@ -48,29 +51,50 @@ fn gateways(adapter: &AdapterView) -> impl Iterator<Item = IpAddr> + '_ {
         .filter(|gateway| !gateway.is_unspecified())
 }
 
-/// The adapter the traffic leaves by: among those that are up, not a loopback
-/// or a tunnel and not in `exclude`, the one with an IPv4 default gateway and
-/// the lowest IPv4 metric — the first of those when several have it —, or,
-/// when none has a gateway, the same by the IPv6 gateway and metric.
-pub(crate) fn pick_primary<'a>(
+/// The adapters that may carry the traffic: up, not a loopback or a tunnel,
+/// and not in `exclude`.
+fn candidates<'a>(
     adapters: &'a [AdapterView],
-    exclude: &[String],
+    exclude: &'a [String],
+) -> impl Iterator<Item = &'a AdapterView> {
+    adapters.iter().filter(move |adapter| {
+        adapter.up
+            && !matches!(adapter.kind, AdapterKind::Loopback | AdapterKind::Tunnel)
+            && !exclude.contains(&adapter.name)
+    })
+}
+
+/// The adapter of the IPv4 default route: the one with an IPv4 default gateway
+/// and the lowest IPv4 metric — the first of those when several have it.
+pub(crate) fn pick_primary_v4<'a>(
+    adapters: &'a [AdapterView],
+    exclude: &'a [String],
 ) -> Option<&'a AdapterView> {
-    let candidates = || {
-        adapters.iter().filter(|adapter| {
-            adapter.up
-                && !matches!(adapter.kind, AdapterKind::Loopback | AdapterKind::Tunnel)
-                && !exclude.contains(&adapter.name)
-        })
-    };
-    candidates()
+    candidates(adapters, exclude)
         .filter(|adapter| gateways(adapter).any(|gateway| gateway.is_ipv4()))
         .min_by_key(|adapter| adapter.metric_v4)
-        .or_else(|| {
-            candidates()
-                .filter(|adapter| gateways(adapter).any(|gateway| gateway.is_ipv6()))
-                .min_by_key(|adapter| adapter.metric_v6)
-        })
+}
+
+/// The adapter of the IPv6 default route: the one with an IPv6 default gateway
+/// and the lowest IPv6 metric — the first of those when several have it.
+pub(crate) fn pick_primary_v6<'a>(
+    adapters: &'a [AdapterView],
+    exclude: &'a [String],
+) -> Option<&'a AdapterView> {
+    candidates(adapters, exclude)
+        .filter(|adapter| gateways(adapter).any(|gateway| gateway.is_ipv6()))
+        .min_by_key(|adapter| adapter.metric_v6)
+}
+
+/// The adapter the traffic leaves by: the IPv4 one, else the IPv6 one. The
+/// reader asks for each side on its own; this is what the tests of the split
+/// read as one.
+#[cfg(test)]
+pub(crate) fn pick_primary<'a>(
+    adapters: &'a [AdapterView],
+    exclude: &'a [String],
+) -> Option<&'a AdapterView> {
+    pick_primary_v4(adapters, exclude).or_else(|| pick_primary_v6(adapters, exclude))
 }
 
 /// The gateways of the primary adapter: the IPv4 ones first, then the IPv6
@@ -90,7 +114,9 @@ fn routers(adapter: &AdapterView) -> Vec<IpAddr> {
 
 pub(crate) fn quick(host: &dyn Host, opts: &ReadOpts) -> Quick {
     let adapters = host.adapters();
-    let primary = pick_primary(&adapters, &opts.exclude);
+    let v4_adapter = pick_primary_v4(&adapters, &opts.exclude);
+    let v6_adapter = pick_primary_v6(&adapters, &opts.exclude);
+    let primary = v4_adapter.or(v6_adapter);
     let mut wireless: Vec<String> = adapters
         .iter()
         .filter(|adapter| {
@@ -116,6 +142,18 @@ pub(crate) fn quick(host: &dyn Host, opts: &ReadOpts) -> Quick {
                 .into_iter()
                 .flat_map(|a| a.addresses.iter().copied()),
         ),
+        v4: v4_adapter.map(|adapter| V4 {
+            interface: adapter.name.clone(),
+            address: pick_primary_v4_addr(adapter.addresses.iter().copied()),
+            router: gateways(adapter).find_map(|gateway| match gateway {
+                IpAddr::V4(router) => Some(router),
+                IpAddr::V6(_) => None,
+            }),
+        }),
+        v6: v6_adapter.map(|adapter| V6 {
+            interface: adapter.name.clone(),
+            address: pick_primary_v6_addr(adapter.addresses.iter().copied()),
+        }),
         wireless,
     }
 }
@@ -296,6 +334,7 @@ fn view(adapter: &ipconfig::Adapter) -> AdapterView {
 #[cfg(test)]
 mod tests {
     use super::super::host::testing::FakeHost;
+    use super::super::{V4, V6};
     use super::*;
 
     fn adapter(
@@ -696,5 +735,85 @@ mod tests {
             Some("Wi-Fi")
         );
         assert_eq!(wifi_interface(&[], Some("Wi-Fi"), Some("Wi-Fi")), None);
+    }
+
+    /// The IPv4 default route and the IPv6 one may leave by different
+    /// adapters: each side says its own interface and address, while the
+    /// primary interface is still the IPv4 one.
+    #[test]
+    fn windows_quick_dual_stack_separate_adapters_fills_v4_and_v6() {
+        let mut ethernet = adapter("Ethernet", AdapterKind::Wired, true, &["192.0.2.1"], 25);
+        ethernet.addresses = ["169.254.1.2", "192.0.2.10"]
+            .map(|address| address.parse().unwrap())
+            .to_vec();
+        ethernet.metric_v6 = 900;
+        let mut wifi = adapter("Wi-Fi", AdapterKind::Wifi, true, &["fe80::1"], 900);
+        wifi.metric_v6 = 40;
+        wifi.addresses = ["fe80::1", "fd00::5", "2001:db8::9"]
+            .map(|address| address.parse().unwrap())
+            .to_vec();
+        let host = FakeHost::default()
+            .with_adapter(ethernet)
+            .with_adapter(wifi);
+
+        let seen = quick(&host, &ReadOpts::default());
+        assert_eq!(
+            seen.primary
+                .as_ref()
+                .map(|primary| primary.interface.as_str()),
+            Some("Ethernet")
+        );
+        assert_eq!(
+            seen.v4,
+            Some(V4 {
+                interface: "Ethernet".to_string(),
+                address: Some("192.0.2.10".parse().unwrap()),
+                router: Some("192.0.2.1".parse().unwrap()),
+            })
+        );
+        assert_eq!(
+            seen.v6,
+            Some(V6 {
+                interface: "Wi-Fi".to_string(),
+                address: Some("2001:db8::9".parse().unwrap()),
+            })
+        );
+    }
+
+    /// Without an IPv4 gateway there is no IPv4 side, and a link-local IPv6
+    /// address is no address to use though the interface is the IPv6 one.
+    #[test]
+    fn windows_quick_ipv6_only_and_link_local_only_behavior() {
+        let mut ipv6_only = adapter("Wi-Fi", AdapterKind::Wifi, true, &["fe80::1"], 900);
+        ipv6_only.metric_v6 = 40;
+        ipv6_only.addresses = ["2001:db8::9"].map(|a| a.parse().unwrap()).to_vec();
+        let seen = quick(
+            &FakeHost::default().with_adapter(ipv6_only),
+            &ReadOpts::default(),
+        );
+        assert_eq!(seen.v4, None);
+        assert_eq!(
+            seen.v6,
+            Some(V6 {
+                interface: "Wi-Fi".to_string(),
+                address: Some("2001:db8::9".parse().unwrap()),
+            })
+        );
+
+        let mut link_local = adapter("Ethernet", AdapterKind::Wired, true, &["fe80::1"], 900);
+        link_local.metric_v6 = 40;
+        link_local.addresses = ["fe80::9"].map(|a| a.parse().unwrap()).to_vec();
+        let seen = quick(
+            &FakeHost::default().with_adapter(link_local),
+            &ReadOpts::default(),
+        );
+        assert_eq!(seen.v4, None);
+        assert_eq!(
+            seen.v6,
+            Some(V6 {
+                interface: "Ethernet".to_string(),
+                address: None,
+            })
+        );
     }
 }

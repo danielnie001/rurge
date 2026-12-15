@@ -56,7 +56,7 @@ pub use ip_rewrite::{IpRewrite, IpRewriteAction};
 pub use keystore::{KeystoreItem, KeystoreType};
 pub use managed::ManagedConfig;
 pub use mitm::{MitmConfig, SourceList};
-pub use network::{NetKind, NetworkCell, NetworkFacts, Primary, WifiLink};
+pub use network::{Ipv4Facts, Ipv6Facts, NetKind, NetworkCell, NetworkFacts, Primary, WifiLink};
 pub use policy::{Builtin, GroupKind, NetType, PolicyGroup, PolicyKind, ProxyPolicy, SubnetExpr};
 pub use reach::Reach;
 pub use remote::{Remote, RemoteRef, RemoteRole, RemoteSource};

@@ -633,6 +633,15 @@ impl Engine {
         self.shared.network.load()
     }
 
+    /// Only the facts of the network are refreshed: the IPv6 privacy address
+    /// rotated and nothing else about the network did (phase 5 M4 design 3.4).
+    /// The cell that the rules and the groups look at is updated; nothing else
+    /// is, as in `network_changed`: no DNS cache, no automatic group, no
+    /// WireGuard carrier.
+    pub fn refresh_network_facts(&self, facts: NetworkFacts) {
+        self.shared.network.store(facts);
+    }
+
     /// The machine is on another network now, `facts` (phase 3 M1 design 5):
     /// the rules and the `subnet` groups look at it from their next
     /// evaluation on, and what the generation in use kept of the old network

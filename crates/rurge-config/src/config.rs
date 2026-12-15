@@ -6941,6 +6941,7 @@ DOMAIN-SET,../{PATH_MARK}-up.list,DIRECT\nRULE-SET,https://example.com/e.list,DI
                 ssid: Some(ssid.to_string()),
                 bssid: None,
             }),
+            ..NetworkFacts::default()
         }
     }
 

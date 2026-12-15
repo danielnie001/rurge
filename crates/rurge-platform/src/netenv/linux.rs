@@ -4,8 +4,8 @@
 
 use super::host::{Ask, Host, say_once};
 use super::{
-    NetKind, Primary, Quick, ReadOpts, Wifi, network_addresses, parse, primary_first,
-    unique_in_order,
+    NetKind, Primary, Quick, ReadOpts, V4, V6, Wifi, network_addresses, parse,
+    pick_primary_v4_addr, pick_primary_v6_addr, primary_first, unique_in_order,
 };
 use std::net::IpAddr;
 
@@ -33,27 +33,27 @@ fn kind_of(host: &dyn Host, interface: &str) -> NetKind {
 }
 
 pub(crate) fn quick(host: &dyn Host, opts: &ReadOpts) -> Quick {
-    let v4 = host
+    let route4 = host
         .file("/proc/net/route")
         .and_then(|text| parse::proc_net_route(&text, &opts.exclude));
-    let v6 = host
+    let route6 = host
         .file("/proc/net/ipv6_route")
         .and_then(|text| parse::proc_ipv6_route(&text, &opts.exclude));
     // the interface of the IPv4 default route, else of the IPv6 one
-    let interface = match (&v4, &v6) {
+    let interface = match (&route4, &route6) {
         (Some((interface, _)), _) | (None, Some((interface, _))) => Some(interface.clone()),
         (None, None) => None,
     };
     let primary = interface.as_ref().map(|interface| {
         let mut routers = Vec::new();
-        if let Some((on, gateway)) = &v4
+        if let Some((on, gateway)) = &route4
             && on == interface
         {
             routers.push(IpAddr::V4(*gateway));
         }
         // the IPv6 route is the one of the best metric, which may leave by
         // another interface than the IPv4 one
-        if let Some((on, gateway)) = &v6
+        if let Some((on, gateway)) = &route6
             && on == interface
         {
             routers.push(IpAddr::V6(*gateway));
@@ -72,12 +72,34 @@ pub(crate) fn quick(host: &dyn Host, opts: &ReadOpts) -> Quick {
     let dns = resolv.map_or_else(Vec::new, |text| {
         unique_in_order(&crate::dns::parse_resolv_conf(&text).0)
     });
+    let host_addresses = host.addresses();
     let addresses = network_addresses(
-        host.addresses()
-            .into_iter()
+        host_addresses
+            .iter()
             .filter(|(name, _)| Some(name) == interface.as_ref())
-            .map(|(_, ip)| ip),
+            .map(|(_, ip)| *ip),
     );
+    // each default route has its own interface, and the address there is what
+    // the `$network` view says (phase 5 M4 design 3.3)
+    let v4 = route4.as_ref().map(|(interface, router)| V4 {
+        interface: interface.clone(),
+        address: pick_primary_v4_addr(
+            host_addresses
+                .iter()
+                .filter(|(name, _)| name == interface)
+                .map(|(_, ip)| *ip),
+        ),
+        router: Some(*router),
+    });
+    let v6 = route6.as_ref().map(|(interface, _)| V6 {
+        interface: interface.clone(),
+        address: pick_primary_v6_addr(
+            host_addresses
+                .iter()
+                .filter(|(name, _)| name == interface)
+                .map(|(_, ip)| *ip),
+        ),
+    });
     let wireless = host
         .dir("/sys/class/net")
         .into_iter()
@@ -91,6 +113,8 @@ pub(crate) fn quick(host: &dyn Host, opts: &ReadOpts) -> Quick {
         primary,
         dns,
         addresses,
+        v4,
+        v6,
         wireless,
     }
 }
@@ -177,6 +201,7 @@ pub(crate) fn wifi(host: &dyn Host, quick: &Quick) -> Option<Wifi> {
 #[cfg(test)]
 mod tests {
     use super::super::host::testing::FakeHost;
+    use super::super::{V4, V6};
     use super::*;
 
     fn ip(text: &str) -> IpAddr {
@@ -507,5 +532,91 @@ mod tests {
         let link = wifi(&host, &quick).unwrap();
         assert_eq!(link.interface, "wlan1");
         assert_eq!(link.ssid, None);
+    }
+
+    /// The IPv4 default route (`eth0`) and the IPv6 one (`wlan0`) may leave by
+    /// different interfaces: each side says its own interface and address.
+    #[test]
+    fn linux_quick_dual_stack_separate_interfaces_fills_v4_and_v6() {
+        let host = FakeHost::default()
+            .with_file("/proc/net/route", ROUTE)
+            .with_file("/proc/net/ipv6_route", ROUTE6)
+            .with_address("eth0", "192.0.2.10")
+            .with_address("wlan0", "2001:db8:0:7::5")
+            .with_address("wlan0", "fd00::5");
+
+        let quick = quick(&host, &ReadOpts::default());
+        assert_eq!(
+            quick
+                .primary
+                .as_ref()
+                .map(|primary| primary.interface.as_str()),
+            Some("eth0")
+        );
+        assert_eq!(
+            quick.v4,
+            Some(V4 {
+                interface: "eth0".to_string(),
+                address: Some("192.0.2.10".parse().unwrap()),
+                router: Some("192.0.2.1".parse().unwrap()),
+            })
+        );
+        assert_eq!(
+            quick.v6,
+            Some(V6 {
+                interface: "wlan0".to_string(),
+                address: Some("2001:db8:0:7::5".parse().unwrap()),
+            })
+        );
+    }
+
+    /// A machine with no IPv4 default route has no IPv4 side; its IPv6 address
+    /// is the global one over the unique local one, and a link-local address
+    /// is no address to use.
+    #[test]
+    fn linux_quick_ipv6_only_prefers_global_then_ula_and_ignores_link_local() {
+        let base = || {
+            FakeHost::default()
+                .with_file("/proc/net/route", "Iface\tDestination\tGateway\tFlags\n")
+                .with_file("/proc/net/ipv6_route", ROUTE6)
+        };
+        let seen = quick(
+            &base()
+                .with_address("wlan0", "fd00::5")
+                .with_address("wlan0", "2001:db8::9"),
+            &ReadOpts::default(),
+        );
+        assert_eq!(seen.v4, None);
+        assert_eq!(
+            seen.v6,
+            Some(V6 {
+                interface: "wlan0".to_string(),
+                address: Some("2001:db8::9".parse().unwrap()),
+            })
+        );
+
+        let seen = quick(
+            &base().with_address("wlan0", "fd00::5"),
+            &ReadOpts::default(),
+        );
+        assert_eq!(
+            seen.v6,
+            Some(V6 {
+                interface: "wlan0".to_string(),
+                address: Some("fd00::5".parse().unwrap()),
+            })
+        );
+
+        let seen = quick(
+            &base().with_address("wlan0", "fe80::9"),
+            &ReadOpts::default(),
+        );
+        assert_eq!(
+            seen.v6,
+            Some(V6 {
+                interface: "wlan0".to_string(),
+                address: None,
+            })
+        );
     }
 }

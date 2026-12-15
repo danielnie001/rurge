@@ -7,7 +7,7 @@
 //! the main loop of `rurge run`, which applies them one at a time beside the
 //! reloads and the commands of the API.
 
-use rurge_config::{NetKind, NetworkFacts, Primary, WifiLink};
+use rurge_config::{Ipv4Facts, Ipv6Facts, NetKind, NetworkFacts, Primary, WifiLink};
 use rurge_platform::netenv::{self, Backend, ReadOpts, Snapshot};
 use std::future::Future;
 use std::net::IpAddr;
@@ -40,8 +40,9 @@ pub fn backend(option: Option<&str>) -> anyhow::Result<Backend> {
     .map_err(anyhow::Error::msg)
 }
 
-/// What the engine looks at, out of what the platform says. The DNS servers
-/// and the addresses of the interface are left out: they tell a change, and
+/// What the engine looks at, out of what the platform says: the primary
+/// interface, the Wi-Fi link, the IPv4 and IPv6 sides and the DNS servers.
+/// The addresses of the interface are left out: they tell a change, and
 /// nothing is matched against them.
 pub fn facts_of(snapshot: &Snapshot) -> NetworkFacts {
     NetworkFacts {
@@ -59,6 +60,16 @@ pub fn facts_of(snapshot: &Snapshot) -> NetworkFacts {
             ssid: wifi.ssid.clone(),
             bssid: wifi.bssid.clone(),
         }),
+        v4: snapshot.v4.as_ref().map(|v4| Ipv4Facts {
+            interface: v4.interface.clone(),
+            address: v4.address,
+            router: v4.router,
+        }),
+        v6: snapshot.v6.as_ref().map(|v6| Ipv6Facts {
+            interface: v6.interface.clone(),
+            address: v6.address,
+        }),
+        dns: snapshot.dns.clone(),
     }
 }
 
@@ -68,6 +79,9 @@ pub fn facts_of(snapshot: &Snapshot) -> NetworkFacts {
 pub struct NetworkChange {
     pub facts: NetworkFacts,
     pub ipv6_usable: bool,
+    /// Only the IPv6 privacy address rotated: the facts are refreshed without
+    /// the engine treating it as another network (phase 5 M4 design 3.4).
+    pub silent: bool,
 }
 
 /// Whether the network has IPv6 the enhanced mode can use (`ipv6-vif = auto`,
@@ -302,7 +316,10 @@ async fn follow<C, A, F>(
 
 /// Whether a read says nothing of where the machine is.
 fn knows_nothing(snapshot: &Snapshot) -> bool {
-    snapshot.primary.is_none() && snapshot.wifi.is_none()
+    snapshot.primary.is_none()
+        && snapshot.wifi.is_none()
+        && snapshot.v4.is_none()
+        && snapshot.v6.is_none()
 }
 
 /// Waits until a read of the network is due: a hint has come, and no read was
@@ -343,17 +360,29 @@ async fn tell<C>(
     told: &mut Snapshot,
     now: Snapshot,
 ) -> bool {
+    let silent = now.same_network(told);
     let facts = facts_of(&now);
-    // what differs, not what it is: the values say where the machine is
-    tracing::debug!(
-        facts = facts_of(told) != facts,
-        dns_servers = told.dns != now.dns,
-        addresses = told.addresses != now.addresses,
-        "the network is not what it was"
-    );
+    if silent {
+        // only a privacy address of IPv6 rotated: nothing says where the
+        // machine is, and the engine refreshes the facts without treating it
+        // as another network (phase 5 M4 design 3.4)
+        tracing::debug!(
+            ipv6_privacy_refresh = true,
+            "ipv6 address rotated; refreshing network facts silently"
+        );
+    } else {
+        // what differs, not what it is: the values say where the machine is
+        tracing::debug!(
+            facts = facts_of(told) != facts,
+            dns_servers = told.dns != now.dns,
+            addresses = told.addresses != now.addresses,
+            "the network is not what it was"
+        );
+    }
     let change = NetworkChange {
         facts,
         ipv6_usable: ipv6_usable(&now),
+        silent,
     };
     *told = now;
     changes.send(wrap(change)).await.is_ok()
@@ -385,6 +414,7 @@ mod tests {
             }),
             dns: vec![ip("192.0.2.53")],
             addresses: vec![ip("192.0.2.10")],
+            ..Snapshot::default()
         }
     }
 
@@ -398,6 +428,7 @@ mod tests {
         NetworkChange {
             facts: facts_of(snapshot),
             ipv6_usable: ipv6_usable(snapshot),
+            silent: false,
         }
     }
 
@@ -581,21 +612,57 @@ mod tests {
     }
 
     /// The DNS servers and the addresses of the interface are part of the
-    /// network: a change of those alone is told, though the engine is told
-    /// the same thing it knew.
+    /// network: a change of those alone is told, and the facts carry the new
+    /// DNS servers (the addresses are not in them).
     #[tokio::test(start_paused = true)]
     async fn a_change_of_the_dns_servers_or_the_addresses_alone_is_told() {
         let mut world = World::start(on_wifi("start")).await;
         let mut moved_dns = on_wifi("start");
         moved_dns.dns = vec![ip("192.0.2.54")];
         world.change(Some(moved_dns.clone())).await;
-        assert_eq!(world.told(), [told_of("start")]);
+        assert_eq!(world.told(), [told_of_snapshot(&moved_dns)]);
 
         pass(Duration::from_secs(2)).await;
         let mut moved_address = moved_dns;
         moved_address.addresses = vec![ip("192.0.2.11")];
-        world.change(Some(moved_address)).await;
-        assert_eq!(world.told(), [told_of("start")]);
+        world.change(Some(moved_address.clone())).await;
+        assert_eq!(world.told(), [told_of_snapshot(&moved_address)]);
+    }
+
+    /// The one interface, with an IPv6 address.
+    fn on_ipv6(address: &str) -> Snapshot {
+        let mut snapshot = on_wifi("start");
+        snapshot.v6 = Some(netenv::V6 {
+            interface: "wlan0".to_string(),
+            address: Some(address.parse().unwrap()),
+        });
+        snapshot
+    }
+
+    /// A privacy address rotating its low 64 bits is the same network: the
+    /// facts are sent as a silent change, with the new address. A different
+    /// /64 prefix is another network, told as any.
+    #[tokio::test(start_paused = true)]
+    async fn follow_emits_silent_change_on_ipv6_privacy_rotation_and_non_silent_on_prefix_change() {
+        let mut world = World::start(on_ipv6("2001:db8:0:7:1111:2222:3333:4444")).await;
+        world
+            .change(Some(on_ipv6("2001:db8:0:7:5555:6666:7777:8888")))
+            .await;
+        let told = world.told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].silent, "only the privacy address rotated: {told:?}");
+        assert_eq!(
+            told[0].facts.v6.as_ref().unwrap().address,
+            Some("2001:db8:0:7:5555:6666:7777:8888".parse().unwrap())
+        );
+
+        pass(Duration::from_secs(2)).await;
+        world
+            .change(Some(on_ipv6("2001:db8:0:8:5555:6666:7777:8888")))
+            .await;
+        let told = world.told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(!told[0].silent, "another /64 prefix: {told:?}");
     }
 
     /// A network that cannot be read is not a network that is not known: the
@@ -956,6 +1023,38 @@ mod tests {
         let mut hidden = on_wifi("Home");
         hidden.wifi.as_mut().unwrap().ssid = None;
         assert_eq!(facts_of(&hidden).wifi.unwrap().ssid, None);
+    }
+
+    /// A real IPv6-only network has no IPv4 side, though its interface still
+    /// holds a link-local or a local IPv4 address: `facts_of` maps what the
+    /// platform says and fabricates nothing (phase 5 M4 design 3.5).
+    #[test]
+    fn facts_of_does_not_fabricate_v4_on_ipv6_only_network_with_local_v4_addresses() {
+        let snapshot = Snapshot {
+            primary: Some(netenv::Primary {
+                interface: "wlan0".to_string(),
+                kind: netenv::NetKind::Wifi,
+                routers: vec![ip("fe80::1")],
+            }),
+            dns: vec![ip("192.0.2.53"), ip("2001:db8::53")],
+            addresses: vec![ip("169.254.10.20"), ip("192.168.1.2")],
+            v4: None,
+            v6: Some(netenv::V6 {
+                interface: "wlan0".to_string(),
+                address: Some("2001:db8::9".parse().unwrap()),
+            }),
+            ..Snapshot::default()
+        };
+        let facts = facts_of(&snapshot);
+        assert_eq!(facts.v4, None, "no IPv4 default route, no IPv4 side");
+        assert_eq!(
+            facts.v6,
+            Some(rurge_config::Ipv6Facts {
+                interface: "wlan0".to_string(),
+                address: Some("2001:db8::9".parse().unwrap()),
+            })
+        );
+        assert_eq!(facts.dns, vec![ip("192.0.2.53"), ip("2001:db8::53")]);
     }
 
     /// `ipv6-vif = auto` needs both an IPv6 gateway and a global IPv6 address

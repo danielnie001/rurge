@@ -807,6 +807,7 @@ mod tests {
                 ssid: ssid.map(str::to_string),
                 bssid: bssid.map(str::to_string),
             }),
+            ..NetworkFacts::default()
         }
     }
 

@@ -1070,6 +1070,7 @@ external-policy-modifier=\"password=hunter2\"",
                 ssid: ssid.map(str::to_string),
                 bssid: bssid.map(str::to_string),
             }),
+            ..NetworkFacts::default()
         }
     }
 

@@ -174,6 +174,7 @@ async fn a_rebuilt_registry_still_sees_the_network() {
             routers: Vec::new(),
         }),
         wifi: None,
+        ..NetworkFacts::default()
     });
     assert_eq!(selected().as_deref(), Some("A"));
     std::fs::write(&nodes, "N1 = http, n1.test, 80\nN2 = http, n2.test, 80\n").unwrap();

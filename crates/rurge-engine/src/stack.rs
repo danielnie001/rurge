@@ -605,6 +605,7 @@ mod tests {
                 ssid: Some(ssid.to_string()),
                 bssid: None,
             }),
+            ..NetworkFacts::default()
         }
     }
 
@@ -616,6 +617,7 @@ mod tests {
                 routers: Vec::new(),
             }),
             wifi: None,
+            ..NetworkFacts::default()
         }
     }
 

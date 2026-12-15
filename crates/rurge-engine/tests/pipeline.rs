@@ -577,6 +577,7 @@ async fn a_subnet_rule_follows_the_network_the_engine_is_on() {
             routers: Vec::new(),
         }),
         wifi: None,
+        ..NetworkFacts::default()
     });
     let (head, _) = get_via_proxy(h.http(), &url).await;
     assert!(head.is_empty(), "rejected: {head}");
