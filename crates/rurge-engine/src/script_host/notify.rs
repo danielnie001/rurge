@@ -28,7 +28,10 @@ pub struct NotificationEvent {
 
 impl fmt::Debug for NotificationEvent {
     /// What each text is like and how many options there are; never a text and
-    /// never an option's value (design 6.3, P5-D24).
+    /// never an option's value (design 6.3, P5-D24). The posting script is
+    /// named as the log lines name it: a text that is no name — a URL with a
+    /// token in it — prints as `<script>`, while the field itself keeps the
+    /// name the daemon runs the notification event scripts with.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fn len(text: &Option<String>) -> Option<usize> {
             text.as_ref().map(String::len)
@@ -42,7 +45,10 @@ impl fmt::Debug for NotificationEvent {
                 "script_options_keys",
                 &self.script_options.as_ref().map(serde_json::Map::len),
             )
-            .field("source_script", &self.source_script)
+            .field(
+                "source_script",
+                &self.source_script.as_deref().map(super::safe_name),
+            )
             .finish()
     }
 }
@@ -351,12 +357,32 @@ mod tests {
         assert!(shown.contains("source_script: Some(\"mine\")"), "{shown}");
         drop(events);
 
+        // a script the profile may name by a URL with a token in it: the event
+        // keeps the name for the daemon, the printed form says `<script>`
+        let url = "https://example.com/s.js?token=S3CR3T";
+        assert_eq!(
+            hub.post(&caller(url, false), Notification::default(), None)
+                .unwrap(),
+            "rurge-script-2"
+        );
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let named = &events[1];
+        assert_eq!(named.source_script.as_deref(), Some(url));
+        let shown = format!("{named:?}");
+        assert!(!shown.contains("S3CR3T"), "{shown}");
+        assert!(
+            shown.contains("source_script: Some(\"<script>\")"),
+            "{shown}"
+        );
+        drop(events);
+
         hub.clear_sink();
         hub.post(&caller("mine", false), Notification::default(), None)
             .unwrap();
         assert_eq!(
             sink.0.lock().unwrap().len(),
-            1,
+            2,
             "nothing goes to a cleared sink"
         );
     }
