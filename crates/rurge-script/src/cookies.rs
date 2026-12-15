@@ -272,6 +272,18 @@ impl CookieJar {
         )
     }
 
+    /// The `Cookie` header of `header_for` at the clock of this process: the
+    /// engine's `$httpClient` has no clock of its own (`phase 5 M4 design
+    /// 7.5`).
+    pub fn header_for_now(&self, script: &str, url: &Url) -> Option<String> {
+        self.header_for(script, url, Utc::now())
+    }
+
+    /// `store_from_headers` at the clock of this process (design 7.5).
+    pub fn store_from_headers_now(&self, script: &str, url: &Url, set_cookies: &[&[u8]]) {
+        self.store_from_headers(script, url, set_cookies, Utc::now());
+    }
+
     /// How many cookies the bucket of `script` holds that are not expired now
     /// (design 7.5); the tests read it, the engine does not.
     pub fn len_for(&self, script: &str) -> usize {

@@ -224,6 +224,14 @@ pub struct EngineShared {
     /// reloads. `rurge run` registers the sink that runs the notification
     /// event scripts.
     pub notifications: Arc<crate::script_host::NotificationHub>,
+    /// The cookies `$httpClient` keeps for each script (`phase 5 M4 design
+    /// 7.5`): in memory only, kept across reloads and lost when the process
+    /// ends.
+    pub script_cookies: Arc<rurge_script::cookies::CookieJar>,
+    /// The trust anchors `$httpClient` verifies an origin's certificate
+    /// against when `EngineShared::roots` is `None` (`phase 5 M4 design 7.6`):
+    /// the union of the operating system's store, read once.
+    pub http_client_roots: Arc<std::sync::OnceLock<Arc<RootCertStore>>>,
 }
 
 impl EngineShared {
@@ -244,6 +252,8 @@ impl EngineShared {
             rewrite: Arc::new(rurge_http::RewriteCounters::default()),
             capture: rurge_http::capture::CaptureStore::new(rurge_http::capture::Limits::default()),
             notifications: Arc::new(crate::script_host::NotificationHub::new()),
+            script_cookies: Arc::new(rurge_script::cookies::CookieJar::new()),
+            http_client_roots: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }

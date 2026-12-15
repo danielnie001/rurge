@@ -7,7 +7,13 @@
 //! back into it, so no reference cycle forms; the control surface is held by
 //! the engine as a `Weak` (`Engine::attach_control`).
 
+pub(crate) mod http_client;
 pub mod notify;
+pub(crate) mod policy;
+#[cfg(test)]
+pub(crate) mod refusals;
+#[cfg(test)]
+pub(crate) mod testing;
 
 pub use notify::{NotificationEvent, NotificationHub, NotificationSink};
 
@@ -46,9 +52,8 @@ impl EngineScriptHost {
         EngineScriptHost { engine, logs }
     }
 
-    /// The engine behind this host: what the `$httpClient` routing of M4a's
-    /// task 5 reads the generation and the registry with.
-    #[allow(dead_code)]
+    /// The engine behind this host: what the `$httpClient` routing reads the
+    /// generation and the registry with.
     pub(crate) fn engine(&self) -> &Arc<Engine> {
         &self.engine
     }
@@ -251,12 +256,32 @@ impl ScriptHost for EngineScriptHost {
 
     fn http_request<'a>(
         &'a self,
-        _caller: &'a ScriptCaller,
-        _budget: &'a HttpRunBudget,
-        _request: HttpRequest,
+        caller: &'a ScriptCaller,
+        budget: &'a HttpRunBudget,
+        request: HttpRequest,
     ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
-        Box::pin(async { Err(HttpError::Other("not implemented".to_string())) })
+        Box::pin(http_client::execute(
+            self.engine(),
+            caller,
+            budget,
+            request,
+            rurge_script::host::HTTP_BODY_MAX,
+        ))
     }
+}
+
+/// Whether the code now running is inside a `$httpClient` request
+/// (`phase 5 M4 design 7.4`). A `SCRIPT` rule or a `[Host] script:` lookup
+/// that would start another script reads this first and keeps out of the way,
+/// so a script that asks the engine for a route cannot wait on itself.
+#[allow(dead_code)]
+pub(crate) fn in_script_http() -> bool {
+    IN_SCRIPT_HTTP.try_with(|inside| *inside).unwrap_or(false)
+}
+
+tokio::task_local! {
+    /// `true` for the whole of one `$httpClient` request.
+    pub(crate) static IN_SCRIPT_HTTP: bool;
 }
 
 /// What is left of a logbook text over `RECORD_MAX`, cut on a character's edge

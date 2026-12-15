@@ -1840,6 +1840,34 @@ pub(crate) fn settle(handle: &SessionHandle, refused: &Refused) {
     }
 }
 
+/// The address `[Host]` pins for the target of a proxy-bound session, when
+/// `[General] use-local-host-item-for-proxy` asks for it (FR-DNS-07): one of
+/// them, drawn anew for every session, when the entry lists several. A name
+/// with no address entry, a non-proxy target and an option that is off all
+/// pin nothing. `route_session` and `$httpClient` read it alike, so the three
+/// routes of `phase 5 M4 design 7.4` reach a policy the same way.
+pub(crate) fn pin_local_host_for_proxy(
+    rt: &Runtime,
+    target: &Target,
+    is_proxy: bool,
+) -> Option<IpAddr> {
+    if !is_proxy || !rt.config.general.use_local_host_item_for_proxy {
+        return None;
+    }
+    let HostName::Domain(name) = &target.host else {
+        return None;
+    };
+    rt.stack
+        .resolver
+        .host_lookup(name)
+        .and_then(|hit| match hit.action {
+            rurge_dns::hosts::HostAction::Ips(ips) => {
+                ips.get(rurge_policy::random_below(ips.len())).copied()
+            }
+            _ => None,
+        })
+}
+
 impl Engine {
     /// The rules and the policy (design 8.4, routing), up to the attempts in
     /// line; the dial itself is `dial_route`. A refusal comes back unfinished:
@@ -1895,25 +1923,12 @@ impl Engine {
         let mut target = Target::new(handle.session().dst_host.clone(), handle.session().dst_port);
         // FR-DNS-07: a proxy normally gets the name and resolves it itself;
         // with `use-local-host-item-for-proxy`, an address pinned in [Host]
-        // goes to the proxy instead: one of them, drawn anew for every
-        // session, when the entry lists several. Alias / server items leave
-        // the name alone.
-        let pinned_ip = match &target.host {
-            HostName::Domain(name)
-                if resolution.terminal == rurge_policy::TerminalKind::Proxy
-                    && rt.config.general.use_local_host_item_for_proxy =>
-            {
-                rt.stack
-                    .resolver
-                    .host_lookup(name)
-                    .and_then(|hit| match hit.action {
-                        rurge_dns::hosts::HostAction::Ips(ips) => {
-                            ips.get(rurge_policy::random_below(ips.len())).copied()
-                        }
-                        _ => None,
-                    })
-            }
-            _ => None,
+        // goes to the proxy instead. Alias / server items leave the name
+        // alone.
+        let pinned_ip = if resolution.terminal == rurge_policy::TerminalKind::Proxy {
+            pin_local_host_for_proxy(rt, &target, true)
+        } else {
+            None
         };
         let pinned = pinned_ip.is_some();
         if let Some(ip) = pinned_ip {
@@ -1943,11 +1958,25 @@ impl Engine {
 
     /// Dials what `route_session` chose (`P4`): the attempts in line, each
     /// with its share of the time that is left, and the failure mapped the way
-    /// it was.
+    /// it was. `CONNECT_TIMEOUT` is what a session of the listeners gets.
     pub(crate) async fn dial_route(
         &self,
         handle: &Arc<SessionHandle>,
         way: Way,
+    ) -> Result<(BoxedStream, Option<Vec<(String, String)>>), Refused> {
+        self.dial_route_with_timeout(handle, way, CONNECT_TIMEOUT)
+            .await
+    }
+
+    /// `dial_route` with a connect time of the caller's: `$httpClient` spends
+    /// what is left of the request's own deadline on the dial (`phase 5 M4
+    /// design 7.4`). Even a lone attempt is bounded, because an outbound need
+    /// not honour `ConnectOpts::timeout` itself.
+    pub(crate) async fn dial_route_with_timeout(
+        &self,
+        handle: &Arc<SessionHandle>,
+        way: Way,
+        budget: Duration,
     ) -> Result<(BoxedStream, Option<Vec<(String, String)>>), Refused> {
         let Way {
             target,
@@ -1968,18 +1997,14 @@ impl Engine {
             }
             // every try gets its share of the time that is left
             let timeout = match attempts.len() {
-                1 => CONNECT_TIMEOUT,
-                n => CONNECT_TIMEOUT.saturating_sub(begun.elapsed()) / (n - k) as u32,
+                1 => budget,
+                n => budget.saturating_sub(begun.elapsed()) / (n - k) as u32,
             };
             let opts = ConnectOpts { timeout };
             let connecting = connect_through(&attempt.outbound, &target, may_forward, &opts);
-            let connected = if attempts.len() == 1 {
-                connecting.await
-            } else {
-                tokio::time::timeout(timeout, connecting)
-                    .await
-                    .unwrap_or(Err(OutboundError::Timeout))
-            };
+            let connected = tokio::time::timeout(timeout, connecting)
+                .await
+                .unwrap_or(Err(OutboundError::Timeout));
             let e = match connected {
                 Ok((stream, forward)) => {
                     handle.mark_connected();
