@@ -35,8 +35,20 @@ async fn http_connect_with_and_without_credentials() {
         .await
         .err()
         .expect("wrong credentials are refused");
+    // sing-box writes HTTP 407 and immediately calls
+    // `N.CloseOnHandshakeFailure`, which sets `SO_LINGER(0)` on plain TCP
+    // before closing. On Windows loopback the resulting RST can beat
+    // `read_head` and drop the unread 407 bytes, turning the refusal into
+    // `handshake_io`'s closed-connection proxy error (the exact 407 status
+    // line parsing is covered deterministically by
+    // `rurge_proto::http::tests::refusals_become_proxy_errors`).
     assert!(
-        matches!(&refused, OutboundError::Proxy(m) if m.starts_with("http proxy answered 407")),
+        matches!(
+            &refused,
+            OutboundError::Proxy(m)
+                if m.starts_with("http proxy answered 407")
+                    || m == "http proxy closed the connection during CONNECT"
+        ),
         "{refused}"
     );
 }
