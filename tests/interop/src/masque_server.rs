@@ -1,18 +1,20 @@
 //! masque-server v0.13.0 (Vincent-bin/masque-server, MIT) as a child process
 //! on the loopback: the reference for `masque` (phase 2 M7 design 7.4,
-//! M7-D6). It is built for Linux only: elsewhere a missing binary is always
-//! a skip, even with `RURGE_INTEROP_REQUIRED=1`. The same rules as for
-//! sing-box apply: nothing is downloaded or installed here, and the rendered
-//! configuration listens on 127.0.0.1 only — one HTTP/3 listener, no
-//! observability endpoint, and no CONNECT-IP, which would open a TUN device.
-//! It has no TCP port to probe: it is up once its log says so.
+//! M7-D6). It is built for Linux only, and since 2026-12-16 (CI run
+//! 49690864370) the upstream GitHub repository has returned HTTP 404, so a
+//! missing binary skips on every platform even with
+//! `RURGE_INTEROP_REQUIRED=1` until a replacement reference is adopted. The
+//! same rules as for sing-box apply: nothing is downloaded or installed here,
+//! and the rendered configuration listens on 127.0.0.1 only — one HTTP/3
+//! listener, no observability endpoint, and no CONNECT-IP, which would open a
+//! TUN device. It has no TCP port to probe: it is up once its log says so.
 //!
 //! The server lets nobody in without Basic credentials, checked against
 //! Argon2id hashes: its one user is the one its own end-to-end tests use.
 //! Its target policy refuses loopback and private addresses unless told
 //! otherwise, which the loopback echoes need.
 
-use crate::{REQUIRED_ENV, Reference, TlsFiles, free_udp_port, toml_path, toml_string};
+use crate::{Reference, TlsFiles, free_udp_port, toml_path, toml_string};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -40,18 +42,20 @@ pub fn locate() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// The binary — or `None` after saying why `test` is skipped. With
-/// `RURGE_INTEROP_REQUIRED=1` (CI) a missing binary is a failure on Linux,
-/// the only platform masque-server is built for.
+/// The binary — or `None` after saying why `test` is skipped.
+///
+/// Historically `RURGE_INTEROP_REQUIRED=1` failed on Linux when the binary was
+/// absent. Upstream `Vincent-bin/masque-server` returned HTTP 404 in CI run
+/// 49690864370 (2026-12-16), so CI paused downloading it and a missing binary
+/// now skips on every platform until a replacement reference (e.g. sing-box
+/// 1.15 stable) is adopted. Setting `RURGE_TEST_MASQUE_SERVER` or placing
+/// `masque-server` on `PATH` still runs the tests locally.
 pub fn masque_server_or_skip(test: &str) -> Option<PathBuf> {
     if let Some(path) = locate() {
         return Some(path);
     }
-    if cfg!(target_os = "linux") && std::env::var(REQUIRED_ENV).as_deref() == Ok("1") {
-        panic!("{REQUIRED_ENV}=1 but no masque-server was found ({BINARY_ENV} or PATH)");
-    }
     eprintln!(
-        "skipping {test}: no masque-server ({BINARY_ENV} or PATH; Linux only); see tests/interop/README.md"
+        "skipping {test}: no masque-server ({BINARY_ENV} or PATH; upstream repo 404 since 2026-12-16); see tests/interop/README.md"
     );
     None
 }

@@ -70,7 +70,13 @@ jobs:
           fi
           mkdir -p sing-box
           case "$asset" in
-            *.zip) unzip -q "$asset" -d sing-box ;;
+            *.zip)
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -q "$asset" -d sing-box
+              else
+                powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$asset' -DestinationPath 'sing-box' -Force"
+              fi
+              ;;
             *)     tar -xzf "$asset" -C sing-box ;;
           esac
           bin=$(find "$PWD/sing-box" -type f \( -name sing-box -o -name sing-box.exe \) | head -n 1)
@@ -102,7 +108,11 @@ jobs:
             exit 1
           fi
           mkdir -p xray
-          unzip -q "$asset" -d xray
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q "$asset" -d xray
+          else
+            powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$asset' -DestinationPath 'xray' -Force"
+          fi
           bin=$(find "$PWD/xray" -type f \( -name xray -o -name xray.exe \) | head -n 1)
           [ -n "$bin" ] || { echo "no xray binary in $asset"; exit 1; }
           chmod +x "$bin"
@@ -133,7 +143,13 @@ jobs:
           fi
           mkdir -p shadowsocks-rust
           case "$asset" in
-            *.zip) unzip -q "$asset" -d shadowsocks-rust ;;
+            *.zip)
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -q "$asset" -d shadowsocks-rust
+              else
+                powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$asset' -DestinationPath 'shadowsocks-rust' -Force"
+              fi
+              ;;
             *)     tar -xJf "$asset" -C shadowsocks-rust ;;
           esac
           bin=$(find "$PWD/shadowsocks-rust" -type f \( -name ssserver -o -name ssserver.exe \) | head -n 1)
@@ -220,8 +236,11 @@ jobs:
           [ -n "$bin" ] || { echo "no trusttunnel_endpoint binary in $asset"; exit 1; }
           chmod +x "$bin"
           echo "RURGE_TEST_TRUSTTUNNEL=$bin" >> "$GITHUB_ENV"
+      # Paused on 2026-12-16 (CI run 49690864370): upstream GitHub repo
+      # Vincent-bin/masque-server returned HTTP 404. Restore when sing-box 1.15
+      # stable or a replacement MASQUE reference server is adopted.
       - name: Install masque-server for the MASQUE interoperability tests
-        if: runner.os == 'Linux'
+        if: false
         continue-on-error: true
         shell: bash
         run: |
@@ -267,7 +286,13 @@ jobs:
           fi
           mkdir -p dnsproxy
           case "$asset" in
-            *.zip) unzip -q "$asset" -d dnsproxy ;;
+            *.zip)
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -q "$asset" -d dnsproxy
+              else
+                powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$asset' -DestinationPath 'dnsproxy' -Force"
+              fi
+              ;;
             *)     tar -xzf "$asset" -C dnsproxy ;;
           esac
           bin=$(find "$PWD/dnsproxy" -type f \( -name dnsproxy -o -name dnsproxy.exe \) | head -n 1)
@@ -332,7 +357,11 @@ jobs:
           mkdir -p mihomo
           case "$asset" in
             *.zip)
-              unzip -q "$asset" -d mihomo
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -q "$asset" -d mihomo
+              else
+                powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$asset' -DestinationPath 'mihomo' -Force"
+              fi
               bin=$(find "$PWD/mihomo" -type f -name '*.exe' | head -n 1)
               ;;
             *)
