@@ -298,6 +298,20 @@ fn try_js_string<'js>(
     }
 }
 
+/// Maximum depth of nested exceptions inspected while checking for OOM or
+/// uncatchable interrupt errors inside `console.log` fallback formatting.
+const MAX_EXCEPTION_INSPECT_DEPTH: usize = 16;
+
+fn clear_benign_exceptions<'js>(ctx: &Ctx<'js>, state: &RunState) -> Option<rquickjs::Error> {
+    while ctx.has_exception() {
+        let pending = ctx.catch();
+        if state.interrupted() || pending.is_uncatchable_error() {
+            return Some(ctx.throw(pending));
+        }
+    }
+    None
+}
+
 /// Re-raises interrupt, `Allocation`, and OOM errors so fallback formatting
 /// never swallows fatal runtime termination conditions.
 fn propagate_if_fatal<'js>(
@@ -318,26 +332,38 @@ fn propagate_if_fatal<'js>(
         return Some(Exception::throw_internal(ctx, "interrupted"));
     }
     if matches!(err, rquickjs::Error::Exception) || ctx.has_exception() {
-        let caught = ctx.catch();
-        if caught.is_uncatchable_error() {
-            return Some(ctx.throw(caught));
+        let mut seen: Vec<Value<'js>> = Vec::new();
+        let mut current = ctx.catch();
+        for _ in 0..MAX_EXCEPTION_INSPECT_DEPTH {
+            if state.interrupted() || current.is_uncatchable_error() {
+                return Some(ctx.throw(current));
+            }
+            if seen.contains(&current) {
+                break;
+            }
+            seen.push(current.clone());
+            if is_oom_value(&current) {
+                if let Some(fatal) = clear_benign_exceptions(ctx, state) {
+                    return Some(fatal);
+                }
+                return Some(ctx.throw(current));
+            }
+            if state.interrupted() {
+                if let Some(fatal) = clear_benign_exceptions(ctx, state) {
+                    return Some(fatal);
+                }
+                return Some(ctx.throw(current));
+            }
+            if !ctx.has_exception() {
+                return None;
+            }
+            current = ctx.catch();
         }
-        let oom = is_oom_value(&caught);
-        if ctx.has_exception() {
-            let nested = ctx.catch();
-            if state.interrupted() || nested.is_uncatchable_error() {
-                return Some(ctx.throw(nested));
-            }
-            let nested_oom = is_oom_value(&nested);
-            if ctx.has_exception() {
-                let _ = ctx.catch();
-            }
-            if nested_oom || state.interrupted() {
-                return Some(ctx.throw(nested));
-            }
+        if state.interrupted() || current.is_uncatchable_error() {
+            return Some(ctx.throw(current));
         }
-        if oom || state.interrupted() {
-            return Some(ctx.throw(caught));
+        if let Some(fatal) = clear_benign_exceptions(ctx, state) {
+            return Some(fatal);
         }
         return None;
     }
@@ -881,7 +907,11 @@ mod tests {
             "#,
             None,
         );
-        let (outcome, _) = run_with_runner(executor, looping_getter_job, Duration::from_millis(80));
+        let (outcome, _) = run_with_runner(
+            Arc::clone(&executor),
+            looping_getter_job,
+            Duration::from_millis(80),
+        );
         assert_eq!(outcome, Outcome::Timeout);
 
         // 3. Thrown Error whose `message` getter hits OOM must propagate OutOfMemory.
@@ -898,8 +928,91 @@ mod tests {
             "#,
             None,
         );
-        let (outcome, _) = run_with_runner(small_mem, oom_getter_job, Duration::from_secs(5));
+        let (outcome, _) = run_with_runner(
+            Arc::clone(&small_mem),
+            oom_getter_job,
+            Duration::from_secs(5),
+        );
         assert_eq!(outcome, Outcome::OutOfMemory);
+
+        // 4. Depth-2 nested `evil1 -> evil2 -> OOM` must propagate OutOfMemory.
+        let depth2_oom_job = make_event_job(
+            "console_depth2_oom_msg_getter",
+            r#"
+                const evil2 = new Error("inner");
+                Object.defineProperty(evil2, "message", {
+                    get() { new Uint8Array(16 * 1024 * 1024); return "never"; }
+                });
+                const evil1 = new Error("outer");
+                Object.defineProperty(evil1, "message", {
+                    get() { throw evil2; }
+                });
+                console.log({ toJSON() { throw evil1; } });
+                $done();
+            "#,
+            None,
+        );
+        let (outcome, _) = run_with_runner(small_mem, depth2_oom_job, Duration::from_secs(5));
+        assert_eq!(outcome, Outcome::OutOfMemory);
+
+        // 5. Depth-2 nested `evil1 -> evil2 -> loop` must propagate Timeout.
+        let depth2_timeout_job = make_event_job(
+            "console_depth2_loop_msg_getter",
+            r#"
+                const evil2 = new Error("inner");
+                Object.defineProperty(evil2, "message", {
+                    get() { while (true) {} }
+                });
+                const evil1 = new Error("outer");
+                Object.defineProperty(evil1, "message", {
+                    get() { throw evil2; }
+                });
+                console.log({ toJSON() { throw evil1; } });
+                $done();
+            "#,
+            None,
+        );
+        let (outcome, _) = run_with_runner(
+            Arc::clone(&executor),
+            depth2_timeout_job,
+            Duration::from_millis(80),
+        );
+        assert_eq!(outcome, Outcome::Timeout);
+
+        // 6. Self-throwing `Error` whose `message` getter re-throws itself must not
+        // spin or leak a pending exception.
+        let self_throw_job = make_event_job(
+            "console_self_throw_msg_getter",
+            r#"
+                const selfThrow = new Error("cycle");
+                Object.defineProperty(selfThrow, "message", {
+                    get() { throw selfThrow; }
+                });
+                console.log({ toJSON() { throw selfThrow; } });
+                console.log("after-self-throw");
+                $done();
+            "#,
+            None,
+        );
+        let (outcome, elapsed) = run_with_runner(executor, self_throw_job, Duration::from_secs(5));
+        assert_eq!(outcome, Outcome::Done);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "self-throwing message getter spun too long: {elapsed:?}"
+        );
+        let self_log =
+            std::fs::read_to_string(script_log_file(dir.path(), "console_self_throw_msg_getter"))
+                .unwrap();
+        let self_lines: Vec<&str> = self_log.lines().collect();
+        assert_eq!(self_lines.len(), 2, "{self_lines:?}");
+        assert!(
+            self_lines[0].ends_with("] [object Object]"),
+            "{self_lines:?}"
+        );
+        assert!(
+            self_lines[1].ends_with("] after-self-throw"),
+            "{self_lines:?}"
+        );
     }
 
     #[test]
