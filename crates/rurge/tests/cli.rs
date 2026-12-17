@@ -65,7 +65,9 @@ fn rurge_command() -> Command {
         .env("RURGE_ENHANCED_BACKEND", "off")
         .env_remove("RURGE_DATA_DIR")
         .env_remove("RURGE_LOG_FILE")
-        .env_remove("RURGE_WINTUN_DLL");
+        .env_remove("RURGE_WINTUN_DLL")
+        .env_remove("RURGE_SCRIPT_CONCURRENCY")
+        .env_remove("RURGE_SCRIPT_MEMORY_LIMIT");
     cmd
 }
 
@@ -80,7 +82,9 @@ fn rurge_process() -> std::process::Command {
         .env("RURGE_ENHANCED_BACKEND", "off")
         .env_remove("RURGE_DATA_DIR")
         .env_remove("RURGE_LOG_FILE")
-        .env_remove("RURGE_WINTUN_DLL");
+        .env_remove("RURGE_WINTUN_DLL")
+        .env_remove("RURGE_SCRIPT_CONCURRENCY")
+        .env_remove("RURGE_SCRIPT_MEMORY_LIMIT");
     cmd
 }
 
@@ -9989,6 +9993,314 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
                 "removing the module should let the request through again"
             );
             assert_eq!(target.hits("/x"), 3, "the server was asked once more");
+        }
+    }
+
+    mod scripts {
+        use super::*;
+        use rurge_script::store::{Identity, Store};
+        use serde_json::{Value, json};
+
+        fn network_snapshot(ssid: &str, router: &str) -> Value {
+            json!({
+                "primary": { "interface": "en0", "kind": "wifi", "routers": [router] },
+                "wifi": { "interface": "en0", "ssid": ssid },
+                "dns": ["192.0.2.53"],
+                "addresses": ["192.0.2.10"],
+            })
+        }
+
+        fn read_script_log(logs_dir: &Path, name_prefix: &str) -> Option<String> {
+            let entries = std::fs::read_dir(logs_dir).ok()?;
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(file_name) = file_name.to_str() else {
+                    continue;
+                };
+                if file_name.starts_with(&format!("{name_prefix}-")) && file_name.ends_with(".log")
+                {
+                    return std::fs::read_to_string(entry.path()).ok();
+                }
+            }
+            None
+        }
+
+        fn has_session_prefixed_line(content: &str, rest: &str) -> bool {
+            content.lines().any(|line| {
+                let Some(after_open) = line.strip_prefix('[') else {
+                    return false;
+                };
+                let Some((hex, tail)) = after_open.split_once("] ") else {
+                    return false;
+                };
+                hex.len() == 8
+                    && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    && tail == rest
+            })
+        }
+
+        #[test]
+        fn daemon_runs_started_reloaded_network_cron_and_debug_scripts() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let data = root.join("data");
+            let net_file = root.join("network.json");
+            let daemon_log = root.join("rurge.log");
+            put_network(&net_file, &network_snapshot("Office", "192.0.2.1"));
+
+            let start_js = root.join("start.js");
+            let reload_js = root.join("reload.js");
+            let net_js = root.join("net.js");
+            let cron_js = root.join("cron.js");
+
+            std::fs::write(
+                &start_js,
+                concat!(
+                    "console.log(\"started\", $environment.system, $script.type, $event.name);\n",
+                    "$persistentStore.write(JSON.stringify({\n",
+                    "  system: $environment.system,\n",
+                    "  ver: $environment[\"surge-version\"],\n",
+                    "  build: $environment[\"surge-build\"],\n",
+                    "  type: $script.type,\n",
+                    "  event: $event.name,\n",
+                    "  arg: $argument\n",
+                    "}), \"started\");\n",
+                    "$done();\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                &reload_js,
+                "$persistentStore.write(\"v1\", \"reloaded\");\n$done();\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &net_js,
+                "$persistentStore.write($event.name, \"net\");\n$done();\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &cron_js,
+                "console.log(\"cron-tick\", $cronexp);\n$persistentStore.write($cronexp, \"tick\");\n$done();\n",
+            )
+            .unwrap();
+
+            let conf = root.join("t.conf");
+            std::fs::write(
+                &conf,
+                concat!(
+                    "[General]\n",
+                    "http-listen = 127.0.0.1:0\n",
+                    "socks5-listen = 127.0.0.1:0\n",
+                    "http-api = testkey@127.0.0.1:0\n",
+                    "[Proxy]\n",
+                    "[Rule]\n",
+                    "FINAL,DIRECT\n",
+                    "[Script]\n",
+                    "on-start = type=event, event-name=engine-started, script-path=start.js, argument=\"token=S3CR3T-start\"\n",
+                    "on-reload = type=event, event-name=profile-reloaded, script-path=reload.js, debug=true\n",
+                    "on-net = type=event, event-name=network-changed, script-path=net.js\n",
+                    "tick = type=cron, cronexp=\"* * * * * *\", script-path=cron.js\n",
+                ),
+            )
+            .unwrap();
+
+            let mut cmd = rurge_run(&conf, &data);
+            cmd.args([
+                "--log-level",
+                "info",
+                "--script-concurrency",
+                "2",
+                "--script-memory-limit",
+                "64m",
+            ])
+            .arg("--log-file")
+            .arg(&daemon_log)
+            .env(
+                "RURGE_NETWORK_BACKEND",
+                format!("file:{}", net_file.display()),
+            );
+
+            let mut daemon = spawn_command(cmd);
+            let api = api_port(&daemon);
+
+            let store = Store::open(data.join("scripts").join("store"));
+            let logs_dir = data.join("scripts").join("logs");
+            let started_id = Identity::key("started").unwrap();
+            let reloaded_id = Identity::key("reloaded").unwrap();
+            let net_id = Identity::key("net").unwrap();
+            let tick_id = Identity::key("tick").unwrap();
+
+            // 1. engine-started
+            wait_until("engine-started script to write store", || {
+                store.read(&started_id).is_some()
+            });
+            let started_raw = store.read(&started_id).expect("started store entry");
+            let started: Value =
+                serde_json::from_str(&started_raw).expect("started store entry must be JSON");
+            let expected_system = rurge_config::Platform::current().system_name();
+            assert_eq!(started["system"], expected_system, "{started:#}");
+            assert_eq!(started["ver"], "5.7.0", "{started:#}");
+            assert_eq!(started["build"], "5007000", "{started:#}");
+            assert_eq!(started["type"], "event", "{started:#}");
+            assert_eq!(started["event"], "engine-started", "{started:#}");
+            assert_eq!(started["arg"], "token=S3CR3T-start", "{started:#}");
+
+            let expected_start_log = format!("started {expected_system} event engine-started");
+            wait_until("on-start script log", || {
+                read_script_log(&logs_dir, "on-start")
+                    .is_some_and(|c| has_session_prefixed_line(&c, &expected_start_log))
+            });
+
+            // 2. profile-reloaded + debug=true local disk overwrite
+            std::fs::write(
+                &reload_js,
+                "$persistentStore.write(\"v2\", \"reloaded\");\n$done();\n",
+            )
+            .unwrap();
+            let (status, reload_body) =
+                api_call(api, "POST", "/v1/profiles/reload", "testkey", Some("{}"));
+            assert_eq!(status, 200, "{reload_body}");
+            let reload_json: Value = serde_json::from_str(&reload_body).expect("reload JSON");
+            assert_eq!(reload_json["ok"], true, "{reload_json:#}");
+            wait_until("profile-reloaded script to write v2", || {
+                store.read(&reloaded_id).as_deref() == Some("v2")
+            });
+
+            // 3. network-changed via atomic file backend update
+            put_network(&net_file, &network_snapshot("Cafe", "192.0.2.2"));
+            wait_until("network-changed script to write store", || {
+                store.read(&net_id).as_deref() == Some("network-changed")
+            });
+
+            // 4. 6-field cron tick within 5 seconds + session-prefixed log line
+            let cron_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let store_ok = store.read(&tick_id).as_deref() == Some("* * * * * *");
+                let log_ok = read_script_log(&logs_dir, "tick")
+                    .is_some_and(|c| has_session_prefixed_line(&c, "cron-tick * * * * * *"));
+                if store_ok && log_ok {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < cron_deadline,
+                    "timed out waiting for cron tick store ({store_ok}) and log ({log_ok})"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            // 5. GET /v1/scripting reports all 4 scripts in order with runs >= 1 and no secrets
+            let mut scripting_body = String::new();
+            wait_until(
+                "GET /v1/scripting to report done >= 1 for all 4 scripts",
+                || {
+                    let (status, body) = api_call(api, "GET", "/v1/scripting", "testkey", None);
+                    if status != 200 {
+                        return false;
+                    }
+                    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
+                        return false;
+                    };
+                    let Some(scripts) = parsed["scripts"].as_array() else {
+                        return false;
+                    };
+                    let all_done = scripts.len() == 4
+                        && scripts.iter().all(|s| {
+                            s["runs"]["done"].as_u64().is_some_and(|n| n >= 1)
+                                && s["runs"]["queuedMs"].is_u64()
+                                && s["runs"]["ranMs"].is_u64()
+                        });
+                    if all_done {
+                        scripting_body = body;
+                    }
+                    all_done
+                },
+            );
+            let scripting_json: Value = serde_json::from_str(&scripting_body).unwrap();
+            let names: Vec<&str> = scripting_json["scripts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["name"].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                names,
+                ["on-start", "on-reload", "on-net", "tick"],
+                "{scripting_json:#}"
+            );
+            assert_eq!(
+                scripting_json["scripts"][1]["debug"], true,
+                "{scripting_json:#}"
+            );
+            assert!(!scripting_body.contains("S3CR3T"), "{scripting_body}");
+            assert!(!scripting_body.contains("argument"), "{scripting_body}");
+
+            // 6. graceful stop via POST /v1/stop
+            let (stop_status, stop_body) = api_call(api, "POST", "/v1/stop", "testkey", Some("{}"));
+            assert_eq!(stop_status, 200, "{stop_body}");
+            assert_eq!(
+                wait_for_exit(&mut daemon, 5),
+                Some(0),
+                "daemon should exit cleanly with code 0 after POST /v1/stop"
+            );
+
+            // Check daemon log and script logs did not leak the secret argument.
+            let daemon_log_text = std::fs::read_to_string(&daemon_log).unwrap_or_default();
+            assert!(!daemon_log_text.contains("S3CR3T"), "{daemon_log_text}");
+            let start_log = read_script_log(&logs_dir, "on-start").unwrap_or_default();
+            assert!(!start_log.contains("S3CR3T"), "{start_log}");
+        }
+
+        #[test]
+        fn script_cli_flags_reject_out_of_range_values() {
+            let dir = tempfile::tempdir().unwrap();
+            let conf = dir.path().join("t.conf");
+            std::fs::write(&conf, "[General]\n[Rule]\nFINAL,DIRECT\n").unwrap();
+
+            rurge_command()
+                .arg("run")
+                .arg("-c")
+                .arg(&conf)
+                .args(["--script-concurrency", "0"])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("out of range"));
+
+            rurge_command()
+                .arg("run")
+                .arg("-c")
+                .arg(&conf)
+                .args(["--script-concurrency", "65"])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("out of range"));
+
+            rurge_command()
+                .arg("run")
+                .arg("-c")
+                .arg(&conf)
+                .args(["--script-memory-limit", "512k"])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("below the minimum"));
+
+            rurge_command()
+                .arg("run")
+                .arg("-c")
+                .arg(&conf)
+                .env("RURGE_SCRIPT_CONCURRENCY", "0")
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("out of range"));
+
+            rurge_command()
+                .arg("run")
+                .arg("-c")
+                .arg(&conf)
+                .env("RURGE_SCRIPT_MEMORY_LIMIT", "512k")
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("below the minimum"));
         }
     }
 }
