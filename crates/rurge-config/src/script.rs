@@ -342,6 +342,10 @@ impl ScriptText {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn as_arc(&self) -> &Arc<str> {
+        &self.0
+    }
 }
 
 impl fmt::Debug for ScriptText {
@@ -448,7 +452,7 @@ pub(crate) fn read_texts(
 /// Reads one local script (the plan's P6 ②): a file that is not one is
 /// `NotAFile` — reading a directory gives a different error on each platform
 /// — and a file too large is not read at all.
-fn read_local(path: &Path) -> Result<ScriptText, Missing> {
+pub fn read_local(path: &Path) -> Result<ScriptText, Missing> {
     let read_error = |error: std::io::Error| match error.kind() {
         std::io::ErrorKind::NotFound => Missing::NotFound,
         _ => Missing::Unreadable(error.to_string()),

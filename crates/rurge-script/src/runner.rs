@@ -343,9 +343,29 @@ pub struct RunControl {
 }
 
 impl RunControl {
+    #[cfg(test)]
+    pub(crate) fn for_test(timeout: Duration) -> RunControl {
+        let now = Instant::now();
+        RunControl {
+            deadline: now.checked_add(timeout).unwrap_or(now),
+            closing: Arc::new(AtomicBool::new(false)),
+            signal: Arc::new((Mutex::new(()), Condvar::new())),
+        }
+    }
+
     /// When the run's timeout is up, counted from the moment it was queued.
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    /// True once the runner is closing.
+    pub fn cancelled(&self) -> bool {
+        self.closing.load(Ordering::Relaxed)
+    }
+
+    /// Clones the underlying closing flag for `'static` interrupt handlers.
+    pub(crate) fn closing_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.closing)
     }
 
     /// True at the deadline and once the runner is closing.

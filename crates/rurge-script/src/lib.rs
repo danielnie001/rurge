@@ -11,6 +11,7 @@
 //! `host::ScriptHost` is implemented by `rurge-engine`.
 
 pub mod cookies;
+pub mod engine;
 mod files;
 pub mod host;
 #[cfg(test)]
