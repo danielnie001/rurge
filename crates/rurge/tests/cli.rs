@@ -10045,7 +10045,8 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
             let root = dir.path();
             let data = root.join("data");
             let net_file = root.join("network.json");
-            let daemon_log = root.join("rurge.log");
+            let daemon_logs_dir = root.join("daemon-logs");
+            std::fs::create_dir_all(&daemon_logs_dir).unwrap();
             put_network(&net_file, &network_snapshot("Office", "192.0.2.1"));
 
             let start_js = root.join("start.js");
@@ -10115,13 +10116,13 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
                 "64m",
             ])
             .arg("--log-file")
-            .arg(&daemon_log)
+            .arg(daemon_logs_dir.join("rurge.log"))
             .env(
                 "RURGE_NETWORK_BACKEND",
                 format!("file:{}", net_file.display()),
             );
 
-            let mut daemon = spawn_command(cmd);
+            let (mut daemon, errors) = spawn_command_reading_stderr(cmd);
             let api = api_port(&daemon);
 
             let store = Store::open(data.join("scripts").join("store"));
@@ -10244,10 +10245,44 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
                 "daemon should exit cleanly with code 0 after POST /v1/stop"
             );
 
-            // Check daemon log and script logs did not leak the secret argument.
-            let daemon_log_text = std::fs::read_to_string(&daemon_log).unwrap_or_default();
+            // Check daemon log files, stdout, stderr, and script logs did not leak the secret argument.
+            let stdout_lines = drained(&daemon.lines);
+            let stderr_lines = drained(&errors);
+            assert!(
+                stdout_lines.iter().all(|line| !line.contains("S3CR3T")),
+                "daemon stdout leaked secret: {stdout_lines:#?}"
+            );
+            assert!(
+                stderr_lines.iter().all(|line| !line.contains("S3CR3T")),
+                "daemon stderr leaked secret: {stderr_lines:#?}"
+            );
+
+            let mut daemon_log_files = 0usize;
+            let mut daemon_log_text = String::new();
+            for entry in std::fs::read_dir(&daemon_logs_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("rurge.log"))
+                {
+                    daemon_log_files += 1;
+                    daemon_log_text.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
+            }
+            assert!(
+                daemon_log_files >= 1,
+                "expected at least one rurge.log* file in {}",
+                daemon_logs_dir.display()
+            );
+            assert!(
+                daemon_log_text.contains("rurge running"),
+                "daemon log missing startup INFO line: {daemon_log_text}"
+            );
             assert!(!daemon_log_text.contains("S3CR3T"), "{daemon_log_text}");
-            let start_log = read_script_log(&logs_dir, "on-start").unwrap_or_default();
+
+            let start_log = read_script_log(&logs_dir, "on-start")
+                .expect("on-start script log file must exist");
             assert!(!start_log.contains("S3CR3T"), "{start_log}");
         }
 
