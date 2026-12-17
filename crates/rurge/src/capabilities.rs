@@ -23,6 +23,28 @@ use std::collections::HashSet;
 /// jq form of Body Rewrite aside, `W0042`).
 pub const CORE_VERSION: u64 = 22;
 
+/// Surge version and build number corresponding to a `CORE_VERSION`.
+// Consumed by Task 3 (`cli::run`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurgeVersion {
+    pub version: &'static str,
+    pub build: &'static str,
+}
+
+/// Maps `CORE_VERSION` to the corresponding Surge Mac version and build string
+/// exposed via `$environment["surge-version"]` and `$environment["surge-build"]`.
+#[allow(dead_code)]
+pub fn surge_version_for(core_version: u64) -> Option<SurgeVersion> {
+    match core_version {
+        22 => Some(SurgeVersion {
+            version: "5.7.0",
+            build: "5007000",
+        }),
+        _ => None,
+    }
+}
+
 const INACTIVE_RULE_TYPES: [&str; 5] = [
     "SCRIPT",
     "DEVICE-NAME",
@@ -71,5 +93,23 @@ pub fn current() -> Capabilities {
             .copied()
             .filter(|t| !INACTIVE_RULE_TYPES.contains(t))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_core_version_is_in_surge_version_table() {
+        assert_eq!(
+            surge_version_for(CORE_VERSION),
+            Some(SurgeVersion {
+                version: "5.7.0",
+                build: "5007000",
+            })
+        );
+        assert_eq!(surge_version_for(0), None);
+        assert_eq!(surge_version_for(9999), None);
     }
 }

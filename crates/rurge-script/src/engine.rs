@@ -6,16 +6,13 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::context::EvalOptions;
-use rquickjs::function::{Args, Func, Opt, Rest};
-use rquickjs::{
-    Coerced, Context, Ctx, Exception, FromJs, Function, Persistent, Runtime, String as JsString,
-    Value,
-};
+use rquickjs::function::Args;
+use rquickjs::{Coerced, Context, Ctx, Function, Persistent, Runtime, String as JsString, Value};
 use rurge_config::script::{Script, ScriptSource};
 
 use crate::logs::Logs;
@@ -148,27 +145,22 @@ impl TimerTable {
 }
 
 /// Per-run state shared with JS bindings (`globals`).
+#[derive(Clone)]
 pub(crate) struct RunState {
     pub(crate) done: Arc<AtomicBool>,
     pub(crate) timers: Rc<RefCell<TimerTable>>,
     pub(crate) session_id: String,
-    // Consumed by Task 2 (`globals::install`).
-    #[allow(dead_code)]
     pub(crate) start_time_secs: f64,
     pub(crate) script: Arc<Script>,
-    #[allow(dead_code)]
     pub(crate) store: Arc<Store>,
     pub(crate) logs: Arc<Logs>,
-    #[allow(dead_code)]
     pub(crate) env: Environment,
-    #[allow(dead_code)]
     pub(crate) input: Input,
     deadline: Instant,
     closing: Arc<AtomicBool>,
 }
 
 impl RunState {
-    #[allow(dead_code)]
     pub(crate) fn interrupted(&self) -> bool {
         self.done.load(Ordering::Relaxed)
             || self.closing.load(Ordering::Relaxed)
@@ -206,7 +198,13 @@ pub(crate) fn format_js_exception(ctx: &Ctx<'_>, val: Value<'_>) -> String {
             .and_then(|s| s.0.to_string().ok())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Error".to_string());
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
         let message = ex.message().unwrap_or_default();
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
         let stack = ex.stack().unwrap_or_default();
         if ctx.has_exception() {
             let _ = ctx.catch();
@@ -320,8 +318,16 @@ impl Executor<ScriptJob> for QuickJs {
 
         let ctx = match Context::full(&rt) {
             Ok(ctx) => ctx,
-            Err(rquickjs::Error::Allocation) => return Outcome::OutOfMemory,
             Err(err) => {
+                if ctl.cancelled() {
+                    return Outcome::Cancelled;
+                }
+                if Instant::now() >= ctl.deadline() {
+                    return Outcome::Timeout;
+                }
+                if matches!(err, rquickjs::Error::Allocation) {
+                    return Outcome::OutOfMemory;
+                }
                 self.logs
                     .write(&job.script.name, &session_id, &err.to_string());
                 return Outcome::Exception;
@@ -381,98 +387,6 @@ fn current_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Minimal inline globals (`$done`, `setTimeout`, `clearTimeout`) for Task 1.
-/// Task 2 replaces this with `crate::globals::install(ctx, state)`.
-fn install_minimal_globals<'js>(ctx: &Ctx<'js>, state: &RunState) -> rquickjs::Result<()> {
-    let globals = ctx.globals();
-
-    let done = Arc::clone(&state.done);
-    globals.set(
-        "$done",
-        Func::from(move |_args: Rest<Value<'js>>| {
-            done.store(true, Ordering::Relaxed);
-        }),
-    )?;
-
-    let timers = Rc::clone(&state.timers);
-    globals.set(
-        "setTimeout",
-        Func::from(
-            move |ctx: Ctx<'js>,
-                  cb: Opt<Value<'js>>,
-                  delay: Opt<Value<'js>>,
-                  args: Rest<Value<'js>>|
-                  -> rquickjs::Result<u64> {
-                let Some(cb_val) = cb.0 else {
-                    return Err(Exception::throw_type(
-                        &ctx,
-                        "setTimeout callback must be a function",
-                    ));
-                };
-                let Some(func) = cb_val.into_function() else {
-                    return Err(Exception::throw_type(
-                        &ctx,
-                        "setTimeout callback must be a function",
-                    ));
-                };
-                let delay_ms = match delay.0 {
-                    Some(val) => Coerced::<f64>::from_js(&ctx, val)?.0,
-                    None => f64::NAN,
-                };
-                let clamped_ms = if !delay_ms.is_finite() || delay_ms <= 0.0 {
-                    0.0
-                } else if delay_ms > MAX_TIMER_DELAY_MS {
-                    return Err(Exception::throw_range(
-                        &ctx,
-                        "setTimeout delay exceeds maximum of 86400000 ms",
-                    ));
-                } else {
-                    delay_ms
-                };
-                if timers.borrow().len() >= MAX_TIMERS {
-                    return Err(Exception::throw_message(
-                        &ctx,
-                        "maximum number of pending timers exceeded",
-                    ));
-                }
-                let now = Instant::now();
-                let dur = Duration::from_secs_f64(clamped_ms / 1000.0);
-                let fire_at = now.checked_add(dur).unwrap_or(now);
-                let saved_func = Persistent::save(&ctx, func);
-                let saved_args = args
-                    .0
-                    .into_iter()
-                    .map(|arg| Persistent::save(&ctx, arg))
-                    .collect();
-                timers
-                    .borrow_mut()
-                    .insert(fire_at, saved_func, saved_args)
-                    .ok_or_else(|| {
-                        Exception::throw_message(&ctx, "maximum number of pending timers exceeded")
-                    })
-            },
-        ),
-    )?;
-
-    let timers = Rc::clone(&state.timers);
-    globals.set(
-        "clearTimeout",
-        Func::from(move |id: Opt<Value<'_>>| {
-            let Some(val) = id.0 else {
-                return;
-            };
-            let Some(num) = val.as_number() else {
-                return;
-            };
-            if num.is_finite() && num >= 1.0 && num.fract() == 0.0 && num <= (u64::MAX as f64) {
-                timers.borrow_mut().remove(num as u64);
-            }
-        }),
-    )?;
-
-    Ok(())
-}
-
 fn run_event_loop(
     rt: &Runtime,
     ctx: &Context,
@@ -481,7 +395,7 @@ fn run_event_loop(
     source: &str,
 ) -> Outcome {
     let eval_outcome = ctx.with(|ctx| {
-        if let Err(err) = install_minimal_globals(&ctx, state) {
+        if let Err(err) = crate::globals::install(&ctx, state) {
             return Some(classify_error(&ctx, err, state, ctl));
         }
         let mut opts = EvalOptions::default();
@@ -606,6 +520,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     use rquickjs::{Context, Runtime, context::EvalOptions};
     use rurge_config::reach::Reach;
