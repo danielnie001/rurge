@@ -629,6 +629,8 @@ pub struct ScriptJob {
 6. 第 9.1 节说 `Failed` 写 ``script `{name}` failed inside rurge``，第 9.4 节说 WARN 的几种另写 ``script `{name}` ({kind}) ended without effect: {outcome}``，两句合起来 `Failed` 会有两行 WARN：`Failed` 只写前一行（计划 P8 ⑦）。
 7. 第 8 节的日志文件：一条记录的 512 KiB 量在文字上（不含 `[{sessionID}] ` 与换行）；"写到 2 MiB 时改名"改成写之前看——现有的文件不空、加上这一条会超过 2 MiB，就先改名再写，于是每个文件不大于 2 MiB（一条记录本身不大于它时）（计划 P7 ④）。
 8. 第 10.1 节 `POST /v1/features/scripting` "答新的状态"：同已经生效的五个开关，答 `{}`（计划 P9 ④）。
+9. 第 11.3 节 `$script.sessionID` "用工作区已有的 `rand` 取"：M4a 已把 `ring` 接进 `rurge-script`，改用 `ring::rand::SystemRandom` 取 4 字节格式化为 8 位小写十六进制，不多加一条 `rand` 依赖边（M2b 计划 P1）。
+10. 第 11.5 节"运行器……随 `EngineShared` 走"：`EngineShared` 以 `Arc<OnceLock<Arc<ScriptRuntime>>>` 持有，仅在调用 `Engine::start_scripts` 时起工作线程与 cron 任务，避免非脚本测试每例多起 3 条 8 MiB 系统线程；未启动时 `GET /v1/scripting` 仍输出 `"runs": { "queuedMs": 0, "ranMs": 0 }`（M2b 计划 P3）。
 
 ## 21. 后来的设计对本文的订正
 
