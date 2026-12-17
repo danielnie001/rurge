@@ -757,3 +757,7 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 - **`generic` 脚本手动/面板运行**：`POST /v1/scripting/evaluate` 与 `POST /v1/scripting/cron/evaluate` 仍答 404（阶段 6，FR-SCR-08）。
 - **CI 尚未运行过 M2b**：M2b 提交只在本地分支 `phase5-m2b`，Linux 与 macOS 上 QuickJS-NG C 源码的编译及全部 M2b 用例尚未在 CI 验证；所有 M2b 测试与读数来自一台 Windows 11 x86-64 开发机上的一次运行。
 - **手工验收一项也没有做**：真机三平台测试（`docs/acceptance/phase5-manual.md` 新增 `M2/1` ～ `M2/6`，共 18 项）尚未执行。
+
+## 第 23 次 CI 运行（2026-12-17）
+
+**本节订正上面「M2b 引擎与运行（2026-12-17）」里"M2b 的提交都在本地分支 `phase5-m2b`，CI 尚未运行过 M2b""Linux 与 macOS 上 QuickJS-NG C 编译尚未在 CI 验证"的说法**（历史段落不逐处改，由后写段落订正）。`phase5-m2b` 快进合并回 `main` 并推送至 `cb34b01` 后，**第 23 次 CI 运行（50006142648，2026-12-17）在第 2 次重跑失败任务后三个平台全绿（Success，0 errors）**：第 1 次尝试（18 分 54 秒）中 `bench`（1 分 46 秒）、`check (ubuntu-latest)`（12 分 20 秒）与 `check (windows-latest)`（18 分 49 秒）均 0 错误通过，`check (macos-latest)` 因 GitHub 托管 runner 分配故障（`Internal server error`，非代码错误）被取消；第 2 次尝试（13 分 45 秒）中 `check (macos-latest)` 以 13 分 39 秒 0 错误通过。`rquickjs 0.14.0` / `rquickjs-sys 0.14.0`（QuickJS-NG C 源码经 `cc` 编译、零网络下载）在 MSRV Rust 1.89.0 下的三平台编译、五条硬要求冒烟、`QuickJs` 运行时与 M2 全局绑定、`CronDriver`、`GET /v1/scripting` `"runs"`、`--script-concurrency` / `--script-memory-limit` 与真实守护进程端到端用例由此全部取得 Linux、macOS、Windows 三平台全绿 CI 证据（细节见 `docs/status.md`「第 23 次 CI 运行」）。照旧未做的：M3b 宿主注入、M4b 全局与 WebAPI JS 绑定及 `notification` 事件分派、阶段 6 的 `generic` 手动/面板运行、以及 `docs/acceptance/phase5-manual.md` 全部 18 项真机手工验收。
