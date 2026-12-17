@@ -203,6 +203,82 @@ impl<Tz: TimeZone> Schedule<Tz> {
         }
         due
     }
+
+    /// The entries of this schedule that have no upcoming run within nine years.
+    pub fn never_due(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter(|(_, _, next)| next.is_none())
+            .map(|(name, _, _)| name.as_ref())
+    }
+}
+
+fn build_cron_schedule(entries: Vec<(Arc<str>, CronSpec)>) -> Schedule<chrono::Local> {
+    let schedule = Schedule::new(entries, Utc::now(), chrono::Local);
+    for name in schedule.never_due() {
+        tracing::debug!("cron script `{name}` has no upcoming run within 9 years");
+    }
+    schedule
+}
+
+/// Drives cron execution on the local wall clock (`chrono::Local`, design 5.4
+/// and 11.5), sleeping at most 60 s at a time to notice clock jumps and
+/// rebuilding the schedule when `rx` yields a new generation.
+pub async fn run_cron_driver<F>(
+    mut rx: tokio::sync::watch::Receiver<Vec<(Arc<str>, CronSpec)>>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+    mut on_due: F,
+) where
+    F: FnMut(&str) + Send,
+{
+    let mut schedule = build_cron_schedule(rx.borrow_and_update().clone());
+    loop {
+        match schedule.next_wake() {
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        schedule = build_cron_schedule(rx.borrow_and_update().clone());
+                    }
+                }
+            }
+            Some(at) => {
+                let now = Utc::now();
+                let delay = if at <= now {
+                    Duration::ZERO
+                } else {
+                    let raw = (at - now).to_std().unwrap_or(Duration::ZERO);
+                    raw.max(Duration::from_millis(1))
+                        .min(Duration::from_secs(60))
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        schedule = build_cron_schedule(rx.borrow_and_update().clone());
+                    }
+                    _ = tokio::time::sleep(delay) => {
+                        let due = schedule.due(Utc::now());
+                        for name in due.late {
+                            tracing::debug!(
+                                "cron script `{name}` skipped: overdue by more than 60 s"
+                            );
+                        }
+                        for name in due.run {
+                            on_due(&name);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The entries a wake found due (design 5.4).
@@ -529,5 +605,26 @@ mod tests {
         );
         // and the next run is counted from now, not from the one passed over
         assert_eq!(too_late.next_wake(), Some(utc(2028, 1, 10, 12, 0, 0)));
+    }
+
+    #[tokio::test]
+    async fn cron_driver_rebuilds_on_watch_and_exits_on_stop() {
+        let (tx, rx) = tokio::sync::watch::channel(entries(&[("never", "0 0 30 2 *")]));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (hit_tx, mut hit_rx) = tokio::sync::mpsc::unbounded_channel();
+        let driver = tokio::spawn(run_cron_driver(rx, stop_rx, move |name| {
+            let _ = hit_tx.send(name.to_string());
+        }));
+        tx.send(entries(&[("tick", "* * * * * *")])).unwrap();
+        let fired = tokio::time::timeout(Duration::from_secs(4), hit_rx.recv())
+            .await
+            .expect("cron driver must fire within 4s")
+            .expect("channel must stay open");
+        assert_eq!(fired, "tick");
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(1), driver)
+            .await
+            .expect("cron driver must stop promptly")
+            .expect("driver task must not panic");
     }
 }

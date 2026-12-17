@@ -960,6 +960,10 @@ ev = type=event, script-path=http://127.0.0.1:0/e.js\n"
             "timeout": 7,
             "debug": true,
             "fromModule": null,
+            "runs": {
+                "queuedMs": 0,
+                "ranMs": 0,
+            },
         }),
         "{body}"
     );
@@ -991,7 +995,60 @@ ev = type=event, script-path=http://127.0.0.1:0/e.js\n"
     assert_eq!(module["local"], true, "{body}");
     for script in scripts {
         assert!(script.get("argument").is_none(), "{script}");
+        assert_eq!(
+            script["runs"],
+            json!({ "queuedMs": 0, "ranMs": 0 }),
+            "{script}"
+        );
     }
+}
+
+/// `GET /v1/scripting` reports per-script execution outcome counts and timings
+/// after a run without listing unoccurred outcomes or leaking `argument`.
+#[tokio::test]
+async fn scripting_reports_run_counts_without_leaking_secrets() {
+    let extra = "[Script]\nsecret-ev = type=event, event-name=engine-started, script-path=ev.js, argument=\"token=S3CR3T\"\n";
+    let api = api_built("", "", None, extra, |dir| {
+        std::fs::write(dir.join("ev.js"), "$done();").unwrap();
+    })
+    .await;
+    api.engine
+        .start_scripts(rurge_engine::ScriptOptions {
+            data_dir: api.dir.path().to_path_buf(),
+            environment: rurge_engine::ScriptEnvironment {
+                system: "Windows".to_string(),
+                surge_version: "5.7.0".to_string(),
+                surge_build: "5007000".to_string(),
+                language: "en-US".to_string(),
+                device_model: "x86_64".to_string(),
+            },
+            concurrency: std::num::NonZeroUsize::new(1).unwrap(),
+            memory_limit: 16 * 1024 * 1024,
+        })
+        .unwrap();
+
+    let mut handles = api
+        .engine
+        .fire_script_event(rurge_config::EventName::EngineStarted);
+    assert_eq!(handles.len(), 1);
+    assert_eq!(
+        handles.pop().unwrap().await,
+        rurge_engine::ScriptOutcome::Done
+    );
+
+    let (status, body) = get(&api, "/v1/scripting").await;
+    assert_eq!(status, 200);
+    let runs = &body["scripts"][0]["runs"];
+    assert_eq!(runs["done"], 1, "{body}");
+    assert!(runs["queuedMs"].is_u64(), "{body}");
+    assert!(runs["ranMs"].is_u64(), "{body}");
+    assert!(runs.get("timeout").is_none(), "{body}");
+    assert!(runs.get("exception").is_none(), "{body}");
+    let shown = body.to_string();
+    assert!(!shown.contains("S3CR3T"), "{shown}");
+    assert!(!shown.contains("argument"), "{shown}");
+
+    api.engine.stop_scripts().await;
 }
 
 /// A `[Script]` line may carry an `argument` and a URL with a token in it

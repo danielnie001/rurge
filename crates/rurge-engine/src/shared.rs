@@ -232,6 +232,12 @@ pub struct EngineShared {
     /// against when `EngineShared::roots` is `None` (`phase 5 M4 design 7.6`):
     /// the union of the operating system's store, read once.
     pub http_client_roots: Arc<std::sync::OnceLock<Arc<RootCertStore>>>,
+    /// Process-level script runner and cron driver (`phase 5 M2 design 11.5`):
+    /// started only when `Engine::start_scripts` is called, so non-script tests
+    /// pay zero extra worker threads; kept across reloads so run counts persist.
+    /// Public so external test suites can use `..EngineShared::default()`,
+    /// while `ScriptRuntime` itself is opaque with private fields.
+    pub scripts: Arc<std::sync::OnceLock<Arc<crate::scripting::ScriptRuntime>>>,
 }
 
 impl EngineShared {
@@ -254,6 +260,7 @@ impl EngineShared {
             notifications: Arc::new(crate::script_host::NotificationHub::new()),
             script_cookies: Arc::new(rurge_script::cookies::CookieJar::new()),
             http_client_roots: Arc::new(std::sync::OnceLock::new()),
+            scripts: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }

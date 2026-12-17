@@ -66,6 +66,7 @@ impl Engine {
         };
         self.watch_subscriptions(&rt, receivers);
         catch_up(&was.stack.resources, &rt.stack.resources);
+        self.update_cron_schedule(&rt.config);
         before != after
     }
 }

@@ -21,6 +21,7 @@ rurge-proto.workspace = true
 rurge-engine.workspace = true
 rurge-api.workspace = true
 rurge-http.workspace = true
+rurge-script.workspace = true
 rurge-tun.workspace = true
 anyhow.workspace = true
 clap.workspace = true

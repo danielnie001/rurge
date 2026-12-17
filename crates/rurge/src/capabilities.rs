@@ -24,8 +24,6 @@ use std::collections::HashSet;
 pub const CORE_VERSION: u64 = 22;
 
 /// Surge version and build number corresponding to a `CORE_VERSION`.
-// Consumed by Task 3 (`cli::run`).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurgeVersion {
     pub version: &'static str,
@@ -34,7 +32,6 @@ pub struct SurgeVersion {
 
 /// Maps `CORE_VERSION` to the corresponding Surge Mac version and build string
 /// exposed via `$environment["surge-version"]` and `$environment["surge-build"]`.
-#[allow(dead_code)]
 pub fn surge_version_for(core_version: u64) -> Option<SurgeVersion> {
     match core_version {
         22 => Some(SurgeVersion {

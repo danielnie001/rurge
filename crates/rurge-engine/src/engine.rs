@@ -212,9 +212,9 @@ pub struct Engine {
     /// the next request and does not end the requests that are open.
     capture_on: AtomicBool,
     /// Whether scripts may run (`phase 5 M2 design 10.1`): on unless
-    /// `state.json` says otherwise. No script runs in M2a; M2b's runner reads
-    /// the same flag, which is why it is shared and not a plain `AtomicBool`.
-    scripting_on: Arc<AtomicBool>,
+    /// `state.json` says otherwise. M2b's runner reads the same flag, which is
+    /// why it is shared and not a plain `AtomicBool`.
+    pub(crate) scripting_on: Arc<AtomicBool>,
     /// The pool of fake addresses of the TUN that runs, if one does (phase 3
     /// M3 design 13): the proxy listeners turn the fake addresses that come in
     /// at them back into names with it (`turn_back`). Set by `start_tun` and
@@ -241,7 +241,7 @@ pub struct Engine {
     /// engine through the enhanced mode's adapter, so a strong reference here
     /// would be a cycle. `rurge run` holds the only strong one.
     control: OnceLock<std::sync::Weak<dyn crate::control::Control>>,
-    shared: EngineShared,
+    pub(crate) shared: EngineShared,
     /// Held while a registry or a whole generation is published, and while
     /// every dial reads the runtime and the registry as one pair
     /// (`snapshot`).
@@ -670,6 +670,7 @@ impl Engine {
         let (runtime, registry) = self.snapshot();
         runtime.stack.resolver.on_network_change();
         registry.network_changed();
+        let _ = self.fire_script_event(rurge_config::EventName::NetworkChanged);
     }
 
     /// The enhanced mode took the system's DNS or gave it back: the resolver in

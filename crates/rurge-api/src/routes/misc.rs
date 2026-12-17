@@ -2,7 +2,7 @@
 //! fallback.
 //!
 //! `GET /v1/scripting` reads the engine (phase 5 M2 design 10.2): the `[Script]`
-//! lines of the generation in use, which M2a keeps; none of them runs yet.
+//! lines of the generation in use and each script's execution run counts.
 
 use crate::App;
 use crate::error::ApiError;
@@ -24,6 +24,14 @@ pub async fn scripting(State(app): State<App>) -> Json<Value> {
 /// by the label of its resource, which shows only the origin.
 fn script_json(status: &ScriptStatus) -> Value {
     let script = &status.script;
+    let mut runs = serde_json::Map::new();
+    for (&outcome, &count) in &status.runs.outcomes {
+        if count > 0 {
+            runs.insert(outcome.to_string(), json!(count));
+        }
+    }
+    runs.insert("queuedMs".to_string(), json!(status.runs.queued_ms));
+    runs.insert("ranMs".to_string(), json!(status.runs.ran_ms));
     let mut body = json!({
         "name": script.name,
         "type": script.kind.name(),
@@ -33,6 +41,7 @@ fn script_json(status: &ScriptStatus) -> Value {
         "timeout": script.timeout.as_secs(),
         "debug": script.debug,
         "fromModule": status.from_module,
+        "runs": Value::Object(runs),
     });
     match &script.kind {
         ScriptKind::HttpRequest(http) | ScriptKind::HttpResponse(http) => {

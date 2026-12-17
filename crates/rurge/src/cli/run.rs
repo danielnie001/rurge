@@ -35,6 +35,7 @@ use rurge_platform::sysproxy::ProxySettings;
 use rurge_rules::OutboundMode;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::IsTerminal;
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -57,6 +58,14 @@ const WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
 /// The per-data-directory instance lock. Never deleted: removing it would race
 /// with another process opening it.
 const LOCK_FILE: &str = "rurge.lock";
+/// Default number of script runner worker threads (phase 5 M2 design 11.5).
+const DEFAULT_SCRIPT_CONCURRENCY: usize = 3;
+/// Maximum allowed `--script-concurrency`.
+const MAX_SCRIPT_CONCURRENCY: usize = 64;
+/// Minimum allowed `--script-memory-limit` (1 MiB).
+const MIN_SCRIPT_MEMORY_LIMIT: usize = 1024 * 1024;
+/// Default `--script-memory-limit` (256 MiB).
+const DEFAULT_SCRIPT_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 
 #[derive(Args)]
 pub struct RunArgs {
@@ -135,6 +144,23 @@ pub struct RunArgs {
         value_name = "ADDR"
     )]
     pub listen_socks5: Option<String>,
+    /// Number of worker threads for JavaScript script execution (1..=64, default 3)
+    #[arg(
+        long,
+        env = "RURGE_SCRIPT_CONCURRENCY",
+        value_name = "N",
+        value_parser = parse_script_concurrency
+    )]
+    pub script_concurrency: Option<NonZeroUsize>,
+    /// Per-run JavaScript heap memory limit: bytes, or a number with k, m or g
+    /// (at least 1m, default 256m)
+    #[arg(
+        long,
+        env = "RURGE_SCRIPT_MEMORY_LIMIT",
+        value_name = "SIZE",
+        value_parser = parse_script_memory_limit
+    )]
+    pub script_memory_limit: Option<usize>,
     #[command(flatten)]
     pub runtime: RuntimeArgs,
 }
@@ -173,6 +199,35 @@ pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
     // The digits alone can be over `u64` as well as the product.
     let bytes: u64 = digits.parse().map_err(|_| too_large())?;
     bytes.checked_mul(multiplier).ok_or_else(too_large)
+}
+
+pub(crate) fn parse_script_concurrency(s: &str) -> Result<NonZeroUsize, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid script concurrency `{s}`: expected an integer between 1 and {MAX_SCRIPT_CONCURRENCY}"
+        ));
+    }
+    let n: usize = s.parse().map_err(|_| {
+        format!("script concurrency `{s}` out of range: expected an integer between 1 and {MAX_SCRIPT_CONCURRENCY}")
+    })?;
+    if !(1..=MAX_SCRIPT_CONCURRENCY).contains(&n) {
+        return Err(format!(
+            "script concurrency `{s}` out of range: expected an integer between 1 and {MAX_SCRIPT_CONCURRENCY}"
+        ));
+    }
+    Ok(NonZeroUsize::new(n).expect("checked >= 1"))
+}
+
+pub(crate) fn parse_script_memory_limit(s: &str) -> Result<usize, String> {
+    let bytes = parse_size(s)?;
+    let limit = usize::try_from(bytes)
+        .map_err(|_| format!("script memory limit `{s}` exceeds addressable memory"))?;
+    if limit < MIN_SCRIPT_MEMORY_LIMIT {
+        return Err(format!(
+            "script memory limit `{s}` is below the minimum of {MIN_SCRIPT_MEMORY_LIMIT} bytes (1 MiB)"
+        ));
+    }
+    Ok(limit)
 }
 
 /// The limits a `rurge run` keeps, and the warning to log when the body size
@@ -750,6 +805,9 @@ async fn reload(d: &Daemon<'_>, listeners: &mut Vec<(ListenerSpec, Running)>) ->
         }
     }
     tracing::info!("profile reloaded");
+    let _ = d
+        .engine
+        .fire_script_event(rurge_config::EventName::ProfileReloaded);
     ReloadReport {
         ok: true,
         errors: 0,
@@ -2075,6 +2133,30 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
         let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             .context("cannot listen for SIGHUP")?;
 
+        let surge_version = capabilities::surge_version_for(capabilities::CORE_VERSION)
+            .expect("CORE_VERSION must be in surge_version_for table");
+        let script_env = rurge_script::engine::Environment {
+            system: opts.environment.system.clone(),
+            surge_version: surge_version.version.to_string(),
+            surge_build: surge_version.build.to_string(),
+            language: opts.environment.language.clone(),
+            device_model: opts.environment.device_model.clone(),
+        };
+        let concurrency = args.script_concurrency.unwrap_or(
+            NonZeroUsize::new(DEFAULT_SCRIPT_CONCURRENCY).expect("non-zero script concurrency"),
+        );
+        let memory_limit = args
+            .script_memory_limit
+            .unwrap_or(DEFAULT_SCRIPT_MEMORY_LIMIT);
+        engine
+            .start_scripts(rurge_engine::ScriptOptions {
+                data_dir: rt.data_dir.clone(),
+                environment: script_env,
+                concurrency,
+                memory_limit,
+            })
+            .context("cannot start script runner")?;
+
         // Recovery already ran, above. The enable waits until here because
         // everything fallible is behind us: nothing below returns early while
         // the operating system points at rurge, except the failure to enable.
@@ -2091,6 +2173,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                 Ok(()) => println!("enhanced mode on"),
                 Err(e) => {
                     eprintln!("error: cannot turn the enhanced mode on: {e}");
+                    engine.stop_scripts().await;
                     return Ok(ExitCode::from(1));
                 }
             }
@@ -2108,6 +2191,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                         ),
                     }
                 }
+                engine.stop_scripts().await;
                 return Ok(ExitCode::from(1));
             }
             let applied = sysproxy.applied().map(describe).unwrap_or_default();
@@ -2130,6 +2214,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
         // The one startup line that also reaches `--log-file` (the per-listener
         // "listening" records are DEBUG; stdout gets the lines above).
         tracing::info!(policies, rules, mode = %mode_name(&outbound_mode), "rurge running");
+        let _ = engine.fire_script_event(rurge_config::EventName::EngineStarted);
         println!(
             "rurge {} running: {policies} policies, {rules} rules, outbound mode {}",
             env!("CARGO_PKG_VERSION"),
@@ -2343,6 +2428,8 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                 let _ = tokio::time::timeout(Duration::from_secs(1), &mut drain).await;
             }
         }
+        // stop running scripts cleanly before stopping external programs
+        engine.stop_scripts().await;
         // the sessions are over: the programs behind `external` policies go
         // last, each with what it started (phase 2 M4 design 7.3)
         engine.stop_external_programs().await;
@@ -3016,5 +3103,37 @@ mod tests {
         assert!(went, "the switch was asked for");
         assert!(asked.load(Ordering::SeqCst));
         assert_eq!(answer.await.unwrap(), Err("no adapter".to_string()));
+    }
+
+    #[test]
+    fn script_concurrency_and_memory_limit_parsers() {
+        for (raw, expected) in [("1", 1), ("3", 3), ("64", 64)] {
+            assert_eq!(
+                parse_script_concurrency(raw).unwrap().get(),
+                expected,
+                "{raw}"
+            );
+        }
+        for bad in ["0", "65", "-1", "abc", ""] {
+            assert!(
+                parse_script_concurrency(bad).is_err(),
+                "expected error for `{bad}`"
+            );
+        }
+
+        for (raw, expected) in [
+            ("1m", 1024 * 1024),
+            ("256m", 256 * 1024 * 1024),
+            ("1048576", 1_048_576),
+            ("1g", 1024 * 1024 * 1024),
+        ] {
+            assert_eq!(parse_script_memory_limit(raw).unwrap(), expected, "{raw}");
+        }
+        for bad in ["1048575", "0", "512k", "bad", ""] {
+            assert!(
+                parse_script_memory_limit(bad).is_err(),
+                "expected error for `{bad}`"
+            );
+        }
     }
 }
