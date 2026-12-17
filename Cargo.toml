@@ -126,6 +126,8 @@ blake2 = "0.10"
 # arithmetic of the next run; only `clock` and `std` (everything they need is
 # already in the tree)
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# scripts (phase 5 M2b): embedded QuickJS-NG engine (default features only, MIT)
+rquickjs = "0.14.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

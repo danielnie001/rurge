@@ -390,6 +390,7 @@ Run:
 
 | # | 日期 | 阶段/任务 | 事项 | 决定与依据 |
 | - | ---- | --------- | ---- | ---------- |
+| 1 | 2026-12-17 | 阶段 5 / M2b 任务 0 | `Cargo.lock` 新增包数、`build.rs` 审计与 `rquickjs` 0.14.0 实测异常/回调形态 | (1) `Cargo.lock` 由 521 增至 525: 除 `rquickjs` / `rquickjs-core` / `rquickjs-sys` 0.14.0 (均为 MIT) 外, 因 `rquickjs-core` 缺省特性 `std = ["relative-path?/std"]` 弱依赖语法解析写入未激活的 `relative-path` 2.1.0 (`MIT OR Apache-2.0`), `cargo tree -i relative-path` 确认未参与编译且共用依赖无特性变更, 经协调裁定接收。(2) `rquickjs-sys-0.14.0/build.rs` 在 Windows/Linux/macOS 仅经 `cc` 编译随包 C 源并复用 `src/bindings/<target>.rs`, 无网络下载 (`download_wasi_sdk` 仅限 `wasi`)。(3) `Runtime` 具备 `set_memory_limit`、`set_max_stack_size`、`set_interrupt_handler` 与 `set_host_promise_rejection_tracker` (`Box<dyn for<'a> Fn(Ctx<'a>, Value<'a>, Value<'a>, bool) + 'static>`); 未捕获 Promise 拒绝触发回调 (`is_handled == false`) 且不中止后续求值。(4) 实测 `rquickjs::Error` 与 `ctx.catch()` 形态: 打断为 `Error::Exception` + `InternalError("interrupted")` 且 `try/catch` 无法捕获; 16 MiB 内存上限下 `new Uint8Array(64 MiB)` 与 `arr.push("x".repeat(1024 * 1024))` 均抛 `Error::Exception` + `InternalError("out of memory")`, 而 `s = s + s` 因 QuickJS-NG 惰性字符串绳 (`JS_STRING_ROPE_SHORT_LEN 512`) 未耗尽堆即触及 `JS_STRING_LEN_MAX` 抛 `"string too long"`。(5) `set_max_stack_size(1 MiB)` 下 QuickJS-NG (`quickjs.c:8567` `JS_ThrowStackOverflow`) 抛可捕获的 `"RangeError"` (`"Maximum call stack size exceeded"`) 而非 `"InternalError"`, 经协调裁定 `smoke.rs` 断言改为 `"RangeError"` (满足设计 11.1 第 4 条)。 |
 
 ---
 
