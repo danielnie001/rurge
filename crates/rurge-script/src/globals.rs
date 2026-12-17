@@ -319,7 +319,24 @@ fn propagate_if_fatal<'js>(
     }
     if matches!(err, rquickjs::Error::Exception) || ctx.has_exception() {
         let caught = ctx.catch();
-        if is_oom_value(&caught) || caught.is_uncatchable_error() {
+        if caught.is_uncatchable_error() {
+            return Some(ctx.throw(caught));
+        }
+        let oom = is_oom_value(&caught);
+        if ctx.has_exception() {
+            let nested = ctx.catch();
+            if state.interrupted() || nested.is_uncatchable_error() {
+                return Some(ctx.throw(nested));
+            }
+            let nested_oom = is_oom_value(&nested);
+            if ctx.has_exception() {
+                let _ = ctx.catch();
+            }
+            if nested_oom || state.interrupted() {
+                return Some(ctx.throw(nested));
+            }
+        }
+        if oom || state.interrupted() {
             return Some(ctx.throw(caught));
         }
         return None;
@@ -814,6 +831,74 @@ mod tests {
             None,
         );
         let (outcome, _) = run_with_runner(small_mem, oom_tojson, Duration::from_secs(5));
+        assert_eq!(outcome, Outcome::OutOfMemory);
+    }
+
+    #[test]
+    fn console_error_with_throwing_or_looping_message_getter() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = Arc::new(make_executor(dir.path(), 64 * 1024 * 1024));
+
+        // 1. Thrown Error whose `message` getter throws must not leak a pending JS exception.
+        let throwing_getter_job = make_event_job(
+            "console_throwing_msg_getter",
+            r#"
+                const evil = new Error("initial");
+                Object.defineProperty(evil, "message", {
+                    get() { throw new Error("nested-getter-boom"); }
+                });
+                console.log({ toJSON() { throw evil; } });
+                const stillRunning = 1 + 1;
+                console.log("after-getter", stillRunning);
+                $done();
+            "#,
+            None,
+        );
+        let (outcome, _) = run_with_runner(
+            Arc::clone(&executor),
+            throwing_getter_job,
+            Duration::from_secs(5),
+        );
+        assert_eq!(outcome, Outcome::Done);
+        let log_text =
+            std::fs::read_to_string(script_log_file(dir.path(), "console_throwing_msg_getter"))
+                .unwrap();
+        let lines: Vec<&str> = log_text.lines().collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with("] [object Object]"), "{lines:?}");
+        assert!(lines[1].ends_with("] after-getter 2"), "{lines:?}");
+
+        // 2. Thrown Error whose `message` getter loops must propagate Timeout (never swallowed).
+        let looping_getter_job = make_event_job(
+            "console_looping_msg_getter",
+            r#"
+                const evil = new Error("initial");
+                Object.defineProperty(evil, "message", {
+                    get() { while (true) {} }
+                });
+                console.log({ toJSON() { throw evil; } });
+                $done();
+            "#,
+            None,
+        );
+        let (outcome, _) = run_with_runner(executor, looping_getter_job, Duration::from_millis(80));
+        assert_eq!(outcome, Outcome::Timeout);
+
+        // 3. Thrown Error whose `message` getter hits OOM must propagate OutOfMemory.
+        let small_mem = Arc::new(make_executor(dir.path(), 4 * 1024 * 1024));
+        let oom_getter_job = make_event_job(
+            "console_oom_msg_getter",
+            r#"
+                const evil = new Error("initial");
+                Object.defineProperty(evil, "message", {
+                    get() { new Uint8Array(16 * 1024 * 1024); return "never"; }
+                });
+                console.log({ toJSON() { throw evil; } });
+                $done();
+            "#,
+            None,
+        );
+        let (outcome, _) = run_with_runner(small_mem, oom_getter_job, Duration::from_secs(5));
         assert_eq!(outcome, Outcome::OutOfMemory);
     }
 
