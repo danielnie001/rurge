@@ -15,7 +15,7 @@
 pub mod cookies;
 pub mod engine;
 mod files;
-pub mod globals;
+mod globals;
 pub mod host;
 #[cfg(test)]
 mod log_capture;
