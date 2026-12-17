@@ -685,3 +685,75 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 ## 第 20 ～ 22 次 CI 运行（2026-12-16）
 
 **本节订正上面各节里"M1、M2a、M3a、M4a 的提交 CI 没有见过""Unix 权限从未编译过"的说法**（历史段落不逐处改，由后写段落订正）。`ea45139` 推送后的第 20 次 CI 运行（49690864370）与 `854dc86` 推送后的第 21 次 CI 运行（49706728575）均已验证阶段 5 / M1 ～ M4a 全部代码与 `#[cfg(unix)]` 文件权限（两次未全绿分别因外部互操作环境问题与阶段 2 `sing-box` 互操作竞态，修在 `5762b79` 与 `9cdfad5`）。随后 `6e08aad` 推送后的**第 22 次 CI 运行（49743528573，总耗时 16 分 12 秒）在 Linux、macOS、Windows 三个平台上一次性全绿（`bench` 与三平台 `check` 均 0 错误）**，阶段 5 / M1、M2a、M3a、M4a 全部代码、用例及 `#[cfg(unix)]` 文件权限（M1 的 `modules/` 与 `modules.json`、M2a 的 `scripts/store/` 与 `scripts/logs/` 及其两条 Unix 专有用例）由此均获单次三平台全绿证据（细节见 `docs/status.md`「第 20 次 CI 运行」「第 21 次 CI 运行」「第 22 次 CI 运行」）。照旧成立的：还没有任何脚本会运行，手工验收一项也没有做，三平台 IPv6 读取未在真机验证。
+
+## M2b 引擎与运行（2026-12-17）
+
+**本节订正上面 M2a、M3a、M4a 与「第 20 ～ 22 次 CI 运行」里"还没有任何脚本会运行"的说法**：项目所有者批准阶段 5 总设计 Q1 后，M2b（计划 `docs/superpowers/plans/2026-12-16-phase5-m2b-script-engine-plan.md`，设计 `docs/superpowers/specs/2026-11-13-phase5-m2-script-runtime-design.md`）接入内嵌 `QuickJS-NG` 引擎（`rquickjs 0.14.0`，MIT），**现在 `cron` 与三种 `event` 脚本（`engine-started`、`profile-reloaded`、`network-changed`）会在 `rurge run` 中真实运行**。`http-request`、`http-response`、`rule`、`dns` 的宿主注入（M3b）、M4b 的全局与 WebAPI JS 绑定及 `notification` 事件分派、`generic` 手动/面板运行（阶段 6）仍待做。**M2b 的提交都在本地分支 `phase5-m2b`，CI 尚未运行过 M2b**（Linux 与 macOS 上 QuickJS-NG C 编译尚未在 CI 验证）；本节每一处新行为仅在一台 Windows 11 x86-64 MSVC 开发机上跑过，手工验收一项也没有做。
+
+### `GET /v1/scripting` 的 `"runs"`
+
+每一项现新增 `"runs"` 对象（`crates/rurge-api/src/routes/misc.rs` 的 `script_json`）：
+
+```json
+{"done":1,"queuedMs":0,"ranMs":3}
+```
+
+- 包含 `status.runs.outcomes` 中所有计数大于 0 的结局键（`done`、`timeout`、`exception`、`out-of-memory`、`no-done`、`missing`、`disabled`、`skipped`、`cancelled`、`failed`），计数为 0 的结局键不列出；尚未运行过、或引擎未调 `start_scripts` 时仅含 `{"queuedMs":0,"ranMs":0}`。
+- `queuedMs` 与 `ranMs` 为累计毫秒（`u64`）；队列阶段被拒绝的提交（关闭之后的 `cancelled`、开关关着的 `disabled`、`skipped`）与关闭时清空的排队项计 0 毫秒。
+- 同名脚本的计数随进程级 `Runner` 跨配置重载保留。
+- 延续 M2a 不泄漏原则：**从不输出 `argument`、脚本文本或 URL 令牌/口令**。
+
+用例：`scripting_lists_the_scripts_in_order`、`scripting_reports_run_counts_without_leaking_secrets`（`crates/rurge-api/tests/api.rs`）与 `daemon_runs_started_reloaded_network_cron_and_debug_scripts`（`crates/rurge/tests/cli.rs`）。
+
+### `rurge run` 的脚本参数与环境变量
+
+`crates/rurge/src/cli/run.rs` 新增两个 rurge 专有运行时选项（只经命令行参数 / 环境变量提供，不写入 Surge `.conf`）：
+
+- `--script-concurrency <N>`（环境变量 `RURGE_SCRIPT_CONCURRENCY`）：脚本运行器工作线程数，整数 `1..=64`，缺省 `3`（`DEFAULT_SCRIPT_CONCURRENCY`）。超出范围（`0`、`65`）或非整数时以退出码 `2` 拒绝。
+- `--script-memory-limit <SIZE>`（环境变量 `RURGE_SCRIPT_MEMORY_LIMIT`）：单次脚本运行 JS 堆内存上限，bytes 或带 `k` / `m` / `g`（1024 进位，不分大小写），下限 `1 MiB`（`1048576` 字节），缺省 `256m`（`256 MiB`）。低于 `1 MiB`、格式非法或溢出地址空间时以退出码 `2` 拒绝。
+
+用例：`script_concurrency_and_memory_limit_parsers`（`crates/rurge/src/cli/run.rs`）与 `script_cli_flags_reject_out_of_range_values`（`crates/rurge/tests/cli.rs`）。
+
+### M2 JS 运行时与全局绑定
+
+由 `rurge_script::engine::QuickJs`（实现 `Executor<ScriptJob>`）与 `rurge_script::globals::install` 提供（`crates/rurge-script/src/engine.rs`、`globals.rs`）：
+
+- **引擎与隔离**：`QuickJS-NG`（`rquickjs 0.14.0` 缺省特性），工作线程栈 `8 MiB`，QuickJS JS 栈上限 `1 MiB`（`JS_STACK_LIMIT`；无穷递归抛出可被 JS `try/catch` 捕获的 `RangeError: Maximum call stack size exceeded`，未捕获时记入脚本日志并结为 `Outcome::Exception`）。每次运行新建独立 `Runtime` 与 `Context::full`，以经典脚本模式（`global = true`、`strict = false`、`promise = false`、`filename` 为脚本名剔除 `\0`）求值，结束即释放（不复用字节码）。`OOM`（`Error::Allocation` 或 `Exception.message == "out of memory"`）结为 `Outcome::OutOfMemory`（进程不崩溃）。中断处理器检查 `$done` / `closing` / `deadline`，打断后 `try/catch` 不可捕获（`InternalError: interrupted`），结局判定顺序固定为先 `$done` → `Outcome::Done`，再 `ctl.cancelled()` → `Outcome::Cancelled`，再 `Instant::now() >= ctl.deadline()` → `Outcome::Timeout`。
+- **`$environment`**：`system`（`"Windows"` / `"Linux"` / `"macOS"`）、`surge-version`、`surge-build`（字符串，由 `crates/rurge/src/capabilities.rs::surge_version_for(CORE_VERSION)` 将 `CORE_VERSION = 22` 映为 `"5.7.0"` 与 `"5007000"`；`surge-build` 照 FR-CFG-08 编码算出而非 Surge 真实构建号，已登记）、`language`、`device-model`（与 `#!requirement` 同源）；不定义 `stash-version`。
+- **`$script`**：`name`、`type`（`ScriptKind::name()`）、`startTime`（Unix 秒浮点）、`sessionID`（`ring::rand::SystemRandom` 取 4 字节 8 位小写十六进制）、`binaryBodyMode: false`。
+- **`$argument`**：配置写了 `argument` 时设为精确字符串；未写时 `typeof $argument === "undefined"`。值绝不进 rurge 日志、`Debug` 或 `GET /v1/scripting`。
+- **触发输入**：`Input::Cron` 设 `$cronexp` 字符串且删除 `$event`；`Input::Event` 设 `$event = { name, data: {} }` 且删除 `$cronexp`。
+- **`$done(...args)`**：首次调用置 `done = true` 并停止事件循环（同步代码在 `$done()` 后紧跟 `while (true) {}` 或将其包在 `try/catch` 中也会立即被打断且结为 `Outcome::Done`）；重复调用为空操作；M2 忽略传入参数。若脚本同步部分结束且没有调用 `$done()`，也没有挂起 Promise 微任务或定时器，立即返回 `Outcome::NoDone`（不等 `timeout`）。
+- **`console`**：仅暴露 `console.log(...args)`（`Object.keys(console)` 只有 `["log"]`，`console.error` 等为 `undefined`）。字符串参数原样输出，其余尝试 `JSON.stringify` 再回退 JS `String(val)`，均失败写 `"[unprintable]"`，参数以单个空格拼接并加 `[{sessionID}] ` 前缀写入 `scripts/logs/`（单条截断 `512 KiB`）；`propagate_if_fatal` 使用至多 16 层循环与环路检测，确保自定义 `message` getter 不吞掉 OOM 或中断异常。
+- **`setTimeout(fn, delay, ...args)` / `clearTimeout(id)`**：非函数回调抛 `TypeError`；`delay` 经 `ToNumber` 转换后 `!is_finite() || <= 0` 按 `0 ms`、`> 86_400_000.0 ms`（24 小时）抛 `RangeError`；最多同时挂起 `64` 个定时器（`MAX_TIMERS`，第 65 个抛 `Error`）。同一 tick 到期按先建先跑逐个先移出再调用（槽位先释放、回调内可用 `clearTimeout` 取消同 tick 后续定时器）；每次定时器回调后在 `ctx.with` 之外排空全部 Promise 微任务。`clearTimeout` 对未知或非正整数参数静默忽略。
+- **`$persistentStore.write(value, [key])` / `read([key])`**：`key` 省略、`undefined` 或 `null` 时按 `Identity::path`（本机为配置所写 `script-path`，远程为 URL）；非法键（`""`、`.`、`..`、含 `/` / `\` / `\0` 或非字符串）写返回 `false`、读返回 `null`。写仅收字符串或 `null`（删除），其余类型返回 `false` 不覆盖原值；未命中读返回 JS `null`。
+- **禁用与未实现全局**：显式置为 `undefined`——`$trigger`、`Egern`、`module`、`$task`、`$loon`、`$rocket`、`$httpClient`、`$network`、`$utils`、`$surge`、`$notification`。
+- **未捕获 Promise 拒绝**：经 `Runtime::set_host_promise_rejection_tracker` 格式化原因与栈后写入脚本日志（`[{sessionID}] ` 前缀），不提前中止脚本运行。
+
+### 事件触发、Cron 驱动、`debug=true` 与停机
+
+- **三种事件时机**（`crates/rurge/src/cli/run.rs` 与 `crates/rurge-engine/src/engine.rs`）：
+  1. `engine-started`：在 `rurge running` 日志行之后调用 `engine.fire_script_event(EventName::EngineStarted)`，按叠加后的 `Config::scripts` 顺序排队执行。
+  2. `profile-reloaded`：在 `profile reloaded` 日志行之后调用 `engine.fire_script_event(EventName::ProfileReloaded)`；`Engine::swap_runtime` 推送新一代 cron 列表至 `CronDriver` 并保留已有脚本名的 `runs` 计数。
+  3. `network-changed`：在 `Engine::network_changed` 末尾调用 `fire_script_event(EventName::NetworkChanged)`；IPv6 隐私地址低 64 位轮换走静默分支 `Engine::refresh_network_facts`，**绝不触发 `network-changed` 脚本**。
+- **`debug=true` 与远程脚本正文**：`debug=true` 的本机脚本在每次 `QuickJs::run` 执行前现场调用 `rurge_config::script::read_local` 重读磁盘（16 MiB / BOM / 严格 UTF-8 / `NotAFile`），失败返回 `Outcome::Missing` 且不回退旧缓存。远程 URL 脚本在提交时从 `runtime.remote_scripts` 经 `rurge_config::script::script_text` 剥 BOM 并校验后交予运行器，未就绪时返回 `Outcome::Missing`。
+- **Cron 驱动与新 DEBUG 日志**（`crates/rurge-script/src/schedule.rs::run_cron_driver`）：使用 `chrono::Local` 与 `Utc::now()`，每次最多睡 `min(next_wake - now, 60s)` 并监听 `watch` 换代与 `oneshot` 停止，同名以 `submit_exclusive` 防重入。新增两行 DEBUG 日志：
+  - ``cron script `<name>` has no upcoming run within 9 years``（9 年内无下次运行）
+  - ``cron script `<name>` skipped: overdue by more than 60 s``（醒来时已迟于 60 秒跳过不补跑）
+  - （M2a「rurge 的日志行」表中的 L1 ～ L8 从 M2b 起随着运行器、存储与日志接通而在实际运行中输出。）
+- **按需线程与优雅停机**：不调 `Engine::start_scripts` 的引擎（及不建脚本运行器的离线命令 / 单元测试）不启动任何脚本工作线程或 cron 任务。守护进程停机时在监听器与在途请求排空之后、`stop_external_programs().await` 之前调用 `engine.stop_scripts().await`：先经 `oneshot` 退出 `run_cron_driver`，再在 `tokio::task::spawn_blocking` 中调用 `runner.close(Duration::from_secs(2))`（不阻塞 tokio 线程），在途脚本在 2 秒内被打断结为 `Outcome::Cancelled`、队列中项结为 `Outcome::Cancelled`。
+
+### 1 MiB 经典脚本编译耗时实测
+
+在 Windows 11 x86-64 MSVC debug 未开优化构建下测量 `1,048,619` 字节经典脚本（重复函数体 + `$done()`，`engine::tests::script_job_debug_redacts_secrets_and_one_mib_compile_measurement`）：
+
+- `Context::full` + `ctx.eval_with_options`：`192.20 ms`（前次未格式化基线：`207.07 ms`）。
+- 完整 `QuickJs::run`（含运行器调度与运行时创建）：`222.03 ms`（前次：`217.44 ms`）。
+
+### 没有覆盖的
+
+- **M3b 挂接尚未注入宿主**：`http-request`、`http-response`、`rule`（`SCRIPT` 规则）与 `dns`（`[Host]` 的 `script:`）四种脚本在生产中仍不运行（`W0013` 与 `W0027` 照旧）。
+- **M4b 全局与 WebAPI JS 绑定尚未接入**：`typeof $network`、`typeof $utils`、`typeof $surge`、`typeof $notification`、`typeof $httpClient` 及 WebAPI JS 全局仍为 `undefined`，`$notification.post` 尚未向 `notification` 事件脚本派发。
+- **`generic` 脚本手动/面板运行**：`POST /v1/scripting/evaluate` 与 `POST /v1/scripting/cron/evaluate` 仍答 404（阶段 6，FR-SCR-08）。
+- **CI 尚未运行过 M2b**：M2b 提交只在本地分支 `phase5-m2b`，Linux 与 macOS 上 QuickJS-NG C 源码的编译及全部 M2b 用例尚未在 CI 验证；所有 M2b 测试与读数来自一台 Windows 11 x86-64 开发机上的一次运行。
+- **手工验收一项也没有做**：真机三平台测试（`docs/acceptance/phase5-manual.md` 新增 `M2/1` ～ `M2/6`，共 18 项）尚未执行。
