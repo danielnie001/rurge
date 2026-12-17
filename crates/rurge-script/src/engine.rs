@@ -4,20 +4,23 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Args;
-use rquickjs::{Coerced, Context, Ctx, Function, Persistent, Runtime, String as JsString, Value};
+use rquickjs::{
+    Coerced, Context, Ctx, Function, Persistent, Runtime, String as JsString, Value as JsValue,
+};
 use rurge_config::script::{Script, ScriptSource};
 
-use crate::logs::Logs;
+use crate::logs::{Logs, truncate_record};
 use crate::runner::{Executor, Outcome, RunControl};
 use crate::store::Store;
+use crate::value::Value;
 
 /// QuickJS stack size limit per run (1 MiB, design 11.2).
 pub const JS_STACK_LIMIT: usize = 1024 * 1024;
@@ -27,6 +30,10 @@ pub const MAX_TIMERS: usize = 64;
 
 /// Maximum `setTimeout` delay in milliseconds (24 hours, design 11.3).
 pub const MAX_TIMER_DELAY_MS: f64 = 86_400_000.0;
+
+/// Maximum number of `console.log` lines retained per run in [`Report::log`]
+/// for `debug = true` HTTP scripts (`phase 5 M3 design 9.5, 10.2`).
+pub const REPORT_LOG_LINES: usize = 16;
 
 /// Host environment exposed to scripts as `$environment` (design 11.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,23 +45,161 @@ pub struct Environment {
     pub device_model: String,
 }
 
-/// Trigger input for an M2 script run (design 11.4).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Trigger input for a script run (`phase 5 M2 design 11.4`, `phase 5 M3 design 10.2`).
+///
+/// Hand-written [`fmt::Debug`] relies on [`Value`]'s redaction for structured
+/// inputs and prints only the byte length of `Dns::domain` (`phase 5 M3 design 12`).
+#[derive(Clone, PartialEq)]
 pub enum Input {
     Cron { cronexp: String },
     Event { name: String },
+    Rule { request: Value },
+    Dns { domain: String },
+    HttpRequest { request: Value },
+    HttpResponse { request: Value, response: Value },
 }
 
-/// One script execution job handed to [`QuickJs`] (design 11.2).
+impl fmt::Debug for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct ByteLen(usize);
+
+        impl fmt::Debug for ByteLen {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{} bytes", self.0)
+            }
+        }
+
+        match self {
+            Input::Cron { cronexp } => f.debug_struct("Cron").field("cronexp", cronexp).finish(),
+            Input::Event { name } => f.debug_struct("Event").field("name", name).finish(),
+            Input::Rule { request } => f.debug_struct("Rule").field("request", request).finish(),
+            Input::Dns { domain } => f
+                .debug_struct("Dns")
+                .field("domain", &ByteLen(domain.len()))
+                .finish(),
+            Input::HttpRequest { request } => f
+                .debug_struct("HttpRequest")
+                .field("request", request)
+                .finish(),
+            Input::HttpResponse { request, response } => f
+                .debug_struct("HttpResponse")
+                .field("request", request)
+                .field("response", response)
+                .finish(),
+        }
+    }
+}
+
+/// Bounded `console.log` buffer captured for `debug = true` HTTP scripts
+/// (`phase 5 M3 design 9.5, 10.2`).
+///
+/// Hand-written [`fmt::Debug`] prints only line and dropped counts, never log
+/// contents (`phase 5 M3 design 12`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Lines {
+    pub lines: Vec<String>,
+    pub dropped: usize,
+}
+
+impl Lines {
+    /// Records `line`, truncating at [`crate::logs::RECORD_MAX`] on a UTF-8
+    /// character boundary, or counts it as dropped once [`REPORT_LOG_LINES`]
+    /// lines have been stored.
+    pub fn push(&mut self, line: &str) {
+        if self.lines.len() < REPORT_LOG_LINES {
+            self.lines.push(truncate_record(line).into_owned());
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    /// Drains the stored lines and dropped count, leaving this buffer empty.
+    pub fn take(&mut self) -> (Vec<String>, usize) {
+        let lines = std::mem::take(&mut self.lines);
+        let dropped = std::mem::take(&mut self.dropped);
+        (lines, dropped)
+    }
+}
+
+impl fmt::Debug for Lines {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lines")
+            .field("lines", &self.lines.len())
+            .field("dropped", &self.dropped)
+            .finish()
+    }
+}
+
+/// Result and bounded `debug` log returned from one script execution
+/// (`phase 5 M3 design 10.2`).
+///
+/// Hand-written [`fmt::Debug`] never prints sensitive `result` contents or log
+/// lines (`phase 5 M3 design 12`).
+#[derive(Default)]
+pub struct Report {
+    pub result: Mutex<Option<Result<Value, String>>>,
+    pub log: Mutex<Lines>,
+}
+
+impl fmt::Debug for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct OkValue<'a>(&'a Value);
+
+        impl fmt::Debug for OkValue<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_tuple("Ok").field(self.0).finish()
+            }
+        }
+
+        struct ResultSummary<'a>(&'a Mutex<Option<Result<Value, String>>>);
+
+        impl fmt::Debug for ResultSummary<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let guard = match self.0.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::Poisoned(err)) => err.into_inner(),
+                    Err(TryLockError::WouldBlock) => return f.write_str("<locked>"),
+                };
+                match &*guard {
+                    None => f.write_str("None"),
+                    Some(Ok(val)) => f.debug_tuple("Some").field(&OkValue(val)).finish(),
+                    Some(Err(err)) => write!(f, "Some(Err({} bytes))", err.len()),
+                }
+            }
+        }
+
+        struct LogSummary<'a>(&'a Mutex<Lines>);
+
+        impl fmt::Debug for LogSummary<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let guard = match self.0.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::Poisoned(err)) => err.into_inner(),
+                    Err(TryLockError::WouldBlock) => return f.write_str("<locked>"),
+                };
+                fmt::Debug::fmt(&*guard, f)
+            }
+        }
+
+        f.debug_struct("Report")
+            .field("result", &ResultSummary(&self.result))
+            .field("log", &LogSummary(&self.log))
+            .finish()
+    }
+}
+
+/// One script execution job handed to [`QuickJs`] (`phase 5 M2 design 11.2`,
+/// `phase 5 M3 design 10.2`).
 ///
 /// Hand-written [`fmt::Debug`] logs only the byte length of `text` (or `None`),
-/// never script source contents, and relies on [`Script`]'s own redaction for
-/// `argument` and remote URL queries.
+/// never script source contents, and relies on [`Script`], [`Input`], and
+/// [`Report`]'s own redaction.
 #[derive(Clone)]
 pub struct ScriptJob {
     pub script: Arc<Script>,
     pub text: Option<Arc<str>>,
     pub input: Input,
+    pub report: Arc<Report>,
 }
 
 impl fmt::Debug for ScriptJob {
@@ -74,6 +219,7 @@ impl fmt::Debug for ScriptJob {
             .field("script", &self.script)
             .field("text", &TextSummary(self.text.as_ref()))
             .field("input", &self.input)
+            .field("report", &self.report)
             .finish()
     }
 }
@@ -83,7 +229,7 @@ pub(crate) struct TimerEntry {
     pub(crate) id: u64,
     pub(crate) fire_at: Instant,
     pub(crate) func: Persistent<Function<'static>>,
-    pub(crate) args: Vec<Persistent<Value<'static>>>,
+    pub(crate) args: Vec<Persistent<JsValue<'static>>>,
 }
 
 /// Per-run table of active `setTimeout` timers (at most [`MAX_TIMERS`]).
@@ -102,7 +248,7 @@ impl TimerTable {
         &mut self,
         fire_at: Instant,
         func: Persistent<Function<'static>>,
-        args: Vec<Persistent<Value<'static>>>,
+        args: Vec<Persistent<JsValue<'static>>>,
     ) -> Option<u64> {
         if self.entries.len() >= MAX_TIMERS {
             return None;
@@ -182,13 +328,13 @@ impl Drop for TimerCleanup<'_> {
 
 /// Returns `true` when `val` is QuickJS's out-of-memory error without
 /// allocating new JS strings inside an OOM context.
-pub(crate) fn is_oom_value(val: &Value<'_>) -> bool {
+pub(crate) fn is_oom_value(val: &JsValue<'_>) -> bool {
     val.as_exception().and_then(|ex| ex.message()).as_deref() == Some("out of memory")
 }
 
 /// Formats a thrown JS value (Error with stack, or coerced non-Error value) for
 /// the script's own log file.
-pub(crate) fn format_js_exception(ctx: &Ctx<'_>, val: Value<'_>) -> String {
+pub(crate) fn format_js_exception(ctx: &Ctx<'_>, val: JsValue<'_>) -> String {
     if let Some(ex) = val.as_exception() {
         let name = ex
             .as_object()
@@ -587,6 +733,7 @@ mod tests {
             input: Input::Event {
                 name: "engine-started".to_string(),
             },
+            report: Arc::new(Report::default()),
         }
     }
 
@@ -689,6 +836,7 @@ mod tests {
             input: Input::Cron {
                 cronexp: "* * * * *".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         let (outcome, _) = run_with_runner(executor, remote_missing, Duration::from_secs(5));
         assert_eq!(outcome, Outcome::Missing);
@@ -707,6 +855,7 @@ mod tests {
             input: Input::Event {
                 name: "engine-started".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         let log_path = script_log_file(dir.path(), "hot");
 
@@ -1176,6 +1325,7 @@ mod tests {
             input: Input::Event {
                 name: "engine-started".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         let debug_text = format!("{job:?}");
         assert!(
@@ -1225,5 +1375,154 @@ mod tests {
             "[engine::bench] 1 MiB classic script ({} bytes): raw_eval={raw_compile_elapsed:?}, full_run={full_elapsed:?}",
             big.len()
         );
+    }
+
+    #[test]
+    fn report_debug_redacts_result_and_log_lines() {
+        use bytes::Bytes;
+
+        let report = Arc::new(Report::default());
+        *report.result.lock().unwrap() = Some(Ok(Value::Object(vec![
+            (
+                "body".to_string(),
+                Value::String("S3CR3T-result-str".to_string()),
+            ),
+            (
+                "raw".to_string(),
+                Value::Bytes(Bytes::from_static(b"S3CR3T-result-bytes")),
+            ),
+        ])));
+        {
+            let mut log = report.log.lock().unwrap();
+            log.push("console line with S3CR3T-log-1");
+            log.push("console line with S3CR3T-log-2");
+        }
+
+        let report_dbg = format!("{report:?}");
+        assert!(
+            !report_dbg.contains("S3CR3T"),
+            "Report Debug leaked secret: {report_dbg}"
+        );
+        assert!(report_dbg.contains("lines: 2"), "{report_dbg}");
+        assert!(report_dbg.contains("dropped: 0"), "{report_dbg}");
+
+        let err_report = Report::default();
+        *err_report.result.lock().unwrap() =
+            Some(Err("conversion failed near S3CR3T-err".to_string()));
+        let err_dbg = format!("{err_report:?}");
+        assert!(
+            !err_dbg.contains("S3CR3T"),
+            "Report Err Debug leaked secret: {err_dbg}"
+        );
+
+        let inputs = [
+            Input::HttpRequest {
+                request: Value::Object(vec![
+                    (
+                        "url".to_string(),
+                        Value::String("https://example.test/?token=S3CR3T-req".to_string()),
+                    ),
+                    (
+                        "body".to_string(),
+                        Value::Bytes(Bytes::from_static(b"S3CR3T-req-body")),
+                    ),
+                ]),
+            },
+            Input::HttpResponse {
+                request: Value::Object(vec![(
+                    "url".to_string(),
+                    Value::String("https://example.test/?k=S3CR3T-req2".to_string()),
+                )]),
+                response: Value::Object(vec![(
+                    "body".to_string(),
+                    Value::String("S3CR3T-resp-body".to_string()),
+                )]),
+            },
+            Input::Rule {
+                request: Value::Object(vec![
+                    (
+                        "hostname".to_string(),
+                        Value::String("S3CR3T.example.test".to_string()),
+                    ),
+                    (
+                        "processPath".to_string(),
+                        Value::String("/home/S3CR3T/app".to_string()),
+                    ),
+                ]),
+            },
+            Input::Dns {
+                domain: "S3CR3T.internal.example".to_string(),
+            },
+        ];
+
+        for input in inputs {
+            let is_dns = matches!(input, Input::Dns { .. });
+            let job = ScriptJob {
+                script: make_local_script("redacted_job", Path::new("redacted.js"), false),
+                text: Some(Arc::from("const secret = 'S3CR3T-src'; $done();")),
+                input,
+                report: Arc::clone(&report),
+            };
+            let job_dbg = format!("{job:?}");
+            assert!(
+                !job_dbg.contains("S3CR3T"),
+                "ScriptJob Debug leaked secret: {job_dbg}"
+            );
+            if is_dns {
+                assert!(
+                    job_dbg.contains("23 bytes"),
+                    "Dns Input Debug must report byte length: {job_dbg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn report_lines_caps_at_sixteen_truncates_at_record_max_and_counts_dropped() {
+        let mut lines = Lines::default();
+        let multibyte = "\u{4E2D}".repeat(200_000);
+        assert!(multibyte.len() > crate::logs::RECORD_MAX);
+
+        for i in 0..20usize {
+            if i == 3 {
+                lines.push(&multibyte);
+            } else {
+                lines.push(&format!("line-{i}"));
+            }
+        }
+
+        assert_eq!(lines.lines.len(), REPORT_LOG_LINES);
+        assert_eq!(lines.lines.len(), 16);
+        assert_eq!(lines.dropped, 4);
+
+        let lines_dbg = format!("{lines:?}");
+        assert!(lines_dbg.contains("lines: 16"), "{lines_dbg}");
+        assert!(lines_dbg.contains("dropped: 4"), "{lines_dbg}");
+        assert!(!lines_dbg.contains("line-0"), "{lines_dbg}");
+
+        let (taken, dropped) = lines.take();
+        assert_eq!(taken.len(), 16);
+        assert_eq!(dropped, 4);
+        assert!(lines.lines.is_empty());
+        assert_eq!(lines.dropped, 0);
+
+        let long = &taken[3];
+        assert!(std::str::from_utf8(long.as_bytes()).is_ok());
+        assert!(
+            long.ends_with(crate::logs::CUT),
+            "truncated line must end with {:?}: tail={:?}",
+            crate::logs::CUT,
+            &long[long.len().saturating_sub(32)..]
+        );
+        let prefix = long.strip_suffix(crate::logs::CUT).unwrap();
+        assert!(
+            prefix.len() <= crate::logs::RECORD_MAX,
+            "prefix byte length {} exceeds RECORD_MAX {}",
+            prefix.len(),
+            crate::logs::RECORD_MAX
+        );
+        // 524_288 / 3 = 174_762 remainder 2 -> char boundary at 524_286 bytes.
+        assert_eq!(prefix.len(), 524_286);
+        assert!(prefix.chars().all(|ch| ch == '\u{4E2D}'));
     }
 }

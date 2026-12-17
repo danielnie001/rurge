@@ -3676,6 +3676,7 @@ name = "rurge-script"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bytes",
  "chrono",
  "flate2",
  "ring",

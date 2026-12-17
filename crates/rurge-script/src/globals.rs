@@ -95,23 +95,33 @@ fn install_argument(globals: &Object<'_>, script: &Script) -> rquickjs::Result<(
     }
 }
 
+/// Trigger input globals managed per run; all are cleared before installing the
+/// active trigger's bindings.
+const TRIGGER_GLOBALS: [&str; 5] = ["$cronexp", "$event", "$request", "$response", "$domain"];
+
 fn install_input<'js>(
     ctx: &Ctx<'js>,
     globals: &Object<'js>,
     input: &Input,
 ) -> rquickjs::Result<()> {
+    for name in TRIGGER_GLOBALS {
+        remove_if_present(globals, name)?;
+    }
     match input {
-        Input::Cron { cronexp } => {
-            globals.set("$cronexp", cronexp.as_str())?;
-            remove_if_present(globals, "$event")
-        }
+        Input::Cron { cronexp } => globals.set("$cronexp", cronexp.as_str()),
         Input::Event { name } => {
             let event = Object::new(ctx.clone())?;
             event.set("name", name.as_str())?;
             event.set("data", Object::new(ctx.clone())?)?;
-            globals.set("$event", event)?;
-            remove_if_present(globals, "$cronexp")
+            globals.set("$event", event)
         }
+        Input::Dns { domain } => globals.set("$domain", domain.as_str()),
+        Input::Rule { request: _ }
+        | Input::HttpRequest { request: _ }
+        | Input::HttpResponse {
+            request: _,
+            response: _,
+        } => Ok(()),
     }
 }
 
@@ -461,7 +471,7 @@ mod tests {
     use rurge_config::spec::Secret;
     use url::Url;
 
-    use crate::engine::{Environment, Input, QuickJs, ScriptJob};
+    use crate::engine::{Environment, Input, QuickJs, Report, ScriptJob};
     use crate::log_capture::LogCapture;
     use crate::logs::Logs;
     use crate::runner::{Outcome, Runner, Submission};
@@ -519,6 +529,7 @@ mod tests {
             input: Input::Event {
                 name: "engine-started".to_string(),
             },
+            report: Arc::new(Report::default()),
         }
     }
 
@@ -625,6 +636,7 @@ mod tests {
             input: Input::Cron {
                 cronexp: "* * * * *".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         let (outcome, _) = run_with_runner(Arc::clone(&executor), cron_job, Duration::from_secs(5));
         let after = SystemTime::now()
@@ -1170,6 +1182,7 @@ mod tests {
             input: Input::Event {
                 name: "engine-started".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         assert_eq!(
             run_with_runner(Arc::clone(&executor), local_writer, Duration::from_secs(5)).0,
@@ -1197,6 +1210,7 @@ mod tests {
             input: Input::Event {
                 name: "engine-started".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         assert_eq!(
             run_with_runner(Arc::clone(&executor), local_reader, Duration::from_secs(5)).0,
@@ -1224,6 +1238,7 @@ mod tests {
             input: Input::Event {
                 name: "engine-started".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         assert_eq!(
             run_with_runner(Arc::clone(&executor), remote_writer, Duration::from_secs(5)).0,
@@ -1250,6 +1265,7 @@ mod tests {
             input: Input::Event {
                 name: "engine-started".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         assert_eq!(
             run_with_runner(executor, remote_reader, Duration::from_secs(5)).0,
@@ -1287,6 +1303,7 @@ mod tests {
             input: Input::Cron {
                 cronexp: "*/5 * * * *".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         assert_eq!(
             run_with_runner(Arc::clone(&executor), cron_job, Duration::from_secs(5)).0,
@@ -1323,6 +1340,7 @@ mod tests {
             input: Input::Event {
                 name: "network-changed".to_string(),
             },
+            report: Arc::new(Report::default()),
         };
         assert_eq!(
             run_with_runner(executor, event_job, Duration::from_secs(5)).0,

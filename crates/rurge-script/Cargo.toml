@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 rurge-config.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 sha2.workspace = true
 tracing.workspace = true

@@ -1,6 +1,7 @@
 //! A script's log: one file a script, one record a line, turned over at 2 MiB
 //! (phase 5 M2 design 8).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::{self, Write as _};
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ pub const RECORD_MAX: usize = 512 * 1024;
 pub const LOG_MAX: u64 = 2 * 1024 * 1024;
 
 /// What a record over `RECORD_MAX` ends with, so that what is kept says so.
-const CUT: &str = " [truncated]";
+pub const CUT: &str = " [truncated]";
 
 /// Each script's log under `dir`, one file per script name (design 8).
 pub struct Logs {
@@ -94,24 +95,32 @@ impl Logs {
     }
 }
 
+/// Cuts `text` to at most [`RECORD_MAX`] bytes on a UTF-8 character boundary
+/// and appends [`CUT`] when truncated (`phase 5 M2 design 8`).
+pub(crate) fn truncate_record(text: &str) -> Cow<'_, str> {
+    if text.len() <= RECORD_MAX {
+        return Cow::Borrowed(text);
+    }
+    let mut end = RECORD_MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + CUT.len());
+    out.push_str(&text[..end]);
+    out.push_str(CUT);
+    Cow::Owned(out)
+}
+
 /// One record: the session in brackets, the text as far as it is kept, and a
 /// newline. The limit counts the text alone; a text over it is cut on a
 /// character's edge so that the file stays UTF-8 (design 8).
 fn record(session: &str, text: &str) -> Vec<u8> {
-    let mut record = Vec::with_capacity(session.len() + text.len() + 4);
+    let body = truncate_record(text);
+    let mut record = Vec::with_capacity(session.len() + body.len() + 4);
     record.push(b'[');
     record.extend_from_slice(session.as_bytes());
     record.extend_from_slice(b"] ");
-    if text.len() > RECORD_MAX {
-        let mut end = RECORD_MAX;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        record.extend_from_slice(&text.as_bytes()[..end]);
-        record.extend_from_slice(CUT.as_bytes());
-    } else {
-        record.extend_from_slice(text.as_bytes());
-    }
+    record.extend_from_slice(body.as_bytes());
     record.push(b'\n');
     record
 }

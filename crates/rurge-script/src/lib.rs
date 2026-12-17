@@ -24,4 +24,5 @@ pub mod runner;
 pub mod schedule;
 pub mod store;
 pub mod utils;
+pub mod value;
 pub mod webapi;

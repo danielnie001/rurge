@@ -12,7 +12,7 @@ use crate::runtime::Runtime;
 use rurge_config::cron::CronSpec;
 use rurge_config::{EventName, Script, ScriptKind, ScriptSource};
 use rurge_net::resource::ResourceState;
-use rurge_script::engine::{Environment, Input, QuickJs, ScriptJob};
+use rurge_script::engine::{Environment, Input, QuickJs, Report, ScriptJob};
 use rurge_script::logs::Logs;
 use rurge_script::runner::{Counts, Executor, RunHandle, Runner, Submission};
 
@@ -223,6 +223,7 @@ impl Engine {
                         input: Input::Event {
                             name: event.name().to_string(),
                         },
+                        report: Arc::new(Report::default()),
                     },
                 });
                 handles.push(handle);
@@ -254,6 +255,7 @@ impl Engine {
                 input: Input::Cron {
                     cronexp: spec.source.clone(),
                 },
+                report: Arc::new(Report::default()),
             },
         }))
     }
