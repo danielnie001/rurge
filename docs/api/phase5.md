@@ -727,7 +727,7 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 - **`console`**：仅暴露 `console.log(...args)`（`Object.keys(console)` 只有 `["log"]`，`console.error` 等为 `undefined`）。字符串参数原样输出，其余尝试 `JSON.stringify` 再回退 JS `String(val)`，均失败写 `"[unprintable]"`，参数以单个空格拼接并加 `[{sessionID}] ` 前缀写入 `scripts/logs/`（单条截断 `512 KiB`）；`propagate_if_fatal` 使用至多 16 层循环与环路检测，确保自定义 `message` getter 不吞掉 OOM 或中断异常。
 - **`setTimeout(fn, delay, ...args)` / `clearTimeout(id)`**：非函数回调抛 `TypeError`；`delay` 经 `ToNumber` 转换后 `!is_finite() || <= 0` 按 `0 ms`、`> 86_400_000.0 ms`（24 小时）抛 `RangeError`；最多同时挂起 `64` 个定时器（`MAX_TIMERS`，第 65 个抛 `Error`）。同一 tick 到期按先建先跑逐个先移出再调用（槽位先释放、回调内可用 `clearTimeout` 取消同 tick 后续定时器）；每次定时器回调后在 `ctx.with` 之外排空全部 Promise 微任务。`clearTimeout` 对未知或非正整数参数静默忽略。
 - **`$persistentStore.write(value, [key])` / `read([key])`**：`key` 省略、`undefined` 或 `null` 时按 `Identity::path`（本机为配置所写 `script-path`，远程为 URL）；非法键（`""`、`.`、`..`、含 `/` / `\` / `\0` 或非字符串）写返回 `false`、读返回 `null`。写仅收字符串或 `null`（删除），其余类型返回 `false` 不覆盖原值；未命中读返回 JS `null`。
-- **禁用与未实现全局**：显式置为 `undefined`——`$trigger`、`Egern`、`module`、`$task`、`$loon`、`$rocket`、`$httpClient`、`$network`、`$utils`、`$surge`、`$notification`。
+- **禁用与未实现全局**：确保未定义（移除同名属性，`typeof ... === "undefined"`）——`$trigger`、`Egern`、`module`、`$task`、`$loon`、`$rocket`、`$httpClient`、`$network`、`$utils`、`$surge`、`$notification`。
 - **未捕获 Promise 拒绝**：经 `Runtime::set_host_promise_rejection_tracker` 格式化原因与栈后写入脚本日志（`[{sessionID}] ` 前缀），不提前中止脚本运行。
 
 ### 事件触发、Cron 驱动、`debug=true` 与停机
