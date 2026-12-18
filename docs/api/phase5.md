@@ -761,3 +761,103 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 ## 第 23 次 CI 运行（2026-12-17）
 
 **本节订正上面「M2b 引擎与运行（2026-12-17）」里"M2b 的提交都在本地分支 `phase5-m2b`，CI 尚未运行过 M2b""Linux 与 macOS 上 QuickJS-NG C 编译尚未在 CI 验证"的说法**（历史段落不逐处改，由后写段落订正）。`phase5-m2b` 快进合并回 `main` 并推送至 `cb34b01` 后，**第 23 次 CI 运行（50006142648，2026-12-17）在第 2 次重跑失败任务后三个平台全绿（Success，0 errors）**：第 1 次尝试（18 分 54 秒）中 `bench`（1 分 46 秒）、`check (ubuntu-latest)`（12 分 20 秒）与 `check (windows-latest)`（18 分 49 秒）均 0 错误通过，`check (macos-latest)` 因 GitHub 托管 runner 分配故障（`Internal server error`，非代码错误）被取消；第 2 次尝试（13 分 45 秒）中 `check (macos-latest)` 以 13 分 39 秒 0 错误通过。`rquickjs 0.14.0` / `rquickjs-sys 0.14.0`（QuickJS-NG C 源码经 `cc` 编译、零网络下载）在 MSRV Rust 1.89.0 下的三平台编译、五条硬要求冒烟、`QuickJs` 运行时与 M2 全局绑定、`CronDriver`、`GET /v1/scripting` `"runs"`、`--script-concurrency` / `--script-memory-limit` 与真实守护进程端到端用例由此全部取得 Linux、macOS、Windows 三平台全绿 CI 证据（细节见 `docs/status.md`「第 23 次 CI 运行」）。照旧未做的：M3b 宿主注入、M4b 全局与 WebAPI JS 绑定及 `notification` 事件分派、阶段 6 的 `generic` 手动/面板运行、以及 `docs/acceptance/phase5-manual.md` 全部 18 项真机手工验收。
+
+## M3b 挂接上引擎（2026-12-18）
+
+**本节订正上面 M3a、M2b 与「第 23 次 CI 运行」里"M3b 挂接尚未接入""`http-request`、`http-response`、`rule`、`dns` 在生产中仍不运行""`W0013` 与 `W0027` 照旧""无重写节时 `http-request` 改写至 `https://` 报 `X2`"的说法**（历史段落不逐处改，由后写段落订正）。M3b（计划 `docs/superpowers/plans/2026-12-17-phase5-m3b-script-hooks-engine-plan.md`，设计 `docs/superpowers/specs/2026-11-15-phase5-m3-script-hooks-design.md` 第 10、12、13、14.2 节及 M4 设计第 7.4 节）已将四类挂接宿主 `ScriptHooks` 接入 `QuickJs` 与 `Runner` 并注入守护进程（首代与热重载运行时均生效）：**现在 `cron`、三种 `event`（`engine-started`、`profile-reloaded`、`network-changed`）、`http-request`、`http-response`、`SCRIPT` 规则与 `[Host] script:` 均会在 `rurge run` 中真实运行**。
+
+### JS 互换、输入输出与宿主接线
+
+- **互换值与私有辅助闭包**（`rurge_script::value`、`convert`、`globals`）：支持七种互换值（`Null`、`Bool`、`Number`、`String`、`Bytes`、`Array`、`Object`，深度上限 `MAX_VALUE_DEPTH = 32`，手写脱敏 `Debug`）；`Input` 扩至六种（新增 `Rule`、`Dns`、`HttpRequest`、`HttpResponse`），`$script.binaryBodyMode` 反映 HTTP 脚本参数；私有 IIFE 在运行初始化期单次捕获原版内建引用（绝不挂到 `globalThis`），负责 8192 字节分块 latin1 字节往返（无 `unsafe`，保留 `Uint8Array` / `subarray` / `ArrayBuffer` 全部 256 字节值）、对象形式头的大小写无关 `Proxy`（`get` / `set` / `has` / `deleteProperty` / `ownKeys` / `getOwnPropertyDescriptor` / `defineProperty`，`full-header-mode` 数组不套 `Proxy`）以及 `$done(val)` 首次调用当场转换（`done_entered` 守卫重入，转换期触及 OOM / 超时 / 取消透传致死错误不误结为 `Done`）。
+- **每代宿主 `ScriptHooks` 与首代时序**（`crates/rurge-engine/src/script_hooks.rs`、`shared.rs`、`runtime.rs`、`http.rs`）：`scripting_on: Arc<AtomicBool>` 迁至 `EngineShared`，`Runtime::build` 在 `Engine::new` 与 `Engine::start_scripts` 之前构造一代 `ScriptHooks` 并共享 `EngineShared::{scripts, scripting_on}`，同时注入 `RuleEngine::with_scripts`、`build_stack_with_scripts`（`ResolverDeps::scripts`）与 `Runtime::http_scripts`；`Routed::Go::scripts` 仅在 `scripting_on` 为真、运行器已启动且命中策略不是 `REJECT` 一族时注入。`Engine::choose_policy_with` 将 `decision.notes` 转发至 `SessionHandle::add_note`，使 `SCRIPT` 规则运行备注落入 `RequestRecord.notes` 与 `GET /v1/requests/recent`。
+- **移除 `X2`（无重写节 `https://` 目标）**：`rurge_http::scripts::HttpScripting::with_tls` 携带 `OriginTlsConfig`（`Runtime::build` 在 MITM、重写与 HTTP 脚本之间最多加载一次 `origin_roots`）；Profile 不含任何 `[URL Rewrite]` / `[Header Rewrite]` / `[Body Rewrite]` / `[Map Local]` 节时，`http-request` 脚本将明文 `http://` 改写至 `https://` 目标同样正常建立上游 TLS 并保留原 `Host`。
+- **`debug = true` 备注日志受限采集**：`Report::log`（`Lines`，上限 `REPORT_LOG_LINES = 16` 行，每行在 UTF-8 字符边界截断至 `512 KiB` 并附 ` [truncated]`）以 O(1) 内存记录前 16 行及 `dropped` 计数，经 `Answered::dropped` 交给 `rurge-http` 的 `note_log` 合并输出 `… {n} more lines`，且 `cut()` 对已截断行不二次截断。
+
+### `GET /v1/dns`、单锁在途合并与 `IN_SCRIPT_HTTP` 防递归
+
+- **`GET /v1/dns` 的 `script:<name>` 缓存项**：`[Host] script:` 脚本返回有效地址且 `ttl > 0` 时（上限截顶至 RFC 2181 §8 的 `2_147_483_647` 秒），条目以来源 `script:<name>` 存入主 DNS 缓存；`GET /v1/dns` 的 `dnsCache` 数组中该项的 `server` 字段即为 `"script:<name>"`（可通过 `POST /v1/dns/flush` 清除）。脚本省略 `ttl` 或 `ttl == 0` 时不进缓存，每次查找都重新运行脚本；返回 `{}` 时回退标准解析，不再看后续 `[Host]` 条目。标准解析不认来源为 `script:` 的缓存项，反之亦然。
+- **`Resolver` 单锁在途合并与 `bypass_cache` 隔离**（关闭 M3a 延后第 3 行）：`Resolver::query_coalesced` 与 `Resolver::run_script` 均改为单次持锁下的 `HashMap::entry` 原子检查与登记，并发查找同一 `(script, domain)` 严格合并为一次脚本运行；`opts.bypass_cache` 为真时跳过在途表（既不等待也不顶掉已有在途等待者）。
+- **`IN_SCRIPT_HTTP` 防递归**（M4 设计第 7.4 节）：`$httpClient` 请求在 `IN_SCRIPT_HTTP` task-local 作用域内执行时，`ScriptHooks` 的 `RuleScripts::run` 与 `DnsScripts::run` 在接触运行器之前即检测到 `in_script_http() == true`，立即分别返回 `RuleAnswer::NoEffect("skipped inside script request")` 与 `DnsAnswer::Standard("skipped inside script request")`；即使 `--script-concurrency 1` 且唯一工作线程被占用，也不会发生重入死锁。
+
+### 离线命令行为与两条旧告警清理
+
+- **离线 `rurge rule match --explain`**：不注入脚本宿主；遇到 `SCRIPT` 规则当作不匹配，备注改为 `SCRIPT rules run only in the rurge daemon; treated as no match`。
+- **离线 `rurge dns lookup --trace`**：不注入脚本宿主；`HostMap::build` 恒保留 `HostAction::Script` 而不跳过到后面的 `[Host]` 条目，查找时向 `stderr` 输出 DEBUG 提示 ``[Host] `{key}`: scripts run only in the rurge daemon; resolved without the script`` 后回退标准解析，且不再报 `W0027`。
+- **`W0013` 与 `W0027`**：`crates/rurge/src/capabilities.rs` 的 `INACTIVE_RULE_TYPES` 移除 `"SCRIPT"`，`rurge check` 不再对 `SCRIPT` 规则报 `W0013`；`codes::W_HOST_SCRIPT_SKIPPED`（`W0027`）照 `E0009` 先例在 M3b 退役（常数留存并在 `codes::hint` 的 `WITHOUT` 列表与 `E0009` 同组，不再有代码发出 `W0027`）。
+
+### 固定备注、错误原因与 DEBUG 日志原文
+
+`SCRIPT` 规则备注（N1 ～ N7；`{name}` 仅在 `rurge_config::policy::is_name` 为真时写入，否则用 N5 ～ N7）：
+
+| 号 | 文字 |
+| -- | ---- |
+| N1 | ``SCRIPT `{name}`: matched`` |
+| N2 | ``SCRIPT `{name}`: not matched`` |
+| N3 | ``SCRIPT `{name}`: ended without effect ({why}), treated as no match`` |
+| N4 | `SCRIPT rules run only in the rurge daemon; treated as no match`（离线无宿主；M3a 历史版本为 `SCRIPT rules are not supported in this version; treated as no match`） |
+| N5 | `SCRIPT: matched` |
+| N6 | `SCRIPT: not matched` |
+| N7 | `SCRIPT: ended without effect ({why}), treated as no match` |
+
+`[Host] script:` DEBUG 日志（D1，target 为 `rurge_dns::resolver`）：
+
+| 号 | 文字 |
+| -- | ---- |
+| D1 | DEBUG 事件消息 `[Host] script answered`，字段 `host`、`script`（`is_name` 为假时写 `-`）、`answer`（`addresses` / `servers` / `standard`）、`why`（仅 `standard` 时出现）；离线无宿主时另有一条 DEBUG 消息 ``[Host] `{key}`: scripts run only in the rurge daemon; resolved without the script`` |
+
+`http-request`（及 `http-response` 共用）请求记录备注（Q1 ～ Q13；`{label}` 在 `is_name(&script.name)` 为真时为 ``http-request script `{name}` `` 或 ``http-response script `{name}` ``，否则为 `an http-request script` 或 `an http-response script`）：
+
+| 号 | 文字 |
+| -- | ---- |
+| Q1 | `{label} changed the {parts}`（请求侧按 `url`、`headers`、`body` 次序；应答侧按 `status`、`headers`、`body` 次序，以 `, ` 连接） |
+| Q2 | `answered by {label}` |
+| Q3 | `aborted by {label}` |
+| Q4 | `{label} ended without effect ({why})` |
+| Q5 | `{label} failed: {why}` |
+| Q6 | `{label}: {reason}, so the body was not given to the script` |
+| Q7 | `{label}: the body is not UTF-8, so it was not given to the script` |
+| Q8 | `{label}: the body it gave back was not applied, because the body was not buffered for it` |
+| Q9 | `{label}: Host cannot be removed` |
+| Q10 | `{label} skipped: the regular expression hit its backtracking limit` |
+| Q11 | `{label}: {line}` |
+| Q12 | `{label}: … {n} more lines` |
+| Q13 | `{label}: the request body is over {limit} bytes` |
+
+`Invalid` 原因（Q5 的 `{why}`，W1 ～ W10 与应答侧 Y1）：
+
+| 号 | 文字 |
+| -- | ---- |
+| W1 | `the url cannot be read` |
+| W2 | `the url is not http or https` |
+| W3 | `a 204 or 304 answer cannot have a body` |
+| W4 | `a header name is not valid` |
+| W5 | `a header value is not valid` |
+| W6 | `the headers have Transfer-Encoding` |
+| W7 | `Content-Length does not match the body` |
+| W8 | `Content-Length changed without the whole body` |
+| W9 | `the status is not between 200 and 999` |
+| W10 | `the body is over 32 MiB` |
+| Y1 | `the status is not between 200 and 599` |
+
+`http-response` 专有备注（A1 ～ A6）与 502 错误页正文（X1、X3；`X2` 已于 M3b 移除）：
+
+| 号 | 文字 |
+| -- | ---- |
+| A1 | `{label} skipped: the body is over {limit} bytes` |
+| A2 | `{label} skipped: the body cannot be decoded` |
+| A3 | `{label}: the body it gave back was dropped, because this response cannot have a body` |
+| A4 | `aborted: {label} gave back a body without requires-body` |
+| A5 | `{label}: the body was dropped, because the status is now {status}` |
+| A6 | `{label}: the framing headers it gave back were replaced` |
+| X1 | `An http-request script gave back something that cannot be sent, so the request was not sent.` |
+| X3 | `An http-response script gave back something that cannot be sent, so the response was not passed on.` |
+
+注：M3a 遗留限制 `X2`（`the url needs TLS, which this version cannot set up for a script without a rewrite section`）已于 M3b 彻底移除，无重写节时 `http-request` 改写至 `https://` 直接使用 `HttpScripting` 携带的 `OriginTlsConfig`。
+
+### 没有覆盖的
+
+- **M4b 全局与 WebAPI JS 绑定及 `notification` 事件分派尚未接入**：`typeof $network`、`typeof $utils`、`typeof $surge`、`typeof $notification`、`typeof $httpClient` 及 WebAPI JS 全局仍为 `undefined`，`$notification.post` 尚未向 `notification` 事件脚本派发。
+- **`generic` 脚本手动/面板运行**：`POST /v1/scripting/evaluate` 与 `POST /v1/scripting/cron/evaluate` 仍答 404（阶段 6，FR-SCR-08）。
+- **`br` 与 `zstd` 解压**：`http-response` 仅自动解压 `gzip` / `x-gzip` / `deflate`，`br` 与 `zstd` 仍属阶段 4 / M3c（等阶段 4 总设计 Q4），遇到时跳过脚本并记 `A2`。
+- **M3b 提交尚未经 CI 验证**：M3b 提交目前仅在本地分支 `phase5-m3b`，尚未推送至远端，CI 尚未运行过 M3b（全部测试数均来自一台 Windows 11 x86-64 开发机上的一次运行）。
+- **手工验收一项也没有做**：`docs/acceptance/phase5-manual.md` 新增 `M3/1` ～ `M3/6` 后共 24 项（M1 12 + M2 6 + M3 6），尚未在任何真机平台执行。
