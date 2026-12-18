@@ -114,11 +114,23 @@ pub async fn build_stack(cfg: &Config, opts: &StackOptions) -> anyhow::Result<St
 /// `build_stack` with a hook that edits the resolver configuration before
 /// the resolver is built (`dns lookup --server`). The hook sees it with the
 /// network's override applied (`StackOptions::dns_override`), and has the last
-/// word.
+/// word. Offline CLI commands (`rule match`, `dns lookup`) enter here and get
+/// no DNS script host (`phase 5 M3 design 10.5`).
 pub async fn build_stack_with(
     cfg: &Config,
     opts: &StackOptions,
     customize: impl FnOnce(&mut ResolverConfig),
+) -> anyhow::Result<Stack> {
+    build_stack_with_scripts(cfg, opts, customize, None).await
+}
+
+/// Internal builder used by `Runtime::build` to inject the generation's
+/// `DnsScripts` host into the resolver (`phase 5 M3 design 10.5`).
+pub(crate) async fn build_stack_with_scripts(
+    cfg: &Config,
+    opts: &StackOptions,
+    customize: impl FnOnce(&mut ResolverConfig),
+    dns_scripts: Option<Arc<dyn rurge_dns::DnsScripts>>,
 ) -> anyhow::Result<Stack> {
     let resolver: Arc<dyn Resolve> = opts
         .resource_resolve
@@ -172,7 +184,7 @@ pub async fn build_stack_with(
             sets: registry.clone(),
             system: opts.system.clone(),
             resources: resources.clone(),
-            scripts: None,
+            scripts: dns_scripts,
         },
     );
     diagnostics.extend(dns_diags);

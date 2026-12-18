@@ -247,7 +247,8 @@ pub mod codes {
     /// A DNS upstream that cannot be used: a URL that does not parse, or a
     /// transport whose client could not be built.
     pub const W_DNS_UPSTREAM_UNSUPPORTED: &str = "W0026";
-    /// A `[Host]` entry with a `script:` value was skipped (scripts arrive in phase 5).
+    /// Retired in phase 5 M3b: `[Host]` `script:` entries are always kept and
+    /// never skipped with `W0027` (`phase 5 M3 design 10.6`).
     pub const W_HOST_SCRIPT_SKIPPED: &str = "W0027";
     /// A parameter that does not apply to this policy type; ignored.
     pub const W_PARAM_NOT_APPLICABLE: &str = "W0028";
@@ -383,14 +384,14 @@ pub mod codes {
     /// `W0052` has none: each of its five says what to do about that cause of a
     /// script that cannot be used. The other codes without one:
     ///
-    /// - `E0009`: no place emits it any more.
+    /// - `E0009`, `W0027`: no place emits them any more.
     /// - `E0017`: the message is the shape to write, a different one at each
     ///   of its three places.
     /// - `E0022`: the message holds the reason the policy could not be built.
     /// - `E0023`: the message says what is missing or wrong in the section;
     ///   what to do about a `section-name` that names none depends on whether
     ///   the section exists.
-    /// - `W0004`, `W0009`, `W0010`, `W0016`, `W0027`: the line asks for what
+    /// - `W0004`, `W0009`, `W0010`, `W0016`: the line asks for what
     ///   does not apply on this platform or in this version, and there is
     ///   nothing to change in it.
     /// - `W0007`, `W0008`: each text of the message says where the policy or

@@ -53,8 +53,6 @@ pub(crate) struct ScriptHooks {
 impl ScriptHooks {
     /// Builds a hook host for one config generation, sharing the process-level
     /// runner cell and `scripting` switch (`phase 5 M3 design 10.4`).
-    // Wired into `Runtime::build` in phase 5 M3b task 3.
-    #[allow(dead_code)]
     pub(crate) fn new(
         config: &Config,
         scripts: Arc<OnceLock<Arc<ScriptRuntime>>>,
@@ -89,8 +87,6 @@ impl ScriptHooks {
 
     /// Populates the generation's remote script resource handles once
     /// `register_scripts` completes (`phase 5 M3 design 10.4`).
-    // Wired into `Runtime::build` in phase 5 M3b task 3.
-    #[allow(dead_code)]
     pub(crate) fn set_remote_scripts(&self, remote: HashMap<String, RemoteScript>) {
         let _ = self.remote_scripts.set(remote);
     }
@@ -2194,5 +2190,293 @@ slow = type=http-response, pattern=., script-path=loop.js, timeout=1
         assert!(matches!(ans.answer, ResponseAnswer::NoEffect(ref s) if s == "disabled"));
 
         rig.close();
+    }
+
+    #[tokio::test]
+    async fn runtime_build_wires_first_generation_hooks_before_start_scripts_and_respects_switch() {
+        use crate::engine::Engine;
+        use crate::runtime::{Runtime, RuntimeOptions};
+        use crate::scripting::ScriptOptions;
+        use crate::shared::EngineShared;
+        use crate::stack::StackOptions;
+        use crate::state::Features;
+        use rurge_dns::system::StaticSystemDns;
+        use rurge_dns::testing::MockDns;
+        use rurge_dns::{HostKind, LookupOpts, Source};
+        use rurge_net::socket::NoopSocketHook;
+        use rurge_rules::engine::NoResolve;
+        use rurge_rules::{GeoUrls, OutboundMode, Reason};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockDns::spawn().await;
+        mock.set("dyn.test", &["10.0.0.99"], &[], 60);
+
+        std::fs::write(dir.path().join("rule_v1.js"), "$done({ matched: true });").unwrap();
+        std::fs::write(
+            dir.path().join("dns_v1.js"),
+            "$done({ address: \"10.0.0.11\" });",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("http_v1.js"), "$done({});").unwrap();
+
+        let profile_v1 = format!(
+            "[General]\nipv6 = false\ndns-server = {}\n\
+             [Proxy]\nP1 = direct\n\
+             [Host]\ndyn.test = script:d\n\
+             [Rule]\nSCRIPT,r,P1\nFINAL,DIRECT\n\
+             [Script]\n\
+             r = type=rule, script-path=rule_v1.js\n\
+             d = type=dns, script-path=dns_v1.js\n\
+             h = type=http-request, pattern=^http://a\\.test/, script-path=http_v1.js\n",
+            mock.addr()
+        );
+        let build_rt = |profile: &str, shared: EngineShared| {
+            let path = dir.path().join("profile.conf");
+            std::fs::write(&path, profile).unwrap();
+            let loaded = from_text(profile, &path, &LoadOptions::for_tests());
+            assert!(
+                !loaded.diagnostics.has_errors(),
+                "profile diagnostics: {:?}",
+                loaded
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+            );
+            let stack = StackOptions {
+                data_dir: dir.path().to_path_buf(),
+                no_network: true,
+                geo_urls: GeoUrls::default(),
+                dns_cache_size: 16,
+                system: Arc::new(StaticSystemDns::default()),
+                wait: Duration::ZERO,
+                dns_connector: None,
+                socket_hook: Arc::new(NoopSocketHook),
+                resource_resolve: None,
+                dns_override: Default::default(),
+            };
+            Runtime::build(
+                loaded.config,
+                RuntimeOptions {
+                    stack,
+                    outbound_mode: OutboundMode::Rule,
+                    idle_timeout: Duration::from_secs(60),
+                    shared,
+                    request_log_size: 32,
+                },
+            )
+        };
+
+        // First generation is built BEFORE `Engine::new` and BEFORE `start_scripts`.
+        let rt1 = build_rt(&profile_v1, EngineShared::default())
+            .await
+            .unwrap();
+        assert!(rt1.http_scripts.is_some());
+        let engine = Engine::new(rt1);
+
+        let session = rurge_config::session::SessionInfo::tcp(
+            rurge_config::HostName::Domain("example.test".to_string()),
+            443,
+        );
+
+        // Before `start_scripts`, scripts are not yet started (`disabled`).
+        let pre_rule = engine
+            .runtime()
+            .rules
+            .evaluate(&session, OutboundMode::Rule, &NoResolve)
+            .await;
+        assert_eq!(pre_rule.reason, Reason::Final);
+        let pre_dns = engine
+            .runtime()
+            .stack
+            .resolver
+            .lookup(
+                "dyn.test",
+                LookupOpts {
+                    bypass_cache: true,
+                    want_v6: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pre_dns.addrs(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99))]
+        );
+
+        // Now start the worker pool; first-generation hooks must immediately work
+        // without reloading.
+        engine
+            .start_scripts(ScriptOptions {
+                data_dir: dir.path().to_path_buf(),
+                environment: Environment {
+                    system: "Windows".to_string(),
+                    surge_version: "5.7.0".to_string(),
+                    surge_build: "5007000".to_string(),
+                    language: "en-US".to_string(),
+                    device_model: "x86_64".to_string(),
+                },
+                concurrency: NonZeroUsize::new(2).unwrap(),
+                memory_limit: 16 * 1024 * 1024,
+            })
+            .unwrap();
+
+        let matched = engine
+            .runtime()
+            .rules
+            .evaluate(&session, OutboundMode::Rule, &NoResolve)
+            .await;
+        assert_eq!(matched.reason, Reason::Rule, "notes: {:?}", matched.notes);
+        assert_eq!(matched.matched, Some(0));
+        assert_eq!(
+            matched.policy().map(ToString::to_string).as_deref(),
+            Some("P1")
+        );
+        assert_eq!(matched.notes, vec!["SCRIPT `r`: matched"]);
+
+        let dns1 = engine
+            .runtime()
+            .stack
+            .resolver
+            .lookup(
+                "dyn.test",
+                LookupOpts {
+                    bypass_cache: true,
+                    want_v6: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(dns1.addrs(), vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 11))]);
+        assert_eq!(dns1.source, Source::Host(HostKind::Script));
+
+        // Toggling `set_scripting(false)` immediately disables both rule and DNS hooks.
+        engine.set_scripting(false).await;
+        let disabled_rule = engine
+            .runtime()
+            .rules
+            .evaluate(&session, OutboundMode::Rule, &NoResolve)
+            .await;
+        assert_eq!(disabled_rule.reason, Reason::Final);
+        assert_eq!(
+            disabled_rule.notes,
+            vec!["SCRIPT `r`: ended without effect (disabled), treated as no match"]
+        );
+        let disabled_dns = engine
+            .runtime()
+            .stack
+            .resolver
+            .lookup(
+                "dyn.test",
+                LookupOpts {
+                    bypass_cache: true,
+                    want_v6: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled_dns.addrs(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99))]
+        );
+
+        // `restore_switches` updates the same shared flag and re-enables first-gen hooks.
+        engine.restore_switches(&Features {
+            scripting: Some(true),
+            ..Features::default()
+        });
+        assert!(engine.scripting_on());
+        let restored_rule = engine
+            .runtime()
+            .rules
+            .evaluate(&session, OutboundMode::Rule, &NoResolve)
+            .await;
+        assert_eq!(restored_rule.reason, Reason::Rule);
+        let restored_dns = engine
+            .runtime()
+            .stack
+            .resolver
+            .lookup(
+                "dyn.test",
+                LookupOpts {
+                    bypass_cache: true,
+                    want_v6: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            restored_dns.addrs(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 11))]
+        );
+
+        // Reload (`swap_runtime`) installs a new generation's hooks sharing the live switch.
+        std::fs::write(dir.path().join("rule_v2.js"), "$done({ matched: false });").unwrap();
+        std::fs::write(
+            dir.path().join("dns_v2.js"),
+            "$done({ address: \"10.0.0.22\" });",
+        )
+        .unwrap();
+        let profile_v2 = format!(
+            "[General]\nipv6 = false\ndns-server = {}\n\
+             [Proxy]\nP1 = direct\n\
+             [Host]\ndyn.test = script:d\n\
+             [Rule]\nSCRIPT,r,P1\nFINAL,DIRECT\n\
+             [Script]\n\
+             r = type=rule, script-path=rule_v2.js\n\
+             d = type=dns, script-path=dns_v2.js\n",
+            mock.addr()
+        );
+        let rt2 = build_rt(&profile_v2, engine.shared()).await.unwrap();
+        assert!(rt2.http_scripts.is_none());
+        engine.swap_runtime(rt2);
+
+        let v2_rule = engine
+            .runtime()
+            .rules
+            .evaluate(&session, OutboundMode::Rule, &NoResolve)
+            .await;
+        assert_eq!(v2_rule.reason, Reason::Final);
+        assert_eq!(v2_rule.notes, vec!["SCRIPT `r`: not matched"]);
+
+        let v2_dns = engine
+            .runtime()
+            .stack
+            .resolver
+            .lookup(
+                "dyn.test",
+                LookupOpts {
+                    bypass_cache: true,
+                    want_v6: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            v2_dns.addrs(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 22))]
+        );
+        assert_eq!(v2_dns.source, Source::Host(HostKind::Script));
+
+        engine.set_scripting(false).await;
+        let v2_off = engine
+            .runtime()
+            .stack
+            .resolver
+            .lookup(
+                "dyn.test",
+                LookupOpts {
+                    bypass_cache: true,
+                    want_v6: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            v2_off.addrs(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99))]
+        );
+
+        engine.stop_scripts().await;
     }
 }

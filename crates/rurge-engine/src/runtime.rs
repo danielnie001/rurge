@@ -2,13 +2,15 @@
 
 use crate::outbounds::EngineFactory;
 use crate::prematch::Recorded;
+use crate::script_hooks::ScriptHooks;
 use crate::shared::{EngineShared, OwnResolve};
-use crate::stack::{DnsOverride, Stack, StackOptions, build_stack};
+use crate::stack::{DnsOverride, Stack, StackOptions, build_stack_with_scripts};
 use crate::subscriptions::Subscriptions;
 use rurge_config::{Config, Diagnostics};
 use rurge_http::Rewrite;
 use rurge_http::mitm::{Authority, Mitm};
 use rurge_http::rewrite::UrlData;
+use rurge_http::scripts::{HttpScripting, HttpScripts, OriginTlsConfig};
 use rurge_net::connector::SystemResolve;
 use rurge_net::resource::{
     ResourceHandle, ResourceKind, ResourceManager, ResourceSource, ResourceSpec, resource_key,
@@ -16,6 +18,7 @@ use rurge_net::resource::{
 use rurge_policy::PolicyRegistry;
 use rurge_rules::{OutboundMode, RuleEngine};
 use rurge_tun::TunSettings;
+use rustls::RootCertStore;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -73,6 +76,11 @@ pub struct Runtime {
     pub(crate) rewrite: Option<Arc<Rewrite>>,
     /// The URL scripts of this generation, by the script's name.
     pub(crate) remote_scripts: HashMap<String, RemoteScript>,
+    /// This generation's `http-request` and `http-response` scripts together
+    /// with their host and origin TLS configuration (`phase 5 M3 design 7.1,
+    /// 10.5`). `None` when this generation defines neither kind, or when origin
+    /// TLS setup failed.
+    pub(crate) http_scripts: Option<Arc<HttpScripting>>,
 }
 
 /// A URL script of a generation (phase 5 M2 design 6.2): how
@@ -117,7 +125,13 @@ impl Runtime {
         } else {
             None
         };
-        let mut stack = build_stack(&config, &opts.stack).await?;
+        let hooks = Arc::new(ScriptHooks::new(
+            &config,
+            opts.shared.scripts.clone(),
+            opts.shared.scripting_on.clone(),
+        ));
+        let mut stack =
+            build_stack_with_scripts(&config, &opts.stack, |_| {}, Some(hooks.clone())).await?;
         // the adapter's echo requests to a fake address look the name up with
         // this generation's resolver, and are forwarded as its profile says;
         // its DNS responder asks the same resolver for the names `[Host]`
@@ -138,7 +152,8 @@ impl Runtime {
         // the machine's, and outlives the profile it is read against
         let rules =
             RuleEngine::build_with_registry(&config, stack.registry.clone(), stack.geo.clone())?
-                .with_network(opts.shared.network.clone());
+                .with_network(opts.shared.network.clone())
+                .with_scripts(hooks.clone());
         // The cell, not this generation's resolver: an outbound may outlive
         // the generation it was built in (M2 design 7.2).
         let factory = match &opts.shared.roots {
@@ -186,10 +201,21 @@ impl Runtime {
             .with_network(opts.shared.network.clone()),
         );
         // last: it reads the authority the previous generation left, and the
-        // profile is not needed after it
-        let mitm = build_mitm(&config, &opts.shared).await;
-        let rewrite = build_rewrite(&config, &opts.shared, &stack.resources).await;
+        // profile is not needed after it. Load origin roots lazily at most once
+        // across MITM, rewrites, and HTTP scripts.
+        let mut origin_roots_cache: Option<Option<Arc<RootCertStore>>> = None;
+        let mitm = build_mitm(&config, &opts.shared, &mut origin_roots_cache).await;
+        let rewrite = build_rewrite(
+            &config,
+            &opts.shared,
+            &stack.resources,
+            &mut origin_roots_cache,
+        )
+        .await;
         let remote_scripts = register_scripts(&config, &stack.resources);
+        hooks.set_remote_scripts(remote_scripts.clone());
+        let http_scripts =
+            build_http_scripts(&config, &opts.shared, hooks, &mut origin_roots_cache).await;
         Ok(Runtime {
             config: Arc::new(config),
             stack,
@@ -209,6 +235,7 @@ impl Runtime {
             mitm,
             rewrite,
             remote_scripts,
+            http_scripts,
         })
     }
 
@@ -273,6 +300,29 @@ fn register_scripts(config: &Config, resources: &ResourceManager) -> HashMap<Str
     scripts
 }
 
+/// Lazily loads the origin-side trust roots at most once during a single
+/// `Runtime::build`, shared across MITM, rewrites, and HTTP scripts.
+async fn origin_roots(
+    cached: &mut Option<Option<Arc<RootCertStore>>>,
+    shared: &EngineShared,
+) -> Option<Arc<RootCertStore>> {
+    if let Some(result) = cached {
+        return result.clone();
+    }
+    let loaded = match &shared.roots {
+        Some(roots) => Some(Arc::clone(roots)),
+        None => match tokio::task::spawn_blocking(rurge_net::tls::union_root_store).await {
+            Ok(roots) => Some(roots),
+            Err(e) => {
+                tracing::debug!(error = %e, "the roots of the origin side cannot be read");
+                None
+            }
+        },
+    };
+    *cached = Some(loaded.clone());
+    loaded
+}
+
 /// This generation's MITM (phase 4 M2 design 5.4, the phase 4 / M2a plan's
 /// P16).
 ///
@@ -286,7 +336,11 @@ fn register_scripts(config: &Config, resources: &ResourceManager) -> HashMap<Str
 /// Both the CA and the roots of the origin side are read on a blocking thread:
 /// the PKCS#12 decoding does a PBKDF with an iteration count the file decides,
 /// and the first read of the system's roots touches the system store.
-async fn build_mitm(config: &Config, shared: &EngineShared) -> Option<Arc<Mitm>> {
+async fn build_mitm(
+    config: &Config,
+    shared: &EngineShared,
+    roots_cache: &mut Option<Option<Arc<RootCertStore>>>,
+) -> Option<Arc<Mitm>> {
     let cfg = &config.mitm;
     if cfg.ca_keystore_name.is_none() && cfg.ca_p12.is_none() {
         return None;
@@ -318,18 +372,11 @@ async fn build_mitm(config: &Config, shared: &EngineShared) -> Option<Arc<Mitm>>
             }
         }
     };
-    let roots = match &shared.roots {
-        Some(roots) => Arc::clone(roots),
-        None => match tokio::task::spawn_blocking(rurge_net::tls::union_root_store).await {
-            Ok(roots) => roots,
-            Err(e) => {
-                tracing::debug!(
-                    error = %e,
-                    "the roots of the origin side cannot be read; MITM is off for this generation"
-                );
-                return None;
-            }
-        },
+    let Some(roots) = origin_roots(roots_cache, shared).await else {
+        tracing::debug!(
+            "the roots of the origin side cannot be read; MITM is off for this generation"
+        );
+        return None;
     };
     match Mitm::build(cfg, authority, roots) {
         Ok(mitm) => Some(Arc::new(mitm)),
@@ -359,22 +406,16 @@ async fn build_rewrite(
     config: &Config,
     shared: &EngineShared,
     resources: &ResourceManager,
+    roots_cache: &mut Option<Option<Arc<RootCertStore>>>,
 ) -> Option<Arc<Rewrite>> {
     if config.rewrite.is_empty() {
         return None;
     }
-    let roots = match &shared.roots {
-        Some(roots) => Arc::clone(roots),
-        None => match tokio::task::spawn_blocking(rurge_net::tls::union_root_store).await {
-            Ok(roots) => roots,
-            Err(e) => {
-                tracing::debug!(
-                    error = %e,
-                    "the roots of the origin side cannot be read; rewrites are off for this generation"
-                );
-                return None;
-            }
-        },
+    let Some(roots) = origin_roots(roots_cache, shared).await else {
+        tracing::debug!(
+            "the roots of the origin side cannot be read; rewrites are off for this generation"
+        );
+        return None;
     };
     // The URL is a credential: neither the log line nor a label says more of
     // it than `rurge_config::remote::origin`.
@@ -417,4 +458,41 @@ async fn build_rewrite(
             None
         }
     }
+}
+
+/// This generation's `http-request` and `http-response` scripts with origin TLS
+/// (`phase 5 M3 design 10.5`, M3a deferred item #1).
+///
+/// When this generation defines neither kind, `None` is returned without
+/// touching origin roots. A failure to read origin roots or set up TLS logs a
+/// warning and disables HTTP scripts for this generation rather than failing
+/// engine startup or reload, matching `build_rewrite`.
+async fn build_http_scripts(
+    config: &Config,
+    shared: &EngineShared,
+    hooks: Arc<ScriptHooks>,
+    roots_cache: &mut Option<Option<Arc<RootCertStore>>>,
+) -> Option<Arc<HttpScripting>> {
+    let has_http = config.scripts.iter().any(|s| {
+        matches!(
+            s.kind,
+            rurge_config::ScriptKind::HttpRequest(_) | rurge_config::ScriptKind::HttpResponse(_)
+        )
+    });
+    if !has_http {
+        return None;
+    }
+    let Some(roots) = origin_roots(roots_cache, shared).await else {
+        tracing::warn!("HTTP scripts are off: cannot read origin roots");
+        return None;
+    };
+    let tls = match OriginTlsConfig::build(&config.mitm, roots) {
+        Ok(tls) => tls,
+        Err(e) => {
+            tracing::warn!("HTTP scripts are off: cannot set up TLS: {e}");
+            return None;
+        }
+    };
+    let host: Arc<dyn HttpScripts> = hooks;
+    HttpScripting::with_tls(config.scripts.iter().cloned().map(Arc::new), host, tls).map(Arc::new)
 }

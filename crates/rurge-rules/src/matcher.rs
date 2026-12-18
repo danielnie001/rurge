@@ -517,10 +517,11 @@ impl Matcher {
             }
             Matcher::Script(name) => {
                 if !ctx.scripts_on {
-                    // No host: no script runs, and the rule misses with the
-                    // note it gave before phase 5 M3 (design 5.1 step 1).
+                    // No host (offline CLI commands): no script runs, and the
+                    // rule misses with the offline daemon note (phase 5 M3
+                    // design 10.5).
                     ctx.notes.push(
-                        "SCRIPT rules are not supported in this version; treated as no match"
+                        "SCRIPT rules run only in the rurge daemon; treated as no match"
                             .to_string(),
                     );
                     return Verdict::NoMatch;

@@ -1,9 +1,9 @@
 //! The host a `[Host]` `script:` entry runs its script through (phase 5 M3
-//! design 4.2, 6.2): the resolver hands the script's name and the domain, and
-//! the host answers with addresses, servers to ask, or the standard
-//! resolution. Phase 5 M3a has no host: production injects none, and a
-//! `script:` entry is skipped with W0027 as it was before phase 5 M3 (design
-//! 1.2).
+//! design 4.2, 6.2, 10.5): the resolver hands the script's name and the domain,
+//! and the host answers with addresses, servers to ask, or the standard
+//! resolution. When no host is injected (offline CLI commands), `script:`
+//! entries remain in `HostMap` and fall back to standard resolution with a
+//! debug note rather than matching later `[Host]` entries.
 
 use rurge_net::BoxFuture;
 use std::net::{IpAddr, SocketAddr};
@@ -27,9 +27,9 @@ pub enum DnsAnswer {
     Standard(String),
 }
 
-/// Runs the `dns` script of a name for a domain; the engine's host in phase 5
-/// M3b, a test double before. No time limit of its own: the script's
-/// `timeout` bounds it (design 4.1).
+/// Runs the `dns` script of a name for a domain; implemented by the engine's
+/// script host in production and by test doubles in unit tests. No time limit
+/// of its own: the script's `timeout` bounds it (design 4.1).
 pub trait DnsScripts: Send + Sync {
     fn run<'a>(&'a self, name: &'a str, domain: &'a str) -> BoxFuture<'a, DnsAnswer>;
 }

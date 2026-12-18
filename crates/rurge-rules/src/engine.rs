@@ -2313,8 +2313,9 @@ AND,((RULE-SET,Y),(OR,((DEST-PORT,1),(DEST-PORT,443)))),P\nFINAL,DIRECT\n\
         engine(&with_scripts_profile(rules, names)).with_scripts(fake.clone())
     }
 
-    /// Without a host a `SCRIPT` rule does not match and says so once, as
-    /// before phase 5 M3.
+    /// Without a host (offline CLI commands) a `SCRIPT` rule does not match
+    /// and explains that `SCRIPT` rules run only in the daemon (`phase 5 M3
+    /// design 10.5`).
     #[tokio::test]
     async fn script_rules_without_a_host_do_not_match() {
         let e = engine(&with_scripts_profile(
@@ -2327,7 +2328,7 @@ AND,((RULE-SET,Y),(OR,((DEST-PORT,1),(DEST-PORT,443)))),P\nFINAL,DIRECT\n\
         assert_eq!((d.reason, d.matched), (Reason::Final, Some(1)));
         assert_eq!(
             d.notes,
-            ["SCRIPT rules are not supported in this version; treated as no match"]
+            ["SCRIPT rules run only in the rurge daemon; treated as no match"]
         );
         // the note of a rule is recorded once, as for any other rule
         let d = e

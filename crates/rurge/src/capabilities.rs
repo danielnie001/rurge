@@ -42,8 +42,7 @@ pub fn surge_version_for(core_version: u64) -> Option<SurgeVersion> {
     }
 }
 
-const INACTIVE_RULE_TYPES: [&str; 5] = [
-    "SCRIPT",
+const INACTIVE_RULE_TYPES: [&str; 4] = [
     "DEVICE-NAME",
     "MAC-ADDRESS",
     "CELLULAR-RADIO",
@@ -108,5 +107,10 @@ mod tests {
         );
         assert_eq!(surge_version_for(0), None);
         assert_eq!(surge_version_for(9999), None);
+    }
+
+    #[test]
+    fn script_is_not_in_inactive_rule_types() {
+        assert!(current().rule_types.contains("SCRIPT"));
     }
 }

@@ -158,7 +158,7 @@ impl Engine {
         let runner = Arc::new(Runner::new(
             opts.concurrency,
             executor,
-            Arc::clone(&self.scripting_on),
+            Arc::clone(&self.shared.scripting_on),
         )?);
         let (cron_tx, cron_rx) = tokio::sync::watch::channel(cron_entries(&self.runtime().config));
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

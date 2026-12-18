@@ -158,6 +158,18 @@ impl Upstreams for ConnUpstreams {
                         } else {
                             None
                         };
+                    // Inject this generation's HTTP scripts only when scripting
+                    // is on, the worker pool has started, and the matched
+                    // policy is not a REJECT variant (`phase 5 M3 design 7.1,
+                    // 10.5`).
+                    let scripts = if self.engine.scripting_on()
+                        && self.engine.shared.scripts.get().is_some()
+                        && first.terminal != TerminalKind::Reject
+                    {
+                        rt.http_scripts.clone()
+                    } else {
+                        None
+                    };
                     Routed::Go {
                         route: way,
                         key,
@@ -169,8 +181,7 @@ impl Upstreams for ConnUpstreams {
                         // REJECT keeps it, so that the refusal its dial gives
                         // it (`M3-D27`) is captured too
                         capture: self.engine.capture_for(handle),
-                        // no script host until phase 5 M3b
-                        scripts: None,
+                        scripts,
                     }
                 }
                 Err(refused) => {

@@ -14,6 +14,7 @@ use rurge_proto::external::{ExternalOutbound, LocalPorts, NoProcessGroups, Proce
 use rustls::RootCertStore;
 use std::io;
 use std::net::IpAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -238,6 +239,11 @@ pub struct EngineShared {
     /// Public so external test suites can use `..EngineShared::default()`,
     /// while `ScriptRuntime` itself is opaque with private fields.
     pub scripts: Arc<std::sync::OnceLock<Arc<crate::scripting::ScriptRuntime>>>,
+    /// Whether scripts may run (`phase 5 M2 design 10.1`, `phase 5 M3 design
+    /// 10.5`): on unless `state.json` says otherwise. Shared across the engine,
+    /// the script runner, and every generation's `ScriptHooks` — including the
+    /// first generation built before `Engine::new` and `Engine::start_scripts`.
+    pub scripting_on: Arc<AtomicBool>,
 }
 
 impl EngineShared {
@@ -261,6 +267,7 @@ impl EngineShared {
             script_cookies: Arc::new(rurge_script::cookies::CookieJar::new()),
             http_client_roots: Arc::new(std::sync::OnceLock::new()),
             scripts: Arc::new(std::sync::OnceLock::new()),
+            scripting_on: Arc::new(AtomicBool::new(true)),
         }
     }
 }

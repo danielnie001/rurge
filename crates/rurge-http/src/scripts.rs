@@ -8,11 +8,18 @@
 //! types hold HTTP's own, and the checks a script's answer is put through
 //! before it is applied live here, so that both sides are the same code.
 
-use crate::rewrite::REQUEST;
+use crate::mitm::OriginTls;
+use crate::rewrite::{REQUEST, REWRITE_HANDSHAKE};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use rurge_config::mitm::MitmConfig;
 use rurge_config::script::Script;
 use rurge_net::BoxFuture;
+use rurge_proto::BuildError;
+use rurge_proto::transport::tls::origin_client_config;
+use rustls::RootCertStore;
+use rustls::client::ClientConfig;
+use rustls::pki_types::ServerName;
 use std::fmt;
 use std::sync::Arc;
 
@@ -115,20 +122,62 @@ pub trait HttpScripts: Send + Sync {
     ) -> BoxFuture<'a, Answered<ResponseAnswer>>;
 }
 
+/// Origin-side TLS configurations carried by `HttpScripting` so an
+/// `http-request` script can retarget a plain `http://` request to `https://`
+/// even in a generation with no rewrite sections (`phase 5 M3 design 19`,
+/// M3a deferred item #1).
+pub struct OriginTlsConfig {
+    config: Arc<ClientConfig>,
+    h1: Arc<ClientConfig>,
+}
+
+impl OriginTlsConfig {
+    /// Builds the origin-side TLS configurations using the same ALPN and
+    /// certificate verification rules as `Rewrite::build`.
+    pub fn build(
+        mitm: &MitmConfig,
+        roots: Arc<RootCertStore>,
+    ) -> Result<OriginTlsConfig, BuildError> {
+        let alpn: &[&[u8]] = if mitm.h2 {
+            &[b"h2", b"http/1.1"]
+        } else {
+            &[b"http/1.1"]
+        };
+        let config = origin_client_config(Arc::clone(&roots), mitm.skip_server_cert_verify, alpn)?;
+        let h1 = if mitm.h2 {
+            origin_client_config(roots, mitm.skip_server_cert_verify, &[b"http/1.1"])?
+        } else {
+            Arc::clone(&config)
+        };
+        Ok(OriginTlsConfig { config, h1 })
+    }
+
+    /// The TLS an `http-request` script's `https://` target dials with
+    /// (`REWRITE_HANDSHAKE`, 30 s).
+    pub(crate) fn origin_tls(&self, name: ServerName<'static>) -> OriginTls {
+        OriginTls {
+            config: Arc::clone(&self.config),
+            h1: Arc::clone(&self.h1),
+            name,
+            wait: REWRITE_HANDSHAKE,
+        }
+    }
+}
+
 /// One generation's HTTP scripts and their host, handed to each request in
 /// `Routed::Go` (`phase 5 M3 design 7.1`).
 pub struct HttpScripting {
     pub requests: Vec<Arc<Script>>,
     pub responses: Vec<Arc<Script>>,
     pub host: Arc<dyn HttpScripts>,
+    tls: Option<OriginTlsConfig>,
 }
 
 impl HttpScripting {
-    /// Keeps the `http-request` and `http-response` scripts in their order;
-    /// `None` when there is neither.
-    pub fn new(
+    fn build(
         scripts: impl IntoIterator<Item = Arc<Script>>,
         host: Arc<dyn HttpScripts>,
+        tls: Option<OriginTlsConfig>,
     ) -> Option<HttpScripting> {
         let mut requests = Vec::new();
         let mut responses = Vec::new();
@@ -146,7 +195,34 @@ impl HttpScripting {
             requests,
             responses,
             host,
+            tls,
         })
+    }
+
+    /// Keeps the `http-request` and `http-response` scripts in their order;
+    /// `None` when there is neither. Carries no origin TLS configuration
+    /// (for plain-HTTP unit tests).
+    pub fn new(
+        scripts: impl IntoIterator<Item = Arc<Script>>,
+        host: Arc<dyn HttpScripts>,
+    ) -> Option<HttpScripting> {
+        Self::build(scripts, host, None)
+    }
+
+    /// Keeps the `http-request` and `http-response` scripts in their order
+    /// together with the generation's origin TLS configuration; `None` when
+    /// there is neither.
+    pub fn with_tls(
+        scripts: impl IntoIterator<Item = Arc<Script>>,
+        host: Arc<dyn HttpScripts>,
+        tls: OriginTlsConfig,
+    ) -> Option<HttpScripting> {
+        Self::build(scripts, host, Some(tls))
+    }
+
+    /// Origin TLS for a script-retargeted `https://` URL, when configured.
+    pub(crate) fn origin_tls(&self, name: ServerName<'static>) -> Option<OriginTls> {
+        self.tls.as_ref().map(|tls| tls.origin_tls(name))
     }
 }
 
@@ -355,12 +431,14 @@ pub(crate) fn same_lengths(before: &HeaderMap, after: &HeaderMap) -> bool {
 
 /// The reasons a script's answer is not one rurge can send (`phase 5 M3
 /// design 9.2`, the phase 5 / M3a plan's P5, its table after the plan): the
-/// URL it gave cannot be read, is no URL of HTTP's, or needs TLS this version
-/// has no configuration for.
+/// URL it gave cannot be read or is no URL of HTTP's.
 pub(crate) const W1: &str = "the url cannot be read";
 pub(crate) const W2: &str = "the url is not http or https";
-pub(crate) const X2: &str =
-    "the url needs TLS, which this version cannot set up for a script without a rewrite section";
+/// Fallback reason when an `https://` target has neither connection origin TLS,
+/// rewrite TLS, nor `HttpScripting` origin TLS (production always passes
+/// `OriginTlsConfig` via `HttpScripting::with_tls`).
+pub(crate) const NO_ORIGIN_TLS: &str =
+    "the url needs TLS, and no origin TLS configuration is available";
 /// A `204` or a `304` cannot carry a body.
 pub(crate) const W3: &str = "a 204 or 304 answer cannot have a body";
 /// A header name that is not one.

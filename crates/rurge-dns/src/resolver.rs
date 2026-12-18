@@ -122,8 +122,9 @@ pub struct ResolverDeps {
     pub sets: Arc<SetRegistry>,
     pub system: Arc<dyn SystemDns>,
     pub resources: Arc<ResourceManager>,
-    /// Runs the scripts `[Host]` `script:` entries name; `None` skips those
-    /// entries with W0027 (phase 5 M3 design 6.1).
+    /// Runs the scripts `[Host]` `script:` entries name; `None` (offline CLI
+    /// commands) logs a debug note and falls back to standard resolution
+    /// without consulting later `[Host]` entries (`phase 5 M3 design 10.5`).
     pub scripts: Option<Arc<dyn DnsScripts>>,
 }
 
@@ -514,12 +515,7 @@ impl Resolver {
             &mut diags,
         );
 
-        let hosts = HostMap::build(
-            &cfg.hosts,
-            deps.sets.as_ref(),
-            deps.scripts.is_some(),
-            &mut diags,
-        );
+        let hosts = HostMap::build(&cfg.hosts, deps.sets.as_ref(), &mut diags);
 
         let resolver = Arc::new(Resolver {
             connectors,
@@ -866,10 +862,13 @@ impl Resolver {
                     ));
                 }
                 HostAction::Script(name) => {
-                    let host = self
-                        .scripts
-                        .as_deref()
-                        .expect("a script entry exists only with a host");
+                    let Some(host) = self.scripts.as_deref() else {
+                        tracing::debug!(
+                            "[Host] `{}`: scripts run only in the rurge daemon; resolved without the script",
+                            hit.raw
+                        );
+                        break;
+                    };
                     // The answer of this script for this name, if it is still
                     // fresh. Another source, an out-of-date entry and none are
                     // all answered by running the script: there is no server
@@ -1186,9 +1185,9 @@ impl Resolver {
     /// One in-flight query per (name, family); later callers wait for the
     /// first. The result comes with whose query it is: a waiter has the first
     /// caller's answer, and the timeout that may be in it is that caller's to
-    /// count. A waiter that takes over because the first caller vanished
-    /// sends a query of its own and is its owner, as is a caller that goes
-    /// round the cache.
+    /// count. Waiters whose leader vanished compete atomically to take over,
+    /// and a caller with `bypass_cache` skips the in-flight table altogether
+    /// (neither waiting on nor evicting an existing query).
     async fn query_coalesced(
         &self,
         upstreams: &[UpstreamRef],
@@ -1196,6 +1195,13 @@ impl Resolver {
         want_v6: bool,
         opts: &LookupOpts,
     ) -> (Result<Answers, DnsError>, Query) {
+        if opts.bypass_cache {
+            let result: Result<Answers, DnsError> =
+                resolve_name(upstreams, name, want_v6, &self.cfg.fanout)
+                    .await
+                    .map_err(DnsError::from);
+            return (result, Query::Own);
+        }
         let key = format!(
             "{name}#{}#{}",
             want_v6,
@@ -1205,47 +1211,54 @@ impl Resolver {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let mut rx = {
-            let map = self.inflight.lock().expect("inflight");
-            map.get(&key).map(|tx| tx.subscribe())
-        };
-        if let Some(rx) = rx.as_mut()
-            && !opts.bypass_cache
-        {
-            loop {
-                let value = rx.borrow().clone();
-                if let Some(v) = value {
-                    return (v, Query::Another);
+        loop {
+            let mut rx = {
+                let mut map = self.inflight.lock().expect("inflight");
+                match map.entry(key.clone()) {
+                    std::collections::hash_map::Entry::Occupied(e) => Some(e.get().subscribe()),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let (tx, _keep) = watch::channel(None);
+                        e.insert(tx);
+                        None
+                    }
                 }
-                if rx.changed().await.is_err() {
-                    break; // the first caller vanished: query ourselves
+            };
+            if let Some(rx) = rx.as_mut() {
+                loop {
+                    let value = rx.borrow().clone();
+                    if let Some(v) = value {
+                        return (v, Query::Another);
+                    }
+                    if rx.changed().await.is_err() {
+                        if let Some(v) = rx.borrow().clone() {
+                            return (v, Query::Another);
+                        }
+                        break; // the first caller vanished: compete atomically to take over
+                    }
                 }
+                continue;
             }
+            let mut inflight = Inflight {
+                map: &self.inflight,
+                key,
+                published: false,
+            };
+            let result: Result<Answers, DnsError> =
+                resolve_name(upstreams, name, want_v6, &self.cfg.fanout)
+                    .await
+                    .map_err(DnsError::from);
+            inflight.publish(&result);
+            return (result, Query::Own);
         }
-        let (tx, _keep) = watch::channel(None);
-        self.inflight
-            .lock()
-            .expect("inflight")
-            .insert(key.clone(), tx);
-        let mut inflight = Inflight {
-            map: &self.inflight,
-            key,
-            published: false,
-        };
-        let result: Result<Answers, DnsError> =
-            resolve_name(upstreams, name, want_v6, &self.cfg.fanout)
-                .await
-                .map_err(DnsError::from);
-        inflight.publish(&result);
-        (result, Query::Own)
     }
 
     /// Runs the script of a `[Host]` `script:` entry for `domain`, or waits
     /// for the run another lookup of the same pair already has in flight. The
     /// second part of the result says whether this lookup ran it: only that
     /// one leaves the event of the run. A lookup that goes round the cache
-    /// does not wait for another's run, and one whose first caller vanished
-    /// runs it itself (design 6.4).
+    /// bypasses the in-flight table altogether (neither waiting on nor
+    /// evicting an existing run), and waiters whose leader vanished compete
+    /// atomically to take over (design 6.4, M3a deferred item #3).
     async fn run_script(
         &self,
         host: &dyn DnsScripts,
@@ -1253,37 +1266,47 @@ impl Resolver {
         domain: &str,
         opts: &LookupOpts,
     ) -> (DnsAnswer, bool) {
-        let key = (name.clone(), domain.to_string());
-        let mut rx = {
-            let map = self.script_inflight.lock().expect("script inflight");
-            map.get(&key).map(|tx| tx.subscribe())
-        };
-        if let Some(rx) = rx.as_mut()
-            && !opts.bypass_cache
-        {
-            loop {
-                let value = rx.borrow().clone();
-                if let Some(v) = value {
-                    return (v, false);
-                }
-                if rx.changed().await.is_err() {
-                    break; // the first caller vanished: run it ourselves
-                }
-            }
+        if opts.bypass_cache {
+            let answer = host.run(name, domain).await;
+            return (answer, true);
         }
-        let (tx, _keep) = watch::channel(None);
-        self.script_inflight
-            .lock()
-            .expect("script inflight")
-            .insert(key.clone(), tx);
-        let mut flight = ScriptFlight {
-            map: &self.script_inflight,
-            key,
-            published: false,
-        };
-        let answer = host.run(name, domain).await;
-        flight.publish(&answer);
-        (answer, true)
+        let key = (name.clone(), domain.to_string());
+        loop {
+            let mut rx = {
+                let mut map = self.script_inflight.lock().expect("script inflight");
+                match map.entry(key.clone()) {
+                    std::collections::hash_map::Entry::Occupied(e) => Some(e.get().subscribe()),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let (tx, _keep) = watch::channel(None);
+                        e.insert(tx);
+                        None
+                    }
+                }
+            };
+            if let Some(rx) = rx.as_mut() {
+                loop {
+                    let value = rx.borrow().clone();
+                    if let Some(v) = value {
+                        return (v, false);
+                    }
+                    if rx.changed().await.is_err() {
+                        if let Some(v) = rx.borrow().clone() {
+                            return (v, false);
+                        }
+                        break; // the first caller vanished: compete atomically to take over
+                    }
+                }
+                continue;
+            }
+            let mut flight = ScriptFlight {
+                map: &self.script_inflight,
+                key,
+                published: false,
+            };
+            let answer = host.run(name, domain).await;
+            flight.publish(&answer);
+            return (answer, true);
+        }
     }
 
     /// The system's DNS servers when any is known, the system resolver
@@ -5284,5 +5307,171 @@ https://dns.example/dns-query"
                 );
             }
         }
+    }
+
+    /// Offline lookup (`scripts: None`) keeps `[Host] script:` in the map, does
+    /// not emit `W0027`, does not fall through to later `[Host]` entries, logs
+    /// the offline DEBUG hint for `--trace`, and falls back to standard
+    /// resolution (`phase 5 M3 design 10.5, 10.6`).
+    #[tokio::test]
+    async fn script_entry_without_host_falls_back_to_standard_and_logs_offline_note() {
+        let events = Events::default();
+        let _logging = events.capture();
+        let mock = MockDns::spawn().await;
+        mock.set("a.test", &["10.0.0.9"], &[], 60);
+        let e = env(&scripted_profile(
+            &format!("dns-server = {}", mock.addr()),
+            "a.test = script:s\n*.test = 10.0.0.1\n",
+        ));
+        // No script host injected (`e.scripts == None`).
+        let (r, diags) = resolver_once(&e, StaticSystemDns::default());
+        assert!(
+            !diags.iter().any(|d| d.code == codes::W_HOST_SCRIPT_SKIPPED),
+            "no W0027 emitted: {:?}",
+            diags.iter().map(|d| d.code).collect::<Vec<_>>()
+        );
+        let got = r.lookup("a.test", LookupOpts::default()).await.unwrap();
+        assert_eq!(
+            got.addrs(),
+            vec![ip("10.0.0.9")],
+            "falls back to standard resolution rather than the later `*.test` entry"
+        );
+        assert!(
+            matches!(got.source, Source::Upstream(_)),
+            "got {:?}",
+            got.source
+        );
+        let expected =
+            "[Host] `a.test`: scripts run only in the rurge daemon; resolved without the script";
+        let resolver_events = events.of("rurge_dns::resolver");
+        assert!(
+            resolver_events
+                .iter()
+                .any(|fields| fields.get("message").map(String::as_str) == Some(expected)),
+            "expected offline DEBUG hint `{expected}` in {resolver_events:?}"
+        );
+    }
+
+    /// Single-lock `HashMap::entry` coalescing ensures simultaneous lookups
+    /// run the script once, and a `bypass_cache` lookup neither waits on nor
+    /// evicts the existing in-flight sender (M3a deferred item #3).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn script_coalescing_single_lock_and_bypass_cache_does_not_evict_inflight() {
+        let (e, fake) = scripted("", "a.test = script:s\nb.test = script:s\n");
+        fake.hold();
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: None,
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+
+        // Part 1: `bypass_cache` runs independently without evicting the
+        // in-flight sender that normal callers are waiting on.
+        let one = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("normal lookup #1 starts");
+        let two = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        // Wait for normal lookup #2 to subscribe to #1's in-flight entry;
+        // 150 ms is ample on any machine.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(fake.calls().len(), 1, "two normal lookups share one run");
+
+        let bypass = tokio::spawn({
+            let r = r.clone();
+            async move {
+                r.lookup(
+                    "a.test",
+                    LookupOpts {
+                        bypass_cache: true,
+                        want_v6: None,
+                    },
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("bypass_cache lookup starts independently");
+        // Another normal lookup arriving while `bypass_cache` is in flight
+        // must also join #1's entry rather than launching a third run.
+        let three = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        // Wait for #3 to subscribe and confirm #2 was not evicted by `bypass`.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            fake.calls().len(),
+            2,
+            "bypass_cache must not evict the in-flight sender or wake waiters into a 3rd run"
+        );
+        fake.release();
+        for handle in [one, two, three, bypass] {
+            let got = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("lookup finishes")
+                .expect("no panic")
+                .expect("resolved");
+            assert_eq!(got.addrs(), vec![ip("10.0.0.1")]);
+        }
+        assert_eq!(
+            fake.calls().len(),
+            2,
+            "exactly 1 coalesced normal run + 1 bypass_cache run"
+        );
+
+        // Part 2: 8 simultaneous normal lookups arriving together across worker
+        // threads atomically coalesce into a single script run.
+        fake.hold();
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let r = r.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                r.lookup("b.test", LookupOpts::default()).await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("leader starts for b.test");
+        // Wait for all 7 peer tasks to reach the in-flight table; 150 ms is
+        // plenty for local scheduling.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let b_calls = fake
+            .calls()
+            .into_iter()
+            .filter(|(_, d)| d == "b.test")
+            .count();
+        assert_eq!(
+            b_calls, 1,
+            "8 simultaneous lookups must coalesce under a single lock"
+        );
+        fake.release();
+        for handle in handles {
+            let got = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("b.test lookup finishes")
+                .expect("no panic")
+                .expect("b.test resolved");
+            assert_eq!(got.addrs(), vec![ip("10.0.0.1")]);
+        }
+        let b_calls = fake
+            .calls()
+            .into_iter()
+            .filter(|(_, d)| d == "b.test")
+            .count();
+        assert_eq!(b_calls, 1, "still exactly one run for b.test");
     }
 }

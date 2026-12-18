@@ -1088,23 +1088,35 @@ impl<U: Upstreams> Requests<U> {
                                         REQUEST_SCRIPT_FAILED,
                                     );
                                 }
-                                // a `https` target needs the TLS of a
-                                // generation: without a rewrite section there
-                                // is none (`the phase 5 / M3a plan's execution
-                                // record, its first deferred item`)
-                                if new.tls()
-                                    && rewrite.is_none()
-                                    && self.shared.conn.origin.is_none()
-                                {
-                                    return self.script_failed(
-                                        &guard,
-                                        pages,
-                                        &label,
-                                        scripts::X2,
-                                        REQUEST_SCRIPT_FAILED,
-                                    );
-                                }
-                                Some(new)
+                                let new_origin = match new.server_name() {
+                                    Some(name) => {
+                                        let name = name.clone();
+                                        match &self.shared.conn.origin {
+                                            Some(tls) => Some(OriginTls {
+                                                name,
+                                                ..tls.clone()
+                                            }),
+                                            None => match rewrite
+                                                .as_deref()
+                                                .map(|r| r.origin_tls(name.clone()))
+                                                .or_else(|| scripting.origin_tls(name))
+                                            {
+                                                Some(tls) => Some(tls),
+                                                None => {
+                                                    return self.script_failed(
+                                                        &guard,
+                                                        pages,
+                                                        &label,
+                                                        scripts::NO_ORIGIN_TLS,
+                                                        REQUEST_SCRIPT_FAILED,
+                                                    );
+                                                }
+                                            },
+                                        }
+                                    }
+                                    None => None,
+                                };
+                                Some((new, new_origin))
                             }
                         },
                     };
@@ -1187,7 +1199,7 @@ impl<U: Upstreams> Requests<U> {
                         }
                     };
                     let mut named: Vec<&str> = Vec::new();
-                    if let Some(new) = new_target {
+                    if let Some((new, new_origin)) = new_target {
                         // the path and query move; `Host` stays where it is
                         // (`phase 5 M3 design 7.5`)
                         retarget_path(&mut req, &new);
@@ -1201,24 +1213,7 @@ impl<U: Upstreams> Requests<U> {
                                 .retarget(route, key, new.target(), false);
                         retargeted = true;
                         url = Some(new.url().to_string());
-                        origin = match new.server_name() {
-                            Some(name) => {
-                                let name = name.clone();
-                                match &self.shared.conn.origin {
-                                    Some(tls) => Some(OriginTls {
-                                        name,
-                                        ..tls.clone()
-                                    }),
-                                    None => Some(
-                                        rewrite
-                                            .as_deref()
-                                            .expect("a TLS target needs a generation")
-                                            .origin_tls(name),
-                                    ),
-                                }
-                            }
-                            None => None,
-                        };
+                        origin = new_origin;
                         named.push("url");
                     }
                     if let Some(mut map) = new_fields {
@@ -5500,6 +5495,34 @@ mod tests {
         let host: Arc<dyn HttpScripts> = fake.clone();
         Arc::new(
             HttpScripting::new(loaded.config.scripts.into_iter().map(Arc::new), host)
+                .expect("a generation with scripts"),
+        )
+    }
+
+    /// Like `scripting`, attaching an origin TLS configuration built with
+    /// `roots` so `http-request` scripts can retarget plain HTTP to HTTPS
+    /// without any rewrite section.
+    fn scripting_with_tls(
+        profile: &str,
+        fake: &Arc<FakeHttp>,
+        roots: Arc<RootCertStore>,
+    ) -> Arc<HttpScripting> {
+        let text = format!("{profile}\n[Rule]\nFINAL,DIRECT\n");
+        let loaded = rurge_config::config::from_text(
+            &text,
+            std::path::Path::new("t.conf"),
+            &rurge_config::config::LoadOptions::for_tests(),
+        );
+        assert!(
+            !loaded.diagnostics.has_errors(),
+            "the profile read cleanly: {:#?}",
+            loaded.diagnostics
+        );
+        let tls = crate::scripts::OriginTlsConfig::build(&loaded.config.mitm, roots)
+            .expect("origin TLS config");
+        let host: Arc<dyn HttpScripts> = fake.clone();
+        Arc::new(
+            HttpScripting::with_tls(loaded.config.scripts.into_iter().map(Arc::new), host, tls)
                 .expect("a generation with scripts"),
         )
     }
@@ -14006,18 +14029,62 @@ mod tests {
         assert!(!retargets[0].1);
     }
 
-    /// A `url` that is no URL of HTTP's, or one this version cannot put TLS
-    /// under, fails closed (`phase 5 M3 design 9.2`).
+    /// An `http-request` script can retarget a plain `http://` request to
+    /// `https://` even when the profile has no rewrite sections at all, using
+    /// the `OriginTlsConfig` carried on `HttpScripting` (M3a deferred item #1).
+    #[tokio::test]
+    async fn request_script_retargets_to_https_without_any_rewrite_section() {
+        let fixture = TlsFixture::new(&["localhost"]);
+        let origin = TestServer::spawn_tls_with(fixture.acceptor(false)).await;
+        origin.set("/secure", "from-https-without-rewrite");
+        let port = addr_of(&origin).port();
+        let fake = FakeHttp::new();
+        let url = format!("https://localhost:{port}/secure");
+        fake.answer(move |_| Answered {
+            answer: RequestAnswer::Change {
+                url: Some(url.clone()),
+                headers: None,
+                body: None,
+            },
+            log: Vec::new(),
+            dropped: 0,
+        });
+        let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
+        // Deliberately no `rig.fake.rewrite(...)`: only `HttpScripting::with_tls`.
+        rig.fake
+            .scripts(scripting_with_tls(REQUEST_SCRIPT, &fake, fixture.roots()));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        let page = String::from_utf8_lossy(&body);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}: {page}");
+        assert_eq!(
+            body, b"from-https-without-rewrite",
+            "the request reached the TLS origin without a rewrite section"
+        );
+        let retargets = rig.fake.retargets();
+        assert_eq!(retargets.len(), 1, "one target");
+        assert_eq!(retargets[0].0.host.to_string(), "localhost");
+        assert_eq!(retargets[0].0.port, port);
+        assert!(!retargets[0].1);
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            ["http-request script `s` changed the url"],
+            "{:?}",
+            handle.notes()
+        );
+    }
+
+    /// A `url` that is no URL of HTTP's fails closed (`phase 5 M3 design 9.2`).
     #[tokio::test]
     async fn request_script_urls_that_are_not_http_fail_closed() {
         let cases: Vec<(&str, &str)> = vec![
             ("ws://c.test/", "the url is not http or https"),
             ("not a url", "the url cannot be read"),
             ("http:///x", "the url cannot be read"),
-            (
-                "https://c.test/y",
-                "the url needs TLS, which this version cannot set up for a script without a rewrite section",
-            ),
         ];
         for (url, why) in cases {
             let origin = TestServer::spawn().await;
