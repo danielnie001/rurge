@@ -861,3 +861,7 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 - **`br` 与 `zstd` 解压**：`http-response` 仅自动解压 `gzip` / `x-gzip` / `deflate`，`br` 与 `zstd` 仍属阶段 4 / M3c（等阶段 4 总设计 Q4），遇到时跳过脚本并记 `A2`。
 - **M3b 提交尚未经 CI 验证**：M3b 提交仅在本地分支 `phase5-m3b`，尚未推送至远端，CI 尚未运行过 M3b（全部测试数均来自一台 Windows 11 x86-64 开发机上的一次运行）。
 - **手工验收一项也没有做**：`docs/acceptance/phase5-manual.md` 新增 `M3/1` ～ `M3/6` 后共 24 项（M1 12 + M2 6 + M3 6），尚未在任何真机平台执行。
+
+## 第 24 次 CI 运行（2026-12-18）
+
+本节订正上面「没有覆盖的」中关于「M3b 提交尚未经 CI 验证」的一条：`phase5-m3b` 已快进合并回 `main` 并推送至 `02e04e7`，第 24 次 CI 运行（50237187967，2026-12-18，总耗时 18 分 19 秒）中 `bench`（1 分 47 秒）、`check (macos-latest)`（14 分 51 秒）与 `check (windows-latest)`（18 分 15 秒）均 0 错误全绿，`check (ubuntu-latest)`（14 分 11 秒）通过了 M3b 全部代码与端到端用例，仅失败 1 条阶段 2 旧用例（`-p rurge-engine --test udp :: an_association_has_at_most_1024_flows`，Linux 回环 1,025 个 UDP 包突发冲溢默认 `SO_RCVBUF` 丢包，已修在本地 `f177ad5`）。M3b 单次三平台全绿 CI 证据及 `f177ad5` 在 Linux CI 上的确认需待下一次推送；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 24 次 CI 运行」。

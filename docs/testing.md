@@ -685,3 +685,9 @@ M1a 起另有一节（M1a 计划 `docs/superpowers/plans/2026-11-12-phase5-m1a-m
 2. 一个例子是 `tests/modules/<例子>/` 下的四种文件：`profile.conf`（例子的 Profile，自己没有错误）、本地模块（放在例子目录里的 `*.sgmodule`）、`installed/` 下的已安装模块、`settings.json`（测试自己的格式，不是数据目录里的 `modules.json`：`{"enabled": [名字…], "arguments": {"名字": {"参数": "值"}}}`）。模块的名字是它的 `#!name`，没有时是去掉 `.sgmodule` 的文件名。
 3. 新例子或改过的例子，快照用 `INSTA_UPDATE=always cargo test -j 4 --workspace --test modules` 写出，逐份读过再提交；不用 `INSTA_FORCE_PASS`，不留 `.snap.new`。
 4. 工作树里的样本在 Windows 上是 CRLF（`core.autocrlf`），在 CI 的 Linux 与 macOS 上是 LF：读模块与 Profile 的代码与行尾无关，快照两边相同。
+
+### 第 24 次 CI 运行起：单线程运行时里批量发回环 UDP 数据报要节制
+
+CI 运行 50237187967（第 24 次，`02e04e7`，2026-12-18）起另有一条：
+
+**在单线程 `#[tokio::test]` 里向本机回环 UDP 套接字连续发送数百上千个数据报的用例，分小批发送并在批间让出调度与等待接收端消化，不要紧循环一次性突击发完**（修在 `f177ad5`）：Linux 上即使 1 字节负载的回环 UDP 数据报，每个 `sk_buff` 也会占用数百字节内核元空间（`truesize`）；单线程 `current_thread` 运行时下，回环 `UdpSocket::send_to` 几乎总是立即就绪、只在 Tokio 协作配额耗尽时才让出，在 CI 并发负载下紧循环连发上千包极易冲溢 Linux 默认约 208 KiB 的 `SO_RCVBUF` 并静默丢包。第 24 次运行的 `ubuntu-latest` 上，`crates/rurge-engine/tests/udp.rs` 的 `an_association_has_at_most_1024_flows` 连发 1,025 个关闭端口数据报（仅留 1 个包余量），丢掉 `>= 2` 个包后活跃流数停在 `<= 1023` 导致 `timed out waiting for 1024 flows`（同文件 `what_waits_for_an_outbound_is_bounded_in_bytes` 原本已对 60 KB 数据报在每包之间节制，此处因负载短小未做）。该用例现改为每批至多 32 个互异关闭端口、`yield_now` 并等待引擎消化（总上限 10 秒），达 1024 条活跃流后再发额外关闭端口与 `echo` 端口并断言静默 300 毫秒且活跃数仍严格为 1024。`f177ad5` 在本地 Windows 连续循环 20/20 通过，Linux CI 实效待下次推送确认。
