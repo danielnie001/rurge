@@ -274,7 +274,6 @@ impl ScriptHost for EngineScriptHost {
 /// (`phase 5 M4 design 7.4`). A `SCRIPT` rule or a `[Host] script:` lookup
 /// that would start another script reads this first and keeps out of the way,
 /// so a script that asks the engine for a route cannot wait on itself.
-#[allow(dead_code)]
 pub(crate) fn in_script_http() -> bool {
     IN_SCRIPT_HTTP.try_with(|inside| *inside).unwrap_or(false)
 }

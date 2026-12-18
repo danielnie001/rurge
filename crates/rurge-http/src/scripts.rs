@@ -94,6 +94,9 @@ pub enum ResponseAnswer {
 pub struct Answered<A> {
     pub answer: A,
     pub log: Vec<String>,
+    /// How many lines were already dropped before reaching `log` (for example
+    /// by `rurge-script`'s bounded `Lines` buffer).
+    pub dropped: usize,
 }
 
 /// Runs the HTTP scripts; the engine's host in phase 5 M3b, a test double
@@ -274,12 +277,13 @@ impl fmt::Debug for ResponseAnswer {
 }
 
 /// The answer, and how many lines of `console` output came with it: what a
-/// script printed may be a credential, and only the count is safe to show.
+/// script printed may be a credential, and only the counts are safe to show.
 impl<A: fmt::Debug> fmt::Debug for Answered<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Answered")
             .field("answer", &self.answer)
             .field("log", &self.log.len())
+            .field("dropped", &self.dropped)
             .finish()
     }
 }
@@ -452,8 +456,10 @@ mod tests {
                 body: None,
             },
             log: vec![MARKER.to_string()],
+            dropped: 4,
         };
         let shown = format!("{answered:?}");
         assert!(!shown.contains(MARKER), "{shown}");
+        assert!(shown.contains("dropped: 4"), "{shown}");
     }
 }

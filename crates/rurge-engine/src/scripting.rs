@@ -1,6 +1,7 @@
 //! The `[Script]` lines of the generation in use and the process-level script
 //! runner and cron driver (phase 5 M2 design 10.2, 11.5).
 
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,8 +9,9 @@ use std::time::Duration;
 
 use crate::engine::Engine;
 use crate::external_resources::laid_modules;
-use crate::runtime::Runtime;
+use crate::runtime::{RemoteScript, Runtime};
 use rurge_config::cron::CronSpec;
+use rurge_config::script::{Missing, ScriptText};
 use rurge_config::{EventName, Script, ScriptKind, ScriptSource};
 use rurge_net::resource::ResourceState;
 use rurge_script::engine::{Environment, Input, QuickJs, Report, ScriptJob};
@@ -36,6 +38,22 @@ pub struct ScriptRuntime {
             tokio::task::JoinHandle<()>,
         )>,
     >,
+}
+
+impl ScriptRuntime {
+    pub(crate) fn runner(&self) -> &Arc<Runner<ScriptJob>> {
+        &self.runner
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(runner: Arc<Runner<ScriptJob>>) -> Arc<ScriptRuntime> {
+        let (cron_tx, _cron_rx) = tokio::sync::watch::channel(Vec::new());
+        Arc::new(ScriptRuntime {
+            runner,
+            cron_tx,
+            cron_stop: Mutex::new(None),
+        })
+    }
 }
 
 /// A `[Script]` line that was kept, as `GET /v1/scripting` gives it.
@@ -279,16 +297,18 @@ fn cron_entries(config: &rurge_config::Config) -> Vec<(Arc<str>, CronSpec)> {
         .collect()
 }
 
-fn resolve_job_text(runtime: &Runtime, script: &Script) -> Option<Arc<str>> {
+pub(crate) fn resolve_script_text_from(
+    script_texts: &BTreeMap<PathBuf, Result<ScriptText, Missing>>,
+    remote_scripts: Option<&HashMap<String, RemoteScript>>,
+    script: &Script,
+) -> Option<Arc<str>> {
     match &script.source {
-        ScriptSource::Local { path, .. } => runtime
-            .config
-            .script_texts
+        ScriptSource::Local { path, .. } => script_texts
             .get(path)
             .and_then(|res| res.as_ref().ok())
             .map(|text| Arc::clone(text.as_arc())),
         ScriptSource::Remote { .. } => {
-            let remote = runtime.remote_scripts.get(&script.name)?;
+            let remote = remote_scripts?.get(&script.name)?;
             let state = remote.handle.current();
             let bytes = match &state {
                 ResourceState::Available { data, .. } => data,
@@ -303,6 +323,14 @@ fn resolve_job_text(runtime: &Runtime, script: &Script) -> Option<Arc<str>> {
                 .map(|text| Arc::clone(text.as_arc()))
         }
     }
+}
+
+fn resolve_job_text(runtime: &Runtime, script: &Script) -> Option<Arc<str>> {
+    resolve_script_text_from(
+        &runtime.config.script_texts,
+        Some(&runtime.remote_scripts),
+        script,
+    )
 }
 
 #[cfg(test)]

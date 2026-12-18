@@ -1040,7 +1040,7 @@ impl<U: Upstreams> Requests<U> {
             };
             // what a `debug` script printed comes before what it said
             // (`phase 5 M3 design 9.5`)
-            note_log(&handle, &label, answered.log);
+            note_log(&handle, &label, answered.log, answered.dropped);
             match answered.answer {
                 RequestAnswer::NoEffect(why) => {
                     handle.add_note(format!("{label} ended without effect ({why})"));
@@ -2094,7 +2094,7 @@ impl<U: Upstreams> Requests<U> {
             };
             // what a `debug` script printed comes before what it said
             // (`phase 5 M3 design 9.5`)
-            note_log(&handle, &label, answered.log);
+            note_log(&handle, &label, answered.log, answered.dropped);
             match answered.answer {
                 ResponseAnswer::NoEffect(why) => {
                     handle.add_note(format!("{label} ended without effect ({why})"));
@@ -3324,17 +3324,21 @@ fn label(kind: &str, name: &str) -> String {
 
 /// Hands the `console` lines of one run to the record (`phase 5 M3 design
 /// 9.5`): at most `scripts::LOG_LINES` of them, each cut at
-/// `scripts::LOG_LINE_MAX` bytes, and one more line counting the rest — a run
-/// cannot write a record full.
-fn note_log(handle: &Arc<SessionHandle>, label: &str, log: Vec<String>) {
+/// `scripts::LOG_LINE_MAX` bytes, and one more line counting both lines
+/// already dropped upstream and any remainder here — a run cannot write a
+/// record full.
+fn note_log(handle: &Arc<SessionHandle>, label: &str, log: Vec<String>, dropped: usize) {
     let mut lines = log.into_iter();
     for _ in 0..scripts::LOG_LINES {
         let Some(line) = lines.next() else {
+            if dropped > 0 {
+                handle.add_note(format!("{label}: … {dropped} more lines"));
+            }
             return;
         };
         handle.add_note(format!("{label}: {}", cut(line)));
     }
-    let more = lines.count();
+    let more = dropped.saturating_add(lines.count());
     if more > 0 {
         handle.add_note(format!("{label}: … {more} more lines"));
     }
@@ -3342,9 +3346,14 @@ fn note_log(handle: &Arc<SessionHandle>, label: &str, log: Vec<String>) {
 
 /// `line` cut at `scripts::LOG_LINE_MAX` bytes on a character's boundary, with
 /// `scripts::CUT` after it (`phase 5 M3 design 9.5`): a line of a script's is
-/// no place to split a character in.
+/// no place to split a character in, and a line already truncated upstream
+/// (`<= LOG_LINE_MAX + CUT.len()` ending with `CUT`) is kept intact rather
+/// than sliced through its `" [truncated]"` marker.
 fn cut(line: String) -> String {
     if line.len() <= scripts::LOG_LINE_MAX {
+        return line;
+    }
+    if line.len() <= scripts::LOG_LINE_MAX + scripts::CUT.len() && line.ends_with(scripts::CUT) {
         return line;
     }
     let mut end = scripts::LOG_LINE_MAX;
@@ -5337,6 +5346,7 @@ mod tests {
                         body: None,
                     },
                     log: Vec::new(),
+                    dropped: 0,
                 })),
                 response_calls: Mutex::new(Vec::new()),
                 response_answer: Mutex::new(Box::new(|_| Answered {
@@ -5346,6 +5356,7 @@ mod tests {
                         body: None,
                     },
                     log: Vec::new(),
+                    dropped: 0,
                 })),
                 held: AtomicBool::new(false),
                 dropped: AtomicUsize::new(0),
@@ -13347,6 +13358,7 @@ mod tests {
                     body: Some(Bytes::from_static(b"zzz")),
                 },
                 log: Vec::new(),
+                dropped: 0,
             }
         });
         let requires_body = "[Script]\ns = type=http-request, pattern=^http://a\\.test/, \
@@ -13572,6 +13584,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"other")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(text_mode, &fake));
@@ -13657,6 +13670,7 @@ mod tests {
         fake.answer(|_| Answered {
             answer: RequestAnswer::NoEffect("the script timed out".to_string()),
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -13689,6 +13703,7 @@ mod tests {
         fake.answer(|_| Answered {
             answer: RequestAnswer::Abort,
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -13732,6 +13747,7 @@ mod tests {
         fake.answer(move |_| Answered {
             answer: RequestAnswer::Respond(answer.clone()),
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, guarded.addr).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -13769,6 +13785,7 @@ mod tests {
         fake.answer(move |_| Answered {
             answer: RequestAnswer::Respond(answer.clone()),
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, guarded.addr).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -13790,6 +13807,7 @@ mod tests {
                 body: None,
             }),
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, guarded.addr).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -13857,6 +13875,7 @@ mod tests {
             fake.answer(move |_| Answered {
                 answer: RequestAnswer::Respond(answer.clone()),
                 log: Vec::new(),
+                dropped: 0,
             });
             let mut rig = connected(Entry::Sniffed, guarded.addr).await;
             rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -13904,6 +13923,7 @@ mod tests {
                 body: None,
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -13966,6 +13986,7 @@ mod tests {
                 body: None,
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
         rig.fake.rewrite(rules);
@@ -14009,6 +14030,7 @@ mod tests {
                     body: None,
                 },
                 log: Vec::new(),
+                dropped: 0,
             });
             let mut rig = connected(Entry::Sniffed, addr_of(&origin)).await;
             rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -14055,6 +14077,7 @@ mod tests {
                 body: None,
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -14098,6 +14121,7 @@ mod tests {
                 body: None,
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -14142,6 +14166,7 @@ mod tests {
                     body: None,
                 },
                 log: Vec::new(),
+                dropped: 0,
             }
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
@@ -14203,6 +14228,7 @@ mod tests {
                     body: None,
                 },
                 log: Vec::new(),
+                dropped: 0,
             });
             let mut rig = connected(Entry::Sniffed, guarded.addr).await;
             rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -14243,6 +14269,7 @@ mod tests {
                     body: None,
                 },
                 log: Vec::new(),
+                dropped: 0,
             });
             let mut rig = connected(Entry::Sniffed, guarded.addr).await;
             rig.fake.go_pages(Pages {
@@ -14288,6 +14315,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"zzzz")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(requires_body, &fake));
@@ -14323,6 +14351,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"zzzz")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(requires_body, &fake));
@@ -14344,6 +14373,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"zzzz")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(requires_body, &fake));
@@ -14376,6 +14406,7 @@ mod tests {
                 body: None,
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(requires_body, &fake));
@@ -14408,6 +14439,7 @@ mod tests {
                 body: Some(Bytes::from(vec![b'x'; 33_554_433])),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(requires_body, &fake));
@@ -14448,6 +14480,7 @@ mod tests {
                     body: None,
                 },
                 log: Vec::new(),
+                dropped: 0,
             }
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
@@ -14495,6 +14528,7 @@ mod tests {
                     body: None,
                 },
                 log: Vec::new(),
+                dropped: 0,
             }
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
@@ -14526,6 +14560,7 @@ mod tests {
                     body: None,
                 },
                 log: Vec::new(),
+                dropped: 0,
             });
             let mut rig = connected(Entry::Sniffed, guarded.addr).await;
             rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -14574,6 +14609,7 @@ mod tests {
                 body: None,
             },
             log: lines.clone(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -14604,6 +14640,7 @@ mod tests {
         fake.answer(|_| Answered {
             answer: RequestAnswer::NoEffect("x".to_string()),
             log: vec!["a".to_string(), "b".to_string()],
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -14626,6 +14663,137 @@ mod tests {
         );
     }
 
+    /// Lines already truncated upstream to `<= LOG_LINE_MAX + CUT.len()` ending
+    /// with `CUT` are not double-truncated by `note_log`, and `Answered::dropped`
+    /// is merged with any extra lines beyond `LOG_LINES` (`phase 5 M3 design 9.5`).
+    #[tokio::test]
+    async fn note_log_keeps_pretruncated_multibyte_lines_and_merges_dropped_count() {
+        let (addr, _records) = recording_origin().await;
+
+        // 174_762 * 3 = 524_286 bytes (<= 512 KiB) + 12 bytes (" [truncated]") = 524_298 bytes
+        let pretruncated_cjk = format!("{}{}", "中".repeat(174_762), scripts::CUT);
+        assert!(pretruncated_cjk.len() > scripts::LOG_LINE_MAX);
+        assert!(pretruncated_cjk.len() <= scripts::LOG_LINE_MAX + scripts::CUT.len());
+
+        // 262_144 * 2 = 524_288 bytes (== 512 KiB) + 12 bytes = 524_300 bytes
+        let pretruncated_latin = format!("{}{}", "é".repeat(262_144), scripts::CUT);
+        assert_eq!(
+            pretruncated_latin.len(),
+            scripts::LOG_LINE_MAX + scripts::CUT.len()
+        );
+
+        // Over LOG_LINE_MAX + CUT.len() even though it ends with CUT: must still be cut
+        let oversized_with_suffix =
+            format!("{}{}", "a".repeat(scripts::LOG_LINE_MAX + 1), scripts::CUT);
+        assert!(oversized_with_suffix.len() > scripts::LOG_LINE_MAX + scripts::CUT.len());
+
+        let mut log = vec![
+            pretruncated_cjk.clone(),
+            pretruncated_latin.clone(),
+            oversized_with_suffix,
+        ];
+        for n in 4..=18 {
+            log.push(format!("line {n}"));
+        }
+
+        // 18 lines + dropped=5 -> 16 lines noted + (5 + 2) = 7 more lines
+        let fake = FakeHttp::new();
+        let lines = log.clone();
+        fake.answer(move |_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: None,
+                body: None,
+            },
+            log: lines.clone(),
+            dropped: 5,
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let handle = rig.fake.finished(0).await;
+        let notes = script_notes(&handle);
+        assert_eq!(notes.len(), 17, "sixteen lines plus merged more-lines note");
+        assert_eq!(
+            notes[0],
+            format!("http-request script `s`: {pretruncated_cjk}"),
+            "pre-truncated 3-byte UTF-8 line must not be double-truncated"
+        );
+        assert_eq!(
+            notes[1],
+            format!("http-request script `s`: {pretruncated_latin}"),
+            "pre-truncated 2-byte UTF-8 line must not be double-truncated"
+        );
+        assert_eq!(
+            notes[2],
+            format!(
+                "http-request script `s`: {}{}",
+                "a".repeat(scripts::LOG_LINE_MAX),
+                scripts::CUT
+            ),
+            "line over LOG_LINE_MAX + CUT.len() must still be truncated"
+        );
+        assert_eq!(notes[16], "http-request script `s`: … 7 more lines");
+
+        // Response side: exactly 16 lines + dropped=4 -> 16 lines + 4 more lines
+        let fake = FakeHttp::new();
+        let resp_lines: Vec<String> = (1..=16).map(|n| format!("r{n}")).collect();
+        fake.response_answer(move |_| Answered {
+            answer: ResponseAnswer::Change {
+                status: None,
+                headers: None,
+                body: None,
+            },
+            log: resp_lines.clone(),
+            dropped: 4,
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(RESPONSE_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let handle = rig.fake.finished(0).await;
+        let notes = script_notes(&handle);
+        assert_eq!(notes.len(), 17);
+        assert_eq!(notes[16], "http-response script `s`: … 4 more lines");
+
+        // Fewer than 16 lines with dropped > 0 still reports dropped lines
+        let fake = FakeHttp::new();
+        fake.answer(|_| Answered {
+            answer: RequestAnswer::Change {
+                url: None,
+                headers: None,
+                body: None,
+            },
+            log: vec!["only".to_string()],
+            dropped: 3,
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let handle = rig.fake.finished(0).await;
+        assert_eq!(
+            script_notes(&handle),
+            [
+                "http-request script `s`: only",
+                "http-request script `s`: … 3 more lines",
+            ]
+        );
+    }
+
     /// A script whose name is no name — the modern form's left side may be a
     /// link with a token in it — is named by no note, and nothing of it is
     /// written (`phase 5 M3 design 12`).
@@ -14636,6 +14804,7 @@ mod tests {
         fake.answer(|_| Answered {
             answer: RequestAnswer::NoEffect("x".to_string()),
             log: vec!["l".to_string()],
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(
@@ -14704,6 +14873,7 @@ mod tests {
             Answered {
                 answer,
                 log: Vec::new(),
+                dropped: 0,
             }
         });
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
@@ -14929,6 +15099,7 @@ mod tests {
                 body: None,
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(
@@ -14987,6 +15158,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"ok")),
             }),
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(
@@ -15011,6 +15183,7 @@ mod tests {
         fake.answer(|_| Answered {
             answer: RequestAnswer::Abort,
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(
@@ -15086,6 +15259,7 @@ mod tests {
                     body: None,
                 },
                 log: Vec::new(),
+                dropped: 0,
             }
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
@@ -15440,6 +15614,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"other")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(text, &fake));
@@ -15512,6 +15687,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"zzz")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(script, &fake));
@@ -15546,6 +15722,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"zzz")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(script, &fake));
@@ -15578,6 +15755,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"zzz")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(script, &fake));
@@ -15611,6 +15789,7 @@ mod tests {
         fake.response_answer(move |_| Answered {
             answer: answer.clone(),
             log: Vec::new(),
+            dropped: 0,
         });
         fake
     }
@@ -15969,6 +16148,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"plain")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(requires_body, &fake));
@@ -16080,6 +16260,7 @@ mod tests {
                     body: None,
                 },
                 log: Vec::new(),
+                dropped: 0,
             }
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
@@ -16120,6 +16301,7 @@ mod tests {
                         body: None,
                     },
                     log: Vec::new(),
+                    dropped: 0,
                 }
             });
             let mut rig = connected(Entry::Sniffed, addr).await;
@@ -16149,6 +16331,7 @@ mod tests {
         fake.response_answer(|_| Answered {
             answer: ResponseAnswer::NoEffect("x".to_string()),
             log: vec!["a".to_string(), "b".to_string()],
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(RESPONSE_SCRIPT, &fake));
@@ -16174,6 +16357,7 @@ mod tests {
         fake.response_answer(|_| Answered {
             answer: ResponseAnswer::NoEffect("x".to_string()),
             log: vec!["l".to_string()],
+            dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, addr).await;
         rig.fake.scripts(scripting(
@@ -16230,6 +16414,7 @@ mod tests {
             Answered {
                 answer,
                 log: Vec::new(),
+                dropped: 0,
             }
         });
         rig.fake.scripts(scripting(
@@ -16279,6 +16464,7 @@ mod tests {
                 body: Some(Bytes::from_static(b"zzz")),
             },
             log: Vec::new(),
+            dropped: 0,
         });
         rig.fake.rewrite(rules);
         rig.fake.scripts(scripting(

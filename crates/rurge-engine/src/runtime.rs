@@ -77,6 +77,7 @@ pub struct Runtime {
 
 /// A URL script of a generation (phase 5 M2 design 6.2): how
 /// `GET /v1/scripting` calls it, and the resource its text comes from.
+#[derive(Clone)]
 pub(crate) struct RemoteScript {
     pub(crate) label: String,
     pub(crate) handle: ResourceHandle,
