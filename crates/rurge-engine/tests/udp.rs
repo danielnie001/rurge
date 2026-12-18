@@ -827,38 +827,62 @@ async fn an_association_has_at_most_1024_flows() {
     let h = harness(Profile::default()).await;
     let (echo, _) = udp_echo().await;
     let association = udp_associate(h.socks()).await;
-    let mut port = 20000u16;
-    let mut sent = 0;
-    while sent < 1025 {
-        port += 1;
-        if port == echo.port() {
-            continue;
-        }
-        association.send("127.0.0.1", port, b"x").await;
-        sent += 1;
-    }
-    wait_until("1024 flows", || {
+    let active_udp = || {
         h.engine
             .request_log()
             .active()
             .iter()
             .filter(|r| r.transport == Transport::Udp)
             .count()
-            == 1024
-    })
-    .await;
-    // a new destination is not taken
+    };
+    let client_port = association.socket.local_addr().unwrap().port();
+    let skip_ports = [echo.port(), association.relay.port(), client_port];
+    let mut port = 20000u16;
+    let mut next_port = || loop {
+        port = port.checked_add(1).expect("exhausted closed test ports");
+        if !skip_ports.contains(&port) {
+            return port;
+        }
+    };
+
+    // Pace loopback UDP sends in small batches so Linux's default SO_RCVBUF
+    // (~208 KiB) does not silently drop datagrams (each sk_buff accounts
+    // hundreds of bytes of kernel metadata even for 1-byte payloads) before
+    // the single-threaded runtime drains the relay socket under CI load.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut sent = 0usize;
+    loop {
+        let current = active_udp();
+        if current >= 1024 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for 1024 flows (got {current} after {sent} datagrams)"
+        );
+        let batch = (1024 - current).min(32);
+        let expected = current + batch;
+        for _ in 0..batch {
+            association.send("127.0.0.1", next_port(), b"x").await;
+            sent += 1;
+        }
+        tokio::task::yield_now().await;
+        let batch_deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        while active_udp() < expected && tokio::time::Instant::now() < batch_deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    assert_eq!(active_udp(), 1024);
+
+    // Extra destinations past the cap (both a closed port and the echo server)
+    // are dropped rather than opening a 1025th flow.
+    association.send("127.0.0.1", next_port(), b"over").await;
     association.send("127.0.0.1", echo.port(), b"late").await;
     assert!(association.quiet_for(Duration::from_millis(300)).await);
+    assert_eq!(active_udp(), 1024);
+
     drop(association);
-    wait_until("every flow to finish", || {
-        !h.engine
-            .request_log()
-            .active()
-            .iter()
-            .any(|r| r.transport == Transport::Udp)
-    })
-    .await;
+    wait_until("every flow to finish", || active_udp() == 0).await;
     // the log keeps the newest 1000 records: the late destination would be among them
     let late = format!("127.0.0.1:{}", echo.port());
     assert!(!udp_records(&h).iter().any(|r| r.dst == late));
