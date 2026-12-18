@@ -5188,6 +5188,81 @@ https://dns.example/dns-query"
         assert_eq!(two.addrs(), vec![ip("10.0.0.1")]);
     }
 
+    /// When the leader is cancelled while multiple waiters are subscribed,
+    /// the woken waiters compete atomically under the single lock so only one
+    /// re-runs the script while the other coalesces onto the new leader
+    /// (design 6.4, M3a deferred item #3).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn script_multiple_waiters_coalesce_after_cancelled_first() {
+        let (e, fake) = scripted("", "a.test = script:s\n");
+        fake.hold();
+        fake.answer(
+            "s",
+            DnsAnswer::Addresses {
+                addrs: vec![ip("10.0.0.1")],
+                ttl: None,
+            },
+        );
+        let (r, _) = resolver_once(&e, StaticSystemDns::default());
+
+        let leader = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("the initial leader runs the script");
+
+        let waiter_a = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        let waiter_b = tokio::spawn({
+            let r = r.clone();
+            async move { r.lookup("a.test", LookupOpts::default()).await }
+        });
+        // Let both waiters subscribe to the initial leader's watch channel
+        // before cancelling the leader.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "both waiters share the initial leader"
+        );
+
+        leader.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), leader)
+            .await
+            .expect("cancelled leader terminates");
+
+        tokio::time::timeout(Duration::from_secs(5), fake.started())
+            .await
+            .expect("one waiter takes over as the new leader");
+        // Let the other woken waiter re-enter the in-flight table and confirm
+        // it coalesces onto the re-elected leader instead of launching a 3rd run.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            fake.calls().len(),
+            2,
+            "1 cancelled leader + 1 coalesced new leader"
+        );
+
+        fake.release();
+        for handle in [waiter_a, waiter_b] {
+            let got = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("waiter finishes")
+                .expect("no panic")
+                .expect("an answer");
+            assert_eq!(got.addrs(), vec![ip("10.0.0.1")]);
+        }
+        assert_eq!(
+            fake.calls().len(),
+            2,
+            "still exactly 2 calls (1 cancelled + 1 coalesced new leader)"
+        );
+    }
+
     /// A lookup that goes round the cache does not wait for one that is
     /// running the script (design 6.4).
     #[tokio::test]

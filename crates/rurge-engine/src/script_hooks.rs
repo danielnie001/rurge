@@ -469,12 +469,9 @@ fn parse_dns_result(result: Option<Result<Value, String>>) -> DnsAnswer {
             Ok(addrs) => addrs,
             Err(why) => return DnsAnswer::Standard(format!("the result is not usable: {why}")),
         };
-        let ttl = match ttl {
-            None => None,
-            Some(val) => match parse_dns_ttl(&val) {
-                Ok(ttl) => ttl,
-                Err(why) => return DnsAnswer::Standard(format!("the result is not usable: {why}")),
-            },
+        let ttl = match parse_optional_dns_ttl(ttl.as_ref()) {
+            Ok(ttl) => ttl,
+            Err(why) => return DnsAnswer::Standard(format!("the result is not usable: {why}")),
         };
         return DnsAnswer::Addresses { addrs, ttl };
     }
@@ -483,12 +480,9 @@ fn parse_dns_result(result: Option<Result<Value, String>>) -> DnsAnswer {
             Ok(ip) => ip,
             Err(why) => return DnsAnswer::Standard(format!("the result is not usable: {why}")),
         };
-        let ttl = match ttl {
-            None => None,
-            Some(val) => match parse_dns_ttl(&val) {
-                Ok(ttl) => ttl,
-                Err(why) => return DnsAnswer::Standard(format!("the result is not usable: {why}")),
-            },
+        let ttl = match parse_optional_dns_ttl(ttl.as_ref()) {
+            Ok(ttl) => ttl,
+            Err(why) => return DnsAnswer::Standard(format!("the result is not usable: {why}")),
         };
         return DnsAnswer::Addresses {
             addrs: vec![ip],
@@ -538,6 +532,13 @@ fn parse_ip_string(val: &Value, field: &'static str) -> Result<IpAddr, String> {
     };
     text.parse::<IpAddr>()
         .map_err(|_| format!("{field} must be a valid IP address string"))
+}
+
+fn parse_optional_dns_ttl(ttl: Option<&Value>) -> Result<Option<Duration>, &'static str> {
+    match ttl {
+        None => Ok(None),
+        Some(val) => parse_dns_ttl(val),
+    }
 }
 
 fn parse_dns_ttl(val: &Value) -> Result<Option<Duration>, &'static str> {

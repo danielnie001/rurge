@@ -85,56 +85,56 @@ const HELPERS_JS: &str = r#"(function () {
       const lk = lower(k);
       _ReflectDefineProperty(target, lk, dataDesc(_ReflectGet(raw, k, raw)));
     }
-    const proxy = new _Proxy(target, {
-      get(t, prop, receiver) {
-        if (typeof prop === "string") {
-          const lk = lower(prop);
-          if (hasOwn(t, lk)) {
-            return _ReflectGet(t, lk, receiver);
-          }
-          return _ReflectGet(t, prop, receiver);
+    const handler = _ObjectCreate(null);
+    handler.get = function (t, prop, receiver) {
+      if (typeof prop === "string") {
+        const lk = lower(prop);
+        if (hasOwn(t, lk)) {
+          return _ReflectGet(t, lk, receiver);
         }
         return _ReflectGet(t, prop, receiver);
-      },
-      set(t, prop, value, receiver) {
-        if (typeof prop === "string") {
-          const lk = lower(prop);
-          if (lk === "__proto__") {
-            return _ReflectDefineProperty(t, lk, dataDesc(value));
-          }
-          return _ReflectSet(t, lk, value, t);
+      }
+      return _ReflectGet(t, prop, receiver);
+    };
+    handler.set = function (t, prop, value, receiver) {
+      if (typeof prop === "string") {
+        const lk = lower(prop);
+        if (lk === "__proto__") {
+          return _ReflectDefineProperty(t, lk, dataDesc(value));
         }
-        return _ReflectSet(t, prop, value, receiver);
-      },
-      has(t, prop) {
-        if (typeof prop === "string") {
-          const lk = lower(prop);
-          return hasOwn(t, lk) || _ReflectHas(t, prop);
-        }
-        return _ReflectHas(t, prop);
-      },
-      deleteProperty(t, prop) {
-        if (typeof prop === "string") {
-          return _ReflectDeleteProperty(t, lower(prop));
-        }
-        return _ReflectDeleteProperty(t, prop);
-      },
-      ownKeys(t) {
-        return _ReflectOwnKeys(t);
-      },
-      getOwnPropertyDescriptor(t, prop) {
-        if (typeof prop === "string") {
-          return _ReflectGetOwnPropertyDescriptor(t, lower(prop));
-        }
-        return _ReflectGetOwnPropertyDescriptor(t, prop);
-      },
-      defineProperty(t, prop, descriptor) {
-        if (typeof prop === "string") {
-          return _ReflectDefineProperty(t, lower(prop), descriptor);
-        }
-        return _ReflectDefineProperty(t, prop, descriptor);
-      },
-    });
+        return _ReflectSet(t, lk, value, t);
+      }
+      return _ReflectSet(t, prop, value, receiver);
+    };
+    handler.has = function (t, prop) {
+      if (typeof prop === "string") {
+        const lk = lower(prop);
+        return hasOwn(t, lk) || _ReflectHas(t, prop);
+      }
+      return _ReflectHas(t, prop);
+    };
+    handler.deleteProperty = function (t, prop) {
+      if (typeof prop === "string") {
+        return _ReflectDeleteProperty(t, lower(prop));
+      }
+      return _ReflectDeleteProperty(t, prop);
+    };
+    handler.ownKeys = function (t) {
+      return _ReflectOwnKeys(t);
+    };
+    handler.getOwnPropertyDescriptor = function (t, prop) {
+      if (typeof prop === "string") {
+        return _ReflectGetOwnPropertyDescriptor(t, lower(prop));
+      }
+      return _ReflectGetOwnPropertyDescriptor(t, prop);
+    };
+    handler.defineProperty = function (t, prop, descriptor) {
+      if (typeof prop === "string") {
+        return _ReflectDefineProperty(t, lower(prop), descriptor);
+      }
+      return _ReflectDefineProperty(t, prop, descriptor);
+    };
+    const proxy = new _Proxy(target, handler);
     _ReflectApply(_weakSetAdd, _headerProxies, [proxy]);
     return proxy;
   }
@@ -1426,6 +1426,66 @@ mod tests {
     }
 
     #[test]
+    fn http_headers_proxy_handler_ignores_object_prototype_pollution() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = Arc::new(make_executor(dir.path(), 64 * 1024 * 1024));
+
+        let input = Input::HttpRequest {
+            request: Value::Object(vec![(
+                "headers".to_string(),
+                Value::Object(vec![
+                    (
+                        "content-type".to_string(),
+                        Value::String("application/json".to_string()),
+                    ),
+                    ("user-agent".to_string(), Value::String("rurge".to_string())),
+                ]),
+            )]),
+        };
+        let code = r#"
+            Object.prototype.getPrototypeOf = () => { throw new Error("polluted"); };
+            if (Object.getPrototypeOf($request.headers) !== Object.prototype) {
+                throw new Error("unexpected headers prototype");
+            }
+            if ($request.headers["Content-Type"] !== "application/json") {
+                throw new Error("headers read failed under prototype pollution");
+            }
+            $request.headers["X-Added"] = "yes";
+            if (!("x-added" in $request.headers)) {
+                throw new Error("headers in trap failed under prototype pollution");
+            }
+            delete $request.headers["User-Agent"];
+            if (JSON.stringify(Object.keys($request.headers)) !== JSON.stringify(["content-type", "x-added"])) {
+                throw new Error("headers keys failed under prototype pollution");
+            }
+            $done({ headers: $request.headers });
+        "#;
+        let job = make_job(
+            "headers_proto_pollution",
+            ScriptKind::HttpRequest(http_script_spec(false, false)),
+            PathBuf::from("headers_proto_pollution.js"),
+            false,
+            code,
+            input,
+        );
+        let (outcome, _, report) = run_with_runner(executor, job, Duration::from_secs(5));
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(
+            take_result(&report),
+            Some(Ok(Value::Object(vec![(
+                "headers".to_string(),
+                Value::Object(vec![
+                    (
+                        "content-type".to_string(),
+                        Value::String("application/json".to_string()),
+                    ),
+                    ("x-added".to_string(), Value::String("yes".to_string())),
+                ]),
+            )])))
+        );
+    }
+
+    #[test]
     fn done_conversion_respects_first_call_reentrancy_and_fatal_interrupts() {
         let dir = tempfile::tempdir().unwrap();
         let executor = Arc::new(make_executor(dir.path(), 64 * 1024 * 1024));
@@ -1570,7 +1630,7 @@ mod tests {
             let _ = std::fs::remove_file(&log_path);
             let job = make_rule_job(
                 "done_getter_cancel",
-                "console.log('ready'); $done({ get hang() { while (true) {} } });",
+                "$done({ get hang() { console.log('ready'); while (true) {} } });",
                 Value::Object(vec![]),
             );
             let report = Arc::clone(&job.report);
@@ -1582,7 +1642,7 @@ mod tests {
             });
             assert!(
                 until(Duration::from_secs(5), || log_path.exists()),
-                "script must write startup probe before close()"
+                "getter inside $done must write probe before close()"
             );
             runner.close(Duration::from_secs(2));
             let rt = tokio::runtime::Builder::new_current_thread()
