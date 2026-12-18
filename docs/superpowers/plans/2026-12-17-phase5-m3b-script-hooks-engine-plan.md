@@ -412,6 +412,12 @@ Run:
 
 | # | 日期 | 阶段/任务 | 事项 | 决定与依据 |
 | - | ---- | --------- | ---- | ---------- |
+| 1 | 2026-12-17 | 阶段 5 / M3b 任务 0（`6136bf2`） | `rurge-script` 互换值 `Value`、`Input` 扩展与 `Report` | 在 `crates/rurge-script/Cargo.toml` 接入工作区已有依赖 `bytes.workspace = true`（`Cargo.lock` 保持 525 包、零新第三方包）；新增 `value.rs`（7 变体 `Value`、`MAX_VALUE_DEPTH = 32`、脱敏 `Debug`、latin1 编解码）、抽出 `logs::{CUT, truncate_record}`、`engine.rs` 扩 6 变体 `Input` 与 `Lines`/`Report`/`ScriptJob.report`。单机全量三步门禁 `98 / 5907 / 0 / 33`（`fmt=0`、`clippy=0`、`unsafe_functions.rs=23`、`sockets.rs=26`）。 |
+| 2 | 2026-12-18 | 阶段 5 / M3b 任务 1（`7feb613`） | 私有 JS 互换闭包、头 `Proxy`、`$done` 采集与 QuickJS-NG 边界加固 | `convert.rs` 落地不挂 `globalThis` 的私有辅助闭包与 8192 字节分块无 `unsafe` latin1 往返；按 QuickJS-NG 实测加固边界：`array_len` 安全读长度、检测已 detached 的 `ArrayBuffer`（容错 `TypeError` 判定）、关键内建调用统一经 `Reflect.apply`、`PersistentHelpers` 在 `ctx.with` 内配 Drop 守卫统一清理、`decode_latin1` 按精确容量分配。`done_conversion_respects_first_call_reentrancy_and_fatal_interrupts` 循环 `20/20`，单机全量三步门禁 `98 / 5913 / 0 / 33`。 |
+| 3 | 2026-12-18 | 阶段 5 / M3b 任务 2（`0c9adad`） | `ScriptHooks` 四类挂接实现与 `Answered::dropped` 防二次截断 | `resolve_script_text_from` 改收 `&BTreeMap` 以直接匹配 `Config` 侧脚本表；`rurge-http` 的 `Answered<A>` 新增 `pub dropped: usize`，`note_log` 合并溢出计数且 `cut()` 对已截断至 `<= LOG_LINE_MAX + CUT.len()` 并以 `CUT` 结尾的行不再二次截断；`ScriptHooks` 入口先检 `in_script_http()`。单机全量三步门禁 `98 / 5918 / 0 / 33`（全量测试期间 `rewrite` 测试二进制出现 1 次终端管控软件偶发 `STATUS_HEAP_CORRUPTION`，单独重跑该二进制 `52/52` 全过；`script_hooks::tests` 循环 `20/20`）。 |
+| 4 | 2026-12-18 | 阶段 5 / M3b 任务 3（`5965c45`） | 守护进程首代/重载注入、去 `X2`、单锁在途合并与 `W0027`/`W0013` 清理 | `EngineShared` 持 `scripting_on: Arc<AtomicBool>` 解决首代 `Runtime::build` 早于 `start_scripts` 的时序约束；`rurge-http::scripts::OriginTlsConfig` 彻底移除 `X2`（关闭 M3a 延后第 1 行）；`Resolver::{query_coalesced, run_script}` 均重构为单锁 `HashMap::entry` 且 `bypass_cache` 跳过在途表（关闭 M3a 延后第 3 行）；`W0027` 退役、`W0013` 移除 `"SCRIPT"`。相关并发测试循环 `20/20`，单机全量三步门禁 `98 / 5923 / 0 / 33`。 |
+| 5 | 2026-12-18 | 阶段 5 / M3b 任务 4（`8cab3c8`、`8dc8e10`、`bfe6a4d`） | 真实脚本 E2E 暴露 `decision.notes` 漏接、收尾文档与评审第 1 轮修正 | 编写真实 `SCRIPT` 规则 E2E 时发现并修复 `crates/rurge-engine/src/engine.rs` 的 `Engine::choose_policy_with` 未转发 `decision.notes` 到 `handle.add_note`（+5 行）；4 条新端到端用例循环 `20/20`，单机全量三步门禁 `98 / 5927 / 0 / 33`；收尾文档（`8dc8e10`）实作日期为 `2026-12-18`（计划 Step 4 原草稿写作 `2026-12-17`）；评审修正第 1 轮（`bfe6a4d`）收紧 `raw_http_exchange` 超时 `unwrap` 断言并修 3 处文档细节。 |
+| 6 | 2026-12-18 | 阶段 5 / M3b 终审修正波（`e44f240` + 本终审文档同步提交） | 终审 4 项代码/测试修正与计划账本/索引/状态同步 | `crates/rurge-script/src/convert.rs` 的 `wrapHeaders` Proxy 处理器改为无原型对象 `_ObjectCreate(null)` 并新增原型污染单测、`done_getter_cancel` 将 `console.log('ready')` 移入 `get hang()` 内严格证明 `$done` 转换进行中触发 `runner.close()`；`crates/rurge-dns/src/resolver.rs` 新增多线程多等待者领跑取消接管单测 `script_multiple_waiters_coalesce_after_cancelled_first`；`crates/rurge-engine/src/script_hooks.rs` 抽出 `parse_optional_dns_ttl` 去重。稳定性循环 `done_conversion_respects_first_call_reentrancy_and_fatal_interrupts` `20/20`、`resolver::tests::script`（15 条用例）`20/20`；在 `e44f240` 上新跑单机全量三步门禁 `98 / 5929 / 0 / 33`（`fmt=0`、`clippy=0`、`Cargo.lock=525`、`unsafe_functions.rs=23`、`sockets.rs=26`）；随后纯文档提交同步本表、`docs/README.md` 与 `docs/status.md`。 |
 
 ---
 
@@ -419,3 +425,6 @@ Run:
 
 | 行 | 来自 | 内容 | 去向 |
 | -- | ---- | ---- | ---- |
+| 1 | 任务 0 评审（轻微） | `Report::fmt` 中 `try_lock` 争用回退显示 `"<locked>"` 分支未设专门并发单元测试（逻辑简明、风险低） | 下次动到时 / 低优先级 |
+| 2 | 任务 1 评审（轻微） | `$done` 值物化遇到稀疏数组或共享引用 DAG 时的宿主堆放大（符合 M3 设计第 10.1 节"大小不另设上限"，受 QuickJS 内存上限与每 256 步中断检查约束） | M4b / 加固阶段评估 |
+| 3 | 终审发现 #6 | 在 `--script-concurrency 1` 下，若外部请求先在 `Resolver::run_script` 的 `script_inflight` 为同一 `(script, domain)` 登记排队，而唯一活跃工作线程中的 `$httpClient`（`bypass_cache == false`）又解析同一域名，`$httpClient` 会命中已有在途表并在 `watch` 上等待直至 `deadline` 才返回，而非直接落入 `ScriptHooks::run` 的 `in_script_http()` 快速跳过（受 M4 设计第 7.4 节将 `IN_SCRIPT_HTTP` 留在 `rurge-engine`、不引入 `rurge-dns` 的边界约束） | M4b / 加固阶段评估 |
