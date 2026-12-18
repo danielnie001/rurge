@@ -1,8 +1,8 @@
 //! The HTTP scripts of a generation, and what they are given and give back
-//! (`phase 5 M3 design 4.2`, 7.4, 9.3): the two kinds of script the engine
-//! runs — one before the request leaves, one after the answer came — and the
-//! host that runs them, which phase 5 M3b brings and a test double stands in
-//! for until then.
+//! (`phase 5 M3 design 4.2`, 7.4, 9.3, 10.5): the two kinds of script the
+//! engine runs — one before the request leaves, one after the answer came —
+//! and the host trait that runs them (implemented by the engine's script host
+//! in production and by test doubles in unit tests).
 //!
 //! Nothing here runs JavaScript, reads a profile or reaches the engine: the
 //! types hold HTTP's own, and the checks a script's answer is put through
@@ -106,9 +106,9 @@ pub struct Answered<A> {
     pub dropped: usize,
 }
 
-/// Runs the HTTP scripts; the engine's host in phase 5 M3b, a test double
-/// before. No time limit of its own: the script's `timeout` bounds it
-/// (`phase 5 M3 design 4.1`).
+/// Runs the HTTP scripts; implemented by the engine's script host in
+/// production and by test doubles in unit tests. No time limit of its own:
+/// the script's `timeout` bounds it (`phase 5 M3 design 4.1`).
 pub trait HttpScripts: Send + Sync {
     fn request<'a>(
         &'a self,

@@ -1,8 +1,8 @@
-//! The host a `SCRIPT` rule runs its script through (phase 5 M3 design 4.2):
-//! the rules crate hands the name and what the rule knows of the session, and
-//! the host answers whether the script matched. Phase 5 M3a has no host:
-//! production injects none, and the behaviour of a `SCRIPT` rule is what it
-//! was before phase 5 M3 (design 1.2).
+//! The host a `SCRIPT` rule runs its script through (phase 5 M3 design 4.2,
+//! 10.5): the rules crate hands the name and what the rule knows of the
+//! session, and the host answers whether the script matched. When no host is
+//! injected (offline CLI commands), a `SCRIPT` rule does not match and leaves
+//! a note explaining that `SCRIPT` rules run only in the daemon.
 
 use crate::matcher::ResolvedAddrs;
 use rurge_config::session::{ProcessInfo, SessionInfo};
@@ -27,9 +27,9 @@ pub enum RuleAnswer {
     NoEffect(String),
 }
 
-/// Runs the `rule` script of a name for an evaluation; the engine's host in
-/// phase 5 M3b, a test double before. No time limit of its own: the
-/// script's `timeout` bounds it (design 4.1).
+/// Runs the `rule` script of a name for an evaluation; implemented by the
+/// engine's script host in production and by test doubles in unit tests. No
+/// time limit of its own: the script's `timeout` bounds it (design 4.1).
 pub trait RuleScripts: Send + Sync {
     fn run<'a>(&'a self, name: &'a str, input: RuleScriptInput<'a>) -> BoxFuture<'a, RuleAnswer>;
 }

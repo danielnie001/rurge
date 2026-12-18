@@ -3047,3 +3047,1197 @@ async fn the_requests_are_counted() {
     assert_eq!(records.len(), 3, "{records:?}");
     assert_eq!(counts(), 3, "two served requests and one refused");
 }
+
+// ---- phase 5 / M3b real QuickJS end-to-end tests ---------------------------
+
+/// A recorded request seen by `m3b_origin`: method, path, lowercased headers,
+/// and the raw body bytes.
+#[derive(Clone, Debug)]
+struct M3bSeenRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl M3bSeenRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn header_count(&self, name: &str) -> usize {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .count()
+    }
+}
+
+/// A loopback HTTP/1.1 origin that reads both `Content-Length` and chunked
+/// request bodies, records each request, and answers `200 OK` with `"ok"`.
+async fn m3b_origin() -> (SocketAddr, Arc<std::sync::Mutex<Vec<M3bSeenRequest>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen: Arc<std::sync::Mutex<Vec<M3bSeenRequest>>> = Arc::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let log = log.clone();
+            tokio::spawn(async move {
+                loop {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match s.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => head.push(byte[0]),
+                        }
+                    }
+                    let head_text = String::from_utf8_lossy(&head).into_owned();
+                    let mut lines = head_text.lines();
+                    let first_line = lines.next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    let mut headers = Vec::new();
+                    for line in lines {
+                        if let Some((name, value)) = line.split_once(':') {
+                            headers
+                                .push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+                        }
+                    }
+                    let is_chunked = headers.iter().any(|(k, v)| {
+                        k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked")
+                    });
+                    let body = if is_chunked {
+                        read_chunked(&mut s).await
+                    } else {
+                        let length: usize = headers
+                            .iter()
+                            .find(|(k, _)| k == "content-length")
+                            .and_then(|(_, v)| v.parse().ok())
+                            .unwrap_or(0);
+                        let mut buf = vec![0u8; length];
+                        if s.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        buf
+                    };
+                    log.lock().unwrap().push(M3bSeenRequest {
+                        method,
+                        path,
+                        headers,
+                        body,
+                    });
+                    if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// Builds a harness with local JS files written beside `t.conf` and starts the
+/// real QuickJS script runner with `concurrency`. Callers must finish with
+/// `h.engine.stop_scripts().await`.
+async fn m3b_harness(
+    profile: Profile<'_>,
+    scripts: &[(&str, &str)],
+    dns_records: &[(&str, &[&str])],
+    shared: EngineShared,
+    concurrency: usize,
+) -> Harness {
+    let dns = MockDns::spawn().await;
+    for name in ["target.test", "alt.test"] {
+        dns.set(name, &["127.0.0.1"], &[], 60);
+    }
+    for (name, addrs) in dns_records {
+        dns.set(name, addrs, &[], 60);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (file, body) in scripts {
+        std::fs::write(dir.path().join(file), body).unwrap();
+    }
+    let text = profile.text(dns.addr());
+    let rt = runtime(dir.path(), &text, shared).await;
+    let engine = Engine::new(rt);
+    engine
+        .start_scripts(rurge_engine::ScriptOptions {
+            data_dir: dir.path().join("data"),
+            environment: rurge_engine::ScriptEnvironment {
+                system: "Linux".to_string(),
+                surge_version: "5.7.0".to_string(),
+                surge_build: "5007000".to_string(),
+                language: "en".to_string(),
+                device_model: "rurge-test".to_string(),
+            },
+            concurrency: std::num::NonZeroUsize::new(concurrency).unwrap(),
+            memory_limit: 64 * 1024 * 1024,
+        })
+        .unwrap();
+    let listeners = engine.bind_listeners().await.unwrap();
+    Harness {
+        dir,
+        engine,
+        listeners,
+        dns,
+    }
+}
+
+/// Sends a raw HTTP request in one write to `proxy` and reads until EOF.
+async fn raw_http_exchange(proxy: SocketAddr, raw: &[u8]) -> Vec<u8> {
+    let mut s = TcpStream::connect(proxy).await.unwrap();
+    s.write_all(raw).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await;
+    out
+}
+
+/// First value of header `name` (case-insensitive) from an HTTP/1.1 response.
+fn response_header(response: &str, name: &str) -> Option<String> {
+    let head = response.split("\r\n\r\n").next().unwrap_or(response);
+    head.lines().skip(1).find_map(|line| {
+        line.split_once(':')
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_string())
+    })
+}
+
+/// Encodes `data` as a single stored-block gzip member (for response script
+/// decompression tests without external dependencies).
+fn m3b_gzipped(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    let mut left = data;
+    loop {
+        let take = left.len().min(0xffff);
+        let last = take == left.len();
+        out.push(u8::from(last));
+        out.extend_from_slice(&(take as u16).to_le_bytes());
+        out.extend_from_slice(&(!(take as u16)).to_le_bytes());
+        out.extend_from_slice(&left[..take]);
+        left = &left[take..];
+        if last {
+            break;
+        }
+    }
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    out.extend_from_slice(&(!crc).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+/// Finds the newest finished record whose URL ends with `suffix`.
+async fn record_for_suffix(h: &Harness, suffix: &str) -> rurge_engine::RequestRecord {
+    wait_until("request record to appear", || {
+        h.engine
+            .request_log()
+            .recent(64)
+            .into_iter()
+            .any(|r| r.url.as_deref().is_some_and(|u| u.ends_with(suffix)))
+    })
+    .await;
+    h.engine
+        .request_log()
+        .recent(64)
+        .into_iter()
+        .find(|r| r.url.as_deref().is_some_and(|u| u.ends_with(suffix)))
+        .expect("matching record")
+}
+
+/// Real QuickJS `http-request` end-to-end coverage (`phase 5 M3 design 13`):
+/// direct `response`, `abort`, `url` retarget to loopback `https://` with NO
+/// rewrite sections in the profile (proving `X2` is gone and `Host` stays
+/// unchanged), case-insensitive header proxy + text/binary body edits,
+/// mismatched `Content-Length` fail-closed 502, `max-size` rejection and
+/// `max-size=-1` pass-through, chunked & `Expect: 100-continue` body skip with
+/// header changes applied, and `debug=true` 18-line `console.log` cap (with a
+/// multibyte line over 512 KiB) into request notes.
+#[tokio::test]
+async fn m3b_http_request_script_respond_abort_retarget_https_headers_body_and_limits() {
+    let (plain_addr, plain_seen) = m3b_origin().await;
+    let plain_port = plain_addr.port();
+
+    let tls_fixture = TlsFixture::new(&["tls-origin.test"]);
+    let tls_origin = TestServer::spawn_tls_with(tls_fixture.acceptor(false)).await;
+    tls_origin.set("/https-target", "from-https-origin");
+    let tls_port = origin_addr(&tls_origin).port();
+
+    let retarget_js =
+        format!("$done({{ url: \"https://tls-origin.test:{tls_port}/https-target\" }});");
+    let scripts: Vec<(&str, &str)> = vec![
+        (
+            "respond.js",
+            r#"$done({
+                response: {
+                    status: 201,
+                    headers: { "X-Custom": "from-script", "Content-Type": "text/plain" },
+                    body: "synthetic-201"
+                }
+            });"#,
+        ),
+        ("abort.js", "$done({ abort: true });"),
+        ("retarget.js", &retarget_js),
+        (
+            "text.js",
+            r#"if ($request.headers["x-foo"] !== "old" || $request.headers["X-FOO"] !== "old") {
+                throw new Error("case-insensitive read failed");
+            }
+            $request.headers["X-Foo"] = "patched";
+            $request.headers["X-Added"] = "yes";
+            delete $request.headers["Content-Length"];
+            $done({ headers: $request.headers, body: $request.body + "-world" });"#,
+        ),
+        (
+            "bin.js",
+            r#"if (!$script.binaryBodyMode || !($request.body instanceof Uint8Array) || $request.body.length !== 4) {
+                throw new Error("binary body check failed");
+            }
+            const out = new Uint8Array($request.body.length);
+            for (let i = 0; i < $request.body.length; i++) out[i] = $request.body[i] ^ 0xff;
+            $done({ body: out });"#,
+        ),
+        (
+            "bad-cl.js",
+            r#"$request.headers["content-length"] = "999";
+            $done({ headers: $request.headers, body: "abc" });"#,
+        ),
+        ("limit.js", "$done({});"),
+        (
+            "unlimited.js",
+            r#"if ($request.body.length !== 10485761) {
+                throw new Error("unexpected body length: " + $request.body.length);
+            }
+            $request.headers["X-Unlimited-Len"] = String($request.body.length);
+            $done({ headers: $request.headers });"#,
+        ),
+        (
+            "skip-body.js",
+            r#"if (typeof $request.body !== "undefined") {
+                throw new Error("body should not be passed");
+            }
+            $request.headers["X-Skipped-Body"] = "headers-ok";
+            $done({ headers: $request.headers, body: "should-not-apply" });"#,
+        ),
+        (
+            "debug.js",
+            r#"console.log("中".repeat(200000));
+            for (let i = 2; i <= 18; i++) {
+                console.log("debug-line-" + i);
+            }
+            $done({});"#,
+        ),
+    ];
+
+    // Note: intentionally NO [URL Rewrite], [Header Rewrite], [Body Rewrite],
+    // [Map Local], or [MITM] section anywhere in the profile.
+    let sections = concat!(
+        "[Script]\n",
+        "req-respond = type=http-request, pattern=^http://target\\.test:\\d+/respond$, script-path=respond.js\n",
+        "req-abort = type=http-request, pattern=^http://target\\.test:\\d+/abort$, script-path=abort.js\n",
+        "req-retarget = type=http-request, pattern=^http://target\\.test:\\d+/to-https$, script-path=retarget.js\n",
+        "req-text = type=http-request, pattern=^http://target\\.test:\\d+/text$, script-path=text.js, requires-body=true\n",
+        "req-bin = type=http-request, pattern=^http://target\\.test:\\d+/bin$, script-path=bin.js, requires-body=true, binary-body-mode=true\n",
+        "req-bad-cl = type=http-request, pattern=^http://target\\.test:\\d+/bad-cl$, script-path=bad-cl.js, requires-body=true\n",
+        "req-limit = type=http-request, pattern=^http://target\\.test:\\d+/limit$, script-path=limit.js, requires-body=true, max-size=8\n",
+        "req-unlimited = type=http-request, pattern=^http://target\\.test:\\d+/unlimited$, script-path=unlimited.js, requires-body=true, max-size=-1\n",
+        "req-skip = type=http-request, pattern=^http://target\\.test:\\d+/skip-(chunked|expect)$, script-path=skip-body.js, requires-body=true\n",
+        "req-debug = type=http-request, pattern=^http://target\\.test:\\d+/debug$, script-path=debug.js, debug=true\n",
+    );
+
+    let h = m3b_harness(
+        Profile {
+            hosts: "target.test = 127.0.0.1\ntls-origin.test = 127.0.0.1",
+            rules: "DOMAIN,target.test,DIRECT\nDOMAIN,tls-origin.test,DIRECT",
+            sections,
+            ..Profile::default()
+        },
+        &scripts,
+        &[],
+        EngineShared {
+            roots: Some(tls_fixture.roots()),
+            ..EngineShared::default()
+        },
+        2,
+    )
+    .await;
+
+    // 1. Direct `response` (201, custom header & body, upstream untouched).
+    let ans = plain_get(
+        h.http(),
+        &format!("http://target.test:{plain_port}/respond"),
+        &format!("target.test:{plain_port}"),
+    )
+    .await;
+    assert!(ans.starts_with("HTTP/1.1 201"), "{ans}");
+    assert_eq!(
+        response_header(&ans, "x-custom").as_deref(),
+        Some("from-script"),
+        "{ans}"
+    );
+    assert!(ans.ends_with("synthetic-201"), "{ans}");
+    assert!(
+        plain_seen.lock().unwrap().is_empty(),
+        "upstream must not be dialed"
+    );
+    let rec = record_for_suffix(&h, "/respond").await;
+    assert_eq!(rec.status, RecordStatus::Completed, "{rec:?}");
+    assert_eq!(rec.status_code, Some(201), "{rec:?}");
+    assert!(
+        rec.notes
+            .iter()
+            .any(|n| n == "answered by http-request script `req-respond`"),
+        "{:?}",
+        rec.notes
+    );
+
+    // 2. `abort`: closes connection, record Failed with abort note.
+    let aborted = raw_http_exchange(
+        h.http(),
+        format!(
+            "GET http://target.test:{plain_port}/abort HTTP/1.1\r\nHost: target.test:{plain_port}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        aborted.is_empty(),
+        "aborted request must close without a response: {:?}",
+        String::from_utf8_lossy(&aborted)
+    );
+    assert!(plain_seen.lock().unwrap().is_empty());
+    let rec = record_for_suffix(&h, "/abort").await;
+    assert_eq!(rec.status, RecordStatus::Failed, "{rec:?}");
+    assert!(
+        rec.notes
+            .iter()
+            .any(|n| n.contains("aborted by http-request script")),
+        "{:?}",
+        rec.notes
+    );
+
+    // 3. `url` retarget to loopback `https://` with NO rewrite sections (X2 gone, Host kept).
+    let expected_host = format!("target.test:{plain_port}");
+    let retargeted = plain_get(
+        h.http(),
+        &format!("http://target.test:{plain_port}/to-https"),
+        &expected_host,
+    )
+    .await;
+    assert!(retargeted.starts_with("HTTP/1.1 200"), "{retargeted}");
+    assert!(retargeted.ends_with("from-https-origin"), "{retargeted}");
+    let tls_seen = tls_origin.requests();
+    assert_eq!(tls_seen.len(), 1, "{tls_seen:?}");
+    assert_eq!(tls_seen[0].path, "/https-target");
+    assert_eq!(
+        tls_seen[0]
+            .header("host")
+            .or(tls_seen[0].authority.as_deref()),
+        Some(expected_host.as_str()),
+        "original Host must be preserved on script url retarget: {:?}",
+        tls_seen[0]
+    );
+
+    // 4a. Case-insensitive object headers proxy + text body edit.
+    let text_req = format!(
+        "POST http://target.test:{plain_port}/text HTTP/1.1\r\nHost: target.test:{plain_port}\r\nX-Foo: old\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+    );
+    let ans = String::from_utf8_lossy(&raw_http_exchange(h.http(), text_req.as_bytes()).await)
+        .into_owned();
+    assert!(ans.starts_with("HTTP/1.1 200"), "{ans}");
+    {
+        let seen = plain_seen.lock().unwrap();
+        let req = seen.iter().find(|r| r.path == "/text").expect("text req");
+        assert_eq!(req.method, "POST", "{req:?}");
+        assert_eq!(req.header("x-foo"), Some("patched"), "{req:?}");
+        assert_eq!(
+            req.header_count("x-foo"),
+            1,
+            "case-insensitive write must not leave duplicate keys: {req:?}"
+        );
+        assert_eq!(req.header("x-added"), Some("yes"), "{req:?}");
+        assert_eq!(req.body, b"hello-world", "{req:?}");
+        assert_eq!(req.header("content-length"), Some("11"), "{req:?}");
+    }
+
+    // 4b. `binary-body-mode` `Uint8Array` round-trip.
+    let mut bin_req = format!(
+        "POST http://target.test:{plain_port}/bin HTTP/1.1\r\nHost: target.test:{plain_port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    bin_req.extend_from_slice(&[0x00, 0x80, 0xfe, 0xff]);
+    let ans = String::from_utf8_lossy(&raw_http_exchange(h.http(), &bin_req).await).into_owned();
+    assert!(ans.starts_with("HTTP/1.1 200"), "{ans}");
+    {
+        let seen = plain_seen.lock().unwrap();
+        let req = seen.iter().find(|r| r.path == "/bin").expect("bin req");
+        assert_eq!(req.body, vec![0xff, 0x7f, 0x01, 0x00], "{req:?}");
+    }
+
+    // 5. Mismatched Content-Length fails closed with 502 and specific note.
+    let bad_cl_req = format!(
+        "POST http://target.test:{plain_port}/bad-cl HTTP/1.1\r\nHost: target.test:{plain_port}\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+    );
+    let ans = String::from_utf8_lossy(&raw_http_exchange(h.http(), bad_cl_req.as_bytes()).await)
+        .into_owned();
+    assert!(ans.starts_with("HTTP/1.1 502"), "{ans}");
+    assert!(
+        !plain_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == "/bad-cl"),
+        "invalid Content-Length must never reach upstream"
+    );
+    let rec = record_for_suffix(&h, "/bad-cl").await;
+    assert_eq!(rec.status, RecordStatus::Failed, "{rec:?}");
+    assert!(
+        rec.notes
+            .iter()
+            .any(|n| n.contains("Content-Length does not match the body")),
+        "{:?}",
+        rec.notes
+    );
+
+    // 6a. `max-size=8` rejects 16-byte upload before dialing upstream.
+    let over_req = format!(
+        "POST http://target.test:{plain_port}/limit HTTP/1.1\r\nHost: target.test:{plain_port}\r\nContent-Length: 16\r\nConnection: close\r\n\r\n0123456789abcdef"
+    );
+    let over_ans = raw_http_exchange(h.http(), over_req.as_bytes()).await;
+    assert!(
+        over_ans.is_empty(),
+        "over max-size should close connection: {:?}",
+        String::from_utf8_lossy(&over_ans)
+    );
+    assert!(
+        !plain_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == "/limit"),
+        "over-limit request must not dial upstream"
+    );
+    let rec = record_for_suffix(&h, "/limit").await;
+    assert_eq!(rec.status, RecordStatus::Failed, "{rec:?}");
+    assert!(
+        rec.notes
+            .iter()
+            .any(|n| n == "http-request script `req-limit`: the request body is over 8 bytes"),
+        "{:?}",
+        rec.notes
+    );
+
+    // 6b. `max-size=-1` passes a body over the 10 MiB default limit (10 MiB + 1).
+    let big_len = 10 * 1024 * 1024 + 1;
+    let mut big_req = format!(
+        "POST http://target.test:{plain_port}/unlimited HTTP/1.1\r\nHost: target.test:{plain_port}\r\nContent-Length: {big_len}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    big_req.resize(big_req.len() + big_len, b'a');
+    let ans = String::from_utf8_lossy(&raw_http_exchange(h.http(), &big_req).await).into_owned();
+    assert!(ans.starts_with("HTTP/1.1 200"), "{ans}");
+    {
+        let seen = plain_seen.lock().unwrap();
+        let req = seen
+            .iter()
+            .find(|r| r.path == "/unlimited")
+            .expect("unlimited req");
+        assert_eq!(req.header("x-unlimited-len"), Some("10485761"), "{req:?}");
+        assert_eq!(req.body.len(), big_len);
+    }
+
+    // 7a. Chunked upload: body skipped for script, header changes still apply.
+    let chunked_req = format!(
+        "POST http://target.test:{plain_port}/skip-chunked HTTP/1.1\r\nHost: target.test:{plain_port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\nchunk-data\r\n0\r\n\r\n"
+    );
+    let ans = String::from_utf8_lossy(&raw_http_exchange(h.http(), chunked_req.as_bytes()).await)
+        .into_owned();
+    assert!(ans.starts_with("HTTP/1.1 200"), "{ans}");
+    {
+        let seen = plain_seen.lock().unwrap();
+        let req = seen
+            .iter()
+            .find(|r| r.path == "/skip-chunked" && r.body == b"chunk-data")
+            .expect("chunked req");
+        assert_eq!(req.header("x-skipped-body"), Some("headers-ok"), "{req:?}");
+    }
+    let rec = record_for_suffix(&h, "/skip-chunked").await;
+    assert!(
+        rec.notes
+            .iter()
+            .any(|n| n.contains("so the body was not given to the script")),
+        "{:?}",
+        rec.notes
+    );
+    assert!(
+        rec.notes.iter().any(|n| n.contains(
+            "the body it gave back was not applied, because the body was not buffered for it"
+        )),
+        "{:?}",
+        rec.notes
+    );
+
+    // 7b. `Expect: 100-continue` upload: body skipped for script, header changes still apply.
+    let mut s = TcpStream::connect(h.http()).await.unwrap();
+    let expect_body = b"expect-body";
+    s.write_all(
+        format!(
+            "POST http://target.test:{plain_port}/skip-expect HTTP/1.1\r\nHost: target.test:{plain_port}\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            expect_body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let cont = read_head(&mut s).await;
+    assert!(cont.starts_with("HTTP/1.1 100 Continue"), "{cont}");
+    s.write_all(expect_body).await.unwrap();
+    let ans = read_response(&mut s).await;
+    assert!(ans.starts_with("HTTP/1.1 200"), "{ans}");
+    drop(s);
+    {
+        let seen = plain_seen.lock().unwrap();
+        let req = seen
+            .iter()
+            .find(|r| r.path == "/skip-expect" && r.body == expect_body)
+            .expect("expect req");
+        assert_eq!(req.header("x-skipped-body"), Some("headers-ok"), "{req:?}");
+    }
+    let rec = record_for_suffix(&h, "/skip-expect").await;
+    assert!(
+        rec.notes
+            .iter()
+            .any(|n| n.contains("so the body was not given to the script")),
+        "{:?}",
+        rec.notes
+    );
+    assert!(
+        rec.notes.iter().any(|n| n.contains(
+            "the body it gave back was not applied, because the body was not buffered for it"
+        )),
+        "{:?}",
+        rec.notes
+    );
+
+    // 8. `debug=true` script logs 18 lines (first > 512 KiB multibyte): 16 lines + `… 2 more lines`.
+    let ans = plain_get(
+        h.http(),
+        &format!("http://target.test:{plain_port}/debug"),
+        &format!("target.test:{plain_port}"),
+    )
+    .await;
+    assert!(ans.starts_with("HTTP/1.1 200"), "{ans}");
+    let rec = record_for_suffix(&h, "/debug").await;
+    let prefix = "http-request script `req-debug`: ";
+    let debug_notes: Vec<&str> = rec
+        .notes
+        .iter()
+        .filter_map(|n| n.strip_prefix(prefix))
+        .collect();
+    assert_eq!(debug_notes.len(), 17, "{debug_notes:?}");
+    assert!(
+        debug_notes[0].starts_with("中中中") && debug_notes[0].ends_with(" [truncated]"),
+        "multibyte line must truncate cleanly on a char boundary"
+    );
+    assert!(
+        !debug_notes[0].ends_with(" [truncated] [truncated]"),
+        "truncated line must not be truncated twice"
+    );
+    assert_eq!(
+        debug_notes[0].len(),
+        (512 * 1024 / 3) * 3 + " [truncated]".len()
+    );
+    for i in 2..=16 {
+        assert_eq!(debug_notes[i - 1], format!("debug-line-{i}"));
+    }
+    assert_eq!(debug_notes[16], "… 2 more lines");
+
+    h.engine.stop_scripts().await;
+}
+
+/// Real QuickJS `http-response` end-to-end coverage (`phase 5 M3 design 13`,
+/// overall design 13 item 5): `[Body Rewrite]` runs before `http-response`,
+/// upstream `gzip` is decompressed for the script and `Content-Encoding` is
+/// dropped on body replacement, `status`/`headers`/`body` edits & `abort`,
+/// returning `body` when `requires-body=false` aborts with the exact note, and
+/// an HTTP/2 MITM `204 No Content` matching both `[Body Rewrite]` and an
+/// `http-response` script completes without hanging or erroring.
+#[tokio::test]
+async fn m3b_http_response_script_body_rewrite_order_gzip_abort_and_h2_empty_body() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let plain = TestServer::spawn().await;
+    plain.set("/order", "orig-token");
+    plain.set_header("/order", "content-type", "text/plain");
+    plain.set_validators("/order", false);
+
+    plain.set("/gzip", m3b_gzipped(b"hello-gzip"));
+    plain.set_header("/gzip", "content-encoding", "gzip");
+    plain.set_header("/gzip", "content-type", "text/plain");
+    plain.set_validators("/gzip", false);
+
+    plain.set("/resp-abort", "must-not-reach-client");
+    plain.set_validators("/resp-abort", false);
+
+    plain.set("/no-req-body", "plain");
+    plain.set_validators("/no-req-body", false);
+    let plain_port = origin_addr(&plain).port();
+
+    let origin_tls = TlsFixture::new(&["origin.test"]);
+    let h2_origin = TestServer::spawn_tls_with(origin_tls.acceptor(false)).await;
+    h2_origin.set("/h2-204", "");
+    h2_origin.set_status("/h2-204", 204);
+    h2_origin.set_validators("/h2-204", false);
+    let h2_port = origin_addr(&h2_origin).port();
+
+    let mitm = TlsFixture::with_ca_name("rurge test m3b MITM CA", &[]);
+
+    let scripts: Vec<(&str, &str)> = vec![
+        (
+            "resp-order.js",
+            r#"if ($response.body !== "rewritten-token") {
+                $done({ status: 599, body: "unexpected:" + String($response.body) });
+            } else {
+                $response.headers["X-Resp-Order"] = "after-body-rewrite";
+                $done({
+                    status: 202,
+                    headers: $response.headers,
+                    body: $response.body + "+script"
+                });
+            }"#,
+        ),
+        (
+            "resp-gzip.js",
+            r#"if ($response.body !== "hello-gzip" || $response.headers["content-encoding"] !== "gzip") {
+                $done({ status: 599, body: "bad-gzip:" + String($response.body) });
+            } else {
+                $done({ body: "unzipped-by-script" });
+            }"#,
+        ),
+        ("resp-abort.js", "$done({ abort: true });"),
+        ("resp-no-body.js", r#"$done({ body: "illegal-body" });"#),
+        (
+            "resp-h2-204.js",
+            r#"if ($response.status !== 204 || typeof $response.body !== "undefined") {
+                $done({ abort: true });
+            } else {
+                $response.headers["X-H2-204"] = "script-ok";
+                $done({ headers: $response.headers });
+            }"#,
+        ),
+    ];
+
+    let sections = format!(
+        "[MITM]\nhostname = origin.test:{h2_port}\nh2 = true\nca-p12 = {}\nca-passphrase = pw\n\
+         [Body Rewrite]\n\
+         http-response ^http://target\\.test:\\d+/order$ orig rewritten\n\
+         http-response ^https://origin\\.test(?::\\d+)?/h2-204$ foo bar\n\
+         [Script]\n\
+         resp-order = type=http-response, pattern=^http://target\\.test:\\d+/order$, script-path=resp-order.js, requires-body=true\n\
+         resp-gzip = type=http-response, pattern=^http://target\\.test:\\d+/gzip$, script-path=resp-gzip.js, requires-body=true\n\
+         resp-abort = type=http-response, pattern=^http://target\\.test:\\d+/resp-abort$, script-path=resp-abort.js\n\
+         resp-no-body = type=http-response, pattern=^http://target\\.test:\\d+/no-req-body$, script-path=resp-no-body.js, requires-body=false\n\
+         resp-h2-204 = type=http-response, pattern=^https://origin\\.test(?::\\d+)?/h2-204$, script-path=resp-h2-204.js, requires-body=true\n",
+        mitm.ca_p12_base64("pw")
+    );
+
+    let h = m3b_harness(
+        Profile {
+            hosts: "target.test = 127.0.0.1\norigin.test = 127.0.0.1",
+            rules: "DOMAIN,target.test,DIRECT\nDOMAIN,origin.test,DIRECT",
+            sections: &sections,
+            ..Profile::default()
+        },
+        &scripts,
+        &[],
+        EngineShared {
+            roots: Some(origin_tls.roots()),
+            sniff_wait: Duration::from_millis(300),
+            ..EngineShared::default()
+        },
+        2,
+    )
+    .await;
+
+    // 1. `[Body Rewrite]` runs first, then `http-response` edits status/headers/body.
+    let ans = plain_get(
+        h.http(),
+        &format!("http://target.test:{plain_port}/order"),
+        &format!("target.test:{plain_port}"),
+    )
+    .await;
+    assert!(ans.starts_with("HTTP/1.1 202"), "{ans}");
+    assert_eq!(
+        response_header(&ans, "x-resp-order").as_deref(),
+        Some("after-body-rewrite"),
+        "{ans}"
+    );
+    assert!(ans.ends_with("rewritten-token+script"), "{ans}");
+
+    // 2. Upstream gzip is decompressed for the script, and Content-Encoding is removed.
+    let ans = plain_get(
+        h.http(),
+        &format!("http://target.test:{plain_port}/gzip"),
+        &format!("target.test:{plain_port}"),
+    )
+    .await;
+    assert!(ans.starts_with("HTTP/1.1 200"), "{ans}");
+    assert_eq!(
+        response_header(&ans, "content-encoding"),
+        None,
+        "Content-Encoding must be stripped when script replaces decoded body: {ans}"
+    );
+    assert!(ans.ends_with("unzipped-by-script"), "{ans}");
+
+    // 3. `http-response` abort closes connection and marks record Failed.
+    let aborted = raw_http_exchange(
+        h.http(),
+        format!(
+            "GET http://target.test:{plain_port}/resp-abort HTTP/1.1\r\nHost: target.test:{plain_port}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        aborted.is_empty(),
+        "aborted response must close without passing upstream body: {:?}",
+        String::from_utf8_lossy(&aborted)
+    );
+    let rec = record_for_suffix(&h, "/resp-abort").await;
+    assert_eq!(rec.status, RecordStatus::Failed, "{rec:?}");
+    assert!(
+        rec.notes
+            .iter()
+            .any(|n| n == "aborted by http-response script `resp-abort`"),
+        "{:?}",
+        rec.notes
+    );
+
+    // 4. `requires-body=false` returning `body` aborts with the exact note.
+    let illegal = raw_http_exchange(
+        h.http(),
+        format!(
+            "GET http://target.test:{plain_port}/no-req-body HTTP/1.1\r\nHost: target.test:{plain_port}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        illegal.is_empty(),
+        "body without requires-body must abort connection: {:?}",
+        String::from_utf8_lossy(&illegal)
+    );
+    let rec = record_for_suffix(&h, "/no-req-body").await;
+    assert_eq!(rec.status, RecordStatus::Failed, "{rec:?}");
+    assert!(
+        rec.notes
+            .iter()
+            .any(|n| n.contains("gave back a body without requires-body")),
+        "{:?}",
+        rec.notes
+    );
+
+    // 5. HTTP/2 over MITM `204 No Content` matching both `[Body Rewrite]` and `http-response`.
+    let tunnel = connect_via_socks5(h.socks(), "origin.test", h2_port).await;
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_root_certificates(mitm.roots())
+    .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let server_name =
+        rustls::pki_types::ServerName::try_from("origin.test".to_string()).expect("name");
+    let tls = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(server_name, tunnel),
+    )
+    .await
+    .expect("TLS handshake within bound")
+    .expect("MITM handshake succeeds");
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake(TokioIo::new(tls))
+        .await
+        .expect("h2 handshake");
+    let conn_task = tokio::spawn(conn);
+    let req = hyper::Request::builder()
+        .method(hyper::Method::GET)
+        .uri("https://origin.test/h2-204")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), sender.send_request(req))
+        .await
+        .expect("h2 204 response must not hang")
+        .expect("h2 204 succeeds");
+    assert_eq!(resp.status(), hyper::StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.headers().get("x-h2-204").and_then(|v| v.to_str().ok()),
+        Some("script-ok")
+    );
+    let body = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+        .await
+        .expect("h2 204 body ends")
+        .expect("body collect")
+        .to_bytes();
+    assert!(body.is_empty(), "{body:?}");
+    drop(sender);
+    tokio::time::timeout(Duration::from_secs(5), conn_task)
+        .await
+        .expect("h2 conn ends")
+        .expect("task ok")
+        .expect("h2 clean close");
+
+    let h2_seen = h2_origin.requests();
+    assert_eq!(h2_seen.len(), 1, "{h2_seen:?}");
+    assert_eq!(h2_seen[0].version, "HTTP/2.0");
+    let rec = record_for_suffix(&h, "/h2-204").await;
+    assert_eq!(rec.status, RecordStatus::Completed, "{rec:?}");
+    assert_eq!(rec.status_code, Some(204), "{rec:?}");
+    assert!(
+        rec.notes
+            .iter()
+            .any(|n| n == "http-response script `resp-h2-204` changed the headers"),
+        "{:?}",
+        rec.notes
+    );
+
+    h.engine.stop_scripts().await;
+}
+
+/// Real QuickJS `SCRIPT` rule and `[Host] script:` end-to-end coverage
+/// (`phase 5 M3 design 13`, `phase 5 M4 design 7.4`):
+/// - `SCRIPT` with `requires-resolve` reads `$request.dnsResult` and switches
+///   policies;
+/// - duplicate `SCRIPT` rule names in one evaluation execute only once
+///   (counted via `$persistentStore`);
+/// - `[Host] script:` caches addresses with `ttl` (`source == "script:<name>"`
+///   in `resolver.cache_snapshot()`, second lookup hits cache without running),
+///   runs every time without `ttl`, and falls back to standard DNS on `{}`;
+/// - with `concurrency = 1` and the single worker occupied,
+///   `EngineScriptHost::http_request` skips both `SCRIPT` and `[Host] script:`
+///   via `IN_SCRIPT_HTTP` without deadlocking.
+#[tokio::test]
+async fn m3b_rule_and_dns_scripts_with_cache_requires_resolve_and_reentrancy_guard() {
+    use rurge_config::EventName;
+    use rurge_dns::LookupOpts;
+    use rurge_script::host::{HttpMethod, HttpRequest, HttpRunBudget, ScriptCaller, ScriptHost};
+    use rurge_script::store::{Identity, Store};
+
+    let origin_a = TestServer::spawn().await;
+    origin_a.set("/hit", "from-a");
+    let origin_b = TestServer::spawn().await;
+    origin_b.set("/hit", "from-b");
+    let reenter_origin = TestServer::spawn().await;
+    reenter_origin.set("/ok", "reenter-ok");
+    let reenter_port = origin_addr(&reenter_origin).port();
+
+    let proxy_a = FakeSocks5::spawn(Socks5Script {
+        connect_to: Some(origin_addr(&origin_a)),
+        ..Socks5Script::default()
+    })
+    .await;
+    let proxy_b = FakeSocks5::spawn(Socks5Script {
+        connect_to: Some(origin_addr(&origin_b)),
+        ..Socks5Script::default()
+    })
+    .await;
+
+    let scripts: Vec<(&str, &str)> = vec![
+        (
+            "pick-by-dns.js",
+            r#"const v4 = ($request.dnsResult && $request.dnsResult.v4Addresses) || [];
+            $done({ matched: v4.indexOf("127.0.0.10") !== -1 });"#,
+        ),
+        (
+            "count-once.js",
+            r#"const n = Number($persistentStore.read("count-once-runs") || "0") + 1;
+            $persistentStore.write(String(n), "count-once-runs");
+            $done({ matched: false });"#,
+        ),
+        (
+            "dns-cached.js",
+            r#"const n = Number($persistentStore.read("dns-cached-runs") || "0") + 1;
+            $persistentStore.write(String(n), "dns-cached-runs");
+            $done({ address: "127.0.0.11", ttl: 60 });"#,
+        ),
+        (
+            "dns-uncached.js",
+            r#"const n = Number($persistentStore.read("dns-uncached-runs") || "0") + 1;
+            $persistentStore.write(String(n), "dns-uncached-runs");
+            $done({ address: "127.0.0.22" });"#,
+        ),
+        (
+            "dns-fallback.js",
+            r#"const n = Number($persistentStore.read("dns-fallback-runs") || "0") + 1;
+            $persistentStore.write(String(n), "dns-fallback-runs");
+            $done({});"#,
+        ),
+        (
+            "rule-reenter.js",
+            r#"$persistentStore.write("ran", "rule-reenter-runs");
+            $done({ matched: true });"#,
+        ),
+        (
+            "dns-reenter.js",
+            r#"$persistentStore.write("ran", "dns-reenter-runs");
+            $done({ address: "127.0.0.99" });"#,
+        ),
+        (
+            "occupy.js",
+            r#"$persistentStore.write("busy", "occupy-slot");
+            setTimeout(() => $done(), 10000);"#,
+        ),
+    ];
+
+    let proxies = format!(
+        "A = socks5, 127.0.0.1, {}\nB = socks5, 127.0.0.1, {}",
+        proxy_a.addr().port(),
+        proxy_b.addr().port()
+    );
+    let hosts = concat!(
+        "cached-dns.test = script:dns-cached\n",
+        "uncached-dns.test = script:dns-uncached\n",
+        "fallback-dns.test = script:dns-fallback\n",
+        "reenter.test = script:dns-reenter\n",
+    );
+    let rules = concat!(
+        "AND,((DOMAIN,reenter.test),(SCRIPT,rule-reenter)),REJECT\n",
+        "DOMAIN,reenter.test,DIRECT\n",
+        "AND,((DOMAIN,twice.test),(SCRIPT,count-once)),A\n",
+        "AND,((DOMAIN,twice.test),(SCRIPT,count-once)),B\n",
+        "DOMAIN,twice.test,B\n",
+        "SCRIPT,pick-by-dns,A,requires-resolve\n",
+        "DOMAIN,resolved-a.test,B\n",
+        "DOMAIN,resolved-b.test,B\n",
+    );
+    let sections = concat!(
+        "[Script]\n",
+        "pick-by-dns = type=rule, script-path=pick-by-dns.js\n",
+        "count-once = type=rule, script-path=count-once.js\n",
+        "dns-cached = type=dns, script-path=dns-cached.js\n",
+        "dns-uncached = type=dns, script-path=dns-uncached.js\n",
+        "dns-fallback = type=dns, script-path=dns-fallback.js\n",
+        "rule-reenter = type=rule, script-path=rule-reenter.js\n",
+        "dns-reenter = type=dns, script-path=dns-reenter.js\n",
+        "occupy = type=event, event-name=engine-started, script-path=occupy.js, timeout=30\n",
+    );
+
+    // Concurrency = 1 to prove IN_SCRIPT_HTTP never queues onto the single worker.
+    let h = m3b_harness(
+        Profile {
+            proxies: &proxies,
+            hosts,
+            rules,
+            sections,
+            ..Profile::default()
+        },
+        &scripts,
+        &[
+            ("resolved-a.test", &["127.0.0.10"]),
+            ("resolved-b.test", &["127.0.0.20"]),
+            ("twice.test", &["127.0.0.1"]),
+            ("fallback-dns.test", &["127.0.0.44"]),
+            ("reenter.test", &["127.0.0.1"]),
+        ],
+        EngineShared::default(),
+        1,
+    )
+    .await;
+
+    let store = Store::open(h.dir.path().join("data").join("scripts").join("store"));
+    let read_store = |key: &str| store.read(&Identity::key(key).unwrap());
+
+    // 1. `SCRIPT` with `requires-resolve` reads `$request.dnsResult` and picks A vs B.
+    let ans_a = plain_get(h.http(), "http://resolved-a.test/hit", "resolved-a.test").await;
+    assert!(
+        ans_a.starts_with("HTTP/1.1 200") && ans_a.ends_with("from-a"),
+        "{ans_a}"
+    );
+    let rec_a = record_for_suffix(&h, "resolved-a.test/hit").await;
+    assert_eq!(rec_a.policy, ["A"], "{rec_a:?}");
+    assert!(
+        rec_a
+            .notes
+            .iter()
+            .any(|n| n == "SCRIPT `pick-by-dns`: matched"),
+        "{:?}",
+        rec_a.notes
+    );
+
+    let ans_b = plain_get(h.http(), "http://resolved-b.test/hit", "resolved-b.test").await;
+    assert!(
+        ans_b.starts_with("HTTP/1.1 200") && ans_b.ends_with("from-b"),
+        "{ans_b}"
+    );
+    let rec_b = record_for_suffix(&h, "resolved-b.test/hit").await;
+    assert_eq!(rec_b.policy, ["B"], "{rec_b:?}");
+    assert!(
+        rec_b
+            .notes
+            .iter()
+            .any(|n| n == "SCRIPT `pick-by-dns`: not matched"),
+        "{:?}",
+        rec_b.notes
+    );
+
+    // 2. Same `SCRIPT` rule appearing twice in one evaluation runs only once.
+    let ans_t1 = plain_get(h.http(), "http://twice.test/hit", "twice.test").await;
+    assert!(
+        ans_t1.starts_with("HTTP/1.1 200") && ans_t1.ends_with("from-b"),
+        "{ans_t1}"
+    );
+    assert_eq!(
+        read_store("count-once-runs").as_deref(),
+        Some("1"),
+        "duplicate SCRIPT rule in one evaluation must run once"
+    );
+    let ans_t2 = plain_get(h.http(), "http://twice.test/hit", "twice.test").await;
+    assert!(
+        ans_t2.starts_with("HTTP/1.1 200") && ans_t2.ends_with("from-b"),
+        "{ans_t2}"
+    );
+    assert_eq!(
+        read_store("count-once-runs").as_deref(),
+        Some("2"),
+        "a new evaluation must run the SCRIPT rule again"
+    );
+
+    // 3. `[Host] script:` caching with ttl, uncached without ttl, and `{}` fallback.
+    let resolver = h.engine.resolver();
+
+    let first_cached = resolver
+        .lookup("cached-dns.test", LookupOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        first_cached.v4,
+        vec!["127.0.0.11".parse::<std::net::Ipv4Addr>().unwrap()]
+    );
+    assert_eq!(read_store("dns-cached-runs").as_deref(), Some("1"));
+    let snapshot = resolver.cache_snapshot();
+    let cached_entry = snapshot
+        .iter()
+        .find(|e| e.name == "cached-dns.test")
+        .expect("cached-dns.test must be in cache_snapshot");
+    assert_eq!(cached_entry.source, "script:dns-cached");
+    assert_eq!(
+        cached_entry.v4,
+        vec!["127.0.0.11".parse::<std::net::Ipv4Addr>().unwrap()]
+    );
+    let second_cached = resolver
+        .lookup("cached-dns.test", LookupOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(second_cached.v4, first_cached.v4);
+    assert_eq!(
+        read_store("dns-cached-runs").as_deref(),
+        Some("1"),
+        "cached script DNS entry must not re-run script"
+    );
+
+    let first_uncached = resolver
+        .lookup("uncached-dns.test", LookupOpts::default())
+        .await
+        .unwrap();
+    let second_uncached = resolver
+        .lookup("uncached-dns.test", LookupOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        first_uncached.v4,
+        vec!["127.0.0.22".parse::<std::net::Ipv4Addr>().unwrap()]
+    );
+    assert_eq!(second_uncached.v4, first_uncached.v4);
+    assert_eq!(
+        read_store("dns-uncached-runs").as_deref(),
+        Some("2"),
+        "DNS script without ttl must run on every lookup"
+    );
+    assert!(
+        !resolver
+            .cache_snapshot()
+            .iter()
+            .any(|e| e.name == "uncached-dns.test"),
+        "DNS script without ttl must not enter cache"
+    );
+
+    let fallback = resolver
+        .lookup("fallback-dns.test", LookupOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback.v4,
+        vec!["127.0.0.44".parse::<std::net::Ipv4Addr>().unwrap()],
+        "empty object from DNS script must fall back to standard resolution"
+    );
+    assert_eq!(read_store("dns-fallback-runs").as_deref(), Some("1"));
+
+    // 4. Concurrency=1 reentrancy guard: occupy the sole worker, then run
+    //    `EngineScriptHost::http_request` hitting both `SCRIPT` and `[Host] script:`.
+    let mut handles = h.engine.fire_script_event(EventName::EngineStarted);
+    assert_eq!(handles.len(), 1);
+    let occupy_handle = handles.pop().unwrap();
+    wait_until("occupy script to hold sole worker slot", || {
+        read_store("occupy-slot").as_deref() == Some("busy")
+    })
+    .await;
+
+    let host = h.engine.script_host(None);
+    let caller = ScriptCaller {
+        name: Arc::from("occupy"),
+        session_id: Arc::from("01234567"),
+        reach: rurge_config::Reach::Anywhere,
+        is_notification_event: false,
+    };
+    let budget = HttpRunBudget::new();
+    let req = HttpRequest::new(
+        HttpMethod::Get,
+        format!("http://reenter.test:{reenter_port}/ok"),
+    );
+    let resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        host.http_request(&caller, &budget, req),
+    )
+    .await
+    .expect("IN_SCRIPT_HTTP must skip SCRIPT and [Host] script: without deadlocking")
+    .expect("http_request succeeds via standard fallback");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"reenter-ok");
+    assert_eq!(read_store("rule-reenter-runs"), None);
+    assert_eq!(read_store("dns-reenter-runs"), None);
+
+    let rec = record_for_suffix(&h, "/ok").await;
+    assert!(
+        rec.notes.iter().any(|n| n
+            == "SCRIPT `rule-reenter`: ended without effect (skipped inside script request), treated as no match"),
+        "{:?}",
+        rec.notes
+    );
+
+    h.engine.stop_scripts().await;
+    assert_eq!(occupy_handle.await, rurge_engine::ScriptOutcome::Cancelled);
+}

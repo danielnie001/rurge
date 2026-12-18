@@ -10286,6 +10286,350 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
             assert!(!start_log.contains("S3CR3T"), "{start_log}");
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn daemon_runs_http_rule_and_dns_scripts_and_offline_cli_behaviors() {
+            use rurge_dns::testing::MockDns;
+
+            let mock_dns = MockDns::spawn().await;
+            mock_dns.set("hooked.test", &["127.0.0.55"], &[], 60);
+
+            let origin = TestServer::spawn().await;
+            origin.set("/echo", "origin-body");
+            origin.set_header("/echo", "content-type", "text/plain");
+            origin.set_validators("/echo", false);
+            let origin_port = origin.url("/").port().unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let data = root.join("data");
+            let daemon_logs_dir = root.join("daemon-logs");
+            std::fs::create_dir_all(&daemon_logs_dir).unwrap();
+
+            std::fs::write(
+                root.join("dns.js"),
+                "$done({ address: \"127.0.0.1\", ttl: 120 });\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("rule.js"),
+                "$done({ matched: $request.hostname === \"hooked.test\" });\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("req.js"),
+                concat!(
+                    "if ($argument !== \"token=S3CR3T-req\") { throw new Error(\"bad argument\"); }\n",
+                    "$request.headers[\"X-Req-Script\"] = \"applied\";\n",
+                    "$done({ headers: $request.headers });\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("resp.js"),
+                concat!(
+                    "$response.headers[\"X-Resp-Script\"] = \"patched\";\n",
+                    "$done({ headers: $response.headers, body: $response.body + \":rewritten\" });\n",
+                ),
+            )
+            .unwrap();
+
+            let conf = root.join("t.conf");
+            std::fs::write(
+                &conf,
+                format!(
+                    "[General]\n\
+                     http-listen = 127.0.0.1:0\n\
+                     socks5-listen = 127.0.0.1:0\n\
+                     http-api = testkey@127.0.0.1:0\n\
+                     dns-server = {}\n\
+                     ipv6 = false\n\
+                     [Host]\n\
+                     hooked.test = script:dns-hook\n\
+                     [Rule]\n\
+                     SCRIPT,rule-hook,DIRECT\n\
+                     FINAL,REJECT\n\
+                     [Script]\n\
+                     dns-hook = type=dns, script-path=dns.js\n\
+                     rule-hook = type=rule, script-path=rule.js\n\
+                     req-hook = type=http-request, pattern=^http://hooked\\.test:\\d+/echo$, script-path=req.js, argument=\"token=S3CR3T-req\"\n\
+                     resp-hook = type=http-response, pattern=^http://hooked\\.test:\\d+/echo$, script-path=resp.js, requires-body=true\n",
+                    mock_dns.addr()
+                ),
+            )
+            .unwrap();
+
+            // 1. Offline `rurge check`: exit 0, no W0013, no W0027, no secret leak.
+            let conf_check = conf.clone();
+            let data_check = data.clone();
+            let check_out = tokio::task::spawn_blocking(move || {
+                rurge_command()
+                    .args(["check", "-c"])
+                    .arg(&conf_check)
+                    .arg("--data-dir")
+                    .arg(&data_check)
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            let check_stdout = String::from_utf8_lossy(&check_out.stdout).into_owned();
+            let check_stderr = String::from_utf8_lossy(&check_out.stderr).into_owned();
+            assert!(
+                check_out.status.success(),
+                "rurge check failed: stdout={check_stdout} stderr={check_stderr}"
+            );
+            assert!(check_stdout.contains("0 error(s)"), "{check_stdout}");
+            assert!(!check_stdout.contains("W0013"), "{check_stdout}");
+            assert!(!check_stdout.contains("W0027"), "{check_stdout}");
+            assert!(!check_stderr.contains("W0013"), "{check_stderr}");
+            assert!(!check_stderr.contains("W0027"), "{check_stderr}");
+            assert!(!check_stdout.contains("S3CR3T"), "{check_stdout}");
+            assert!(!check_stderr.contains("S3CR3T"), "{check_stderr}");
+
+            // 2. Offline `rurge rule match --explain`: reports daemon-only SCRIPT note.
+            let conf_rule = conf.clone();
+            let data_rule = data.clone();
+            let rule_out = tokio::task::spawn_blocking(move || {
+                rurge_command()
+                    .args(["rule", "match", "-c"])
+                    .arg(&conf_rule)
+                    .arg("--data-dir")
+                    .arg(&data_rule)
+                    .args(["--no-network", "hooked.test", "--explain"])
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            let rule_stdout = String::from_utf8_lossy(&rule_out.stdout).into_owned();
+            let rule_stderr = String::from_utf8_lossy(&rule_out.stderr).into_owned();
+            assert!(
+                rule_out.status.success(),
+                "rurge rule match failed: stdout={rule_stdout} stderr={rule_stderr}"
+            );
+            assert!(
+                rule_stdout
+                    .contains("SCRIPT rules run only in the rurge daemon; treated as no match"),
+                "missing daemon-only SCRIPT note: stdout={rule_stdout} stderr={rule_stderr}"
+            );
+
+            // 3. Offline `rurge dns lookup --trace`: reports daemon-only [Host] script note, no W0027.
+            let conf_dns = conf.clone();
+            let data_dns = data.clone();
+            let dns_out = tokio::task::spawn_blocking(move || {
+                rurge_command()
+                    .args(["dns", "lookup", "-c"])
+                    .arg(&conf_dns)
+                    .arg("--data-dir")
+                    .arg(&data_dns)
+                    .args(["--no-network", "--trace", "hooked.test"])
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            let dns_stdout = String::from_utf8_lossy(&dns_out.stdout).into_owned();
+            let dns_stderr = String::from_utf8_lossy(&dns_out.stderr).into_owned();
+            assert!(
+                dns_out.status.success(),
+                "rurge dns lookup failed: stdout={dns_stdout} stderr={dns_stderr}"
+            );
+            assert!(
+                dns_stderr.contains(
+                    "[Host] `hooked.test`: scripts run only in the rurge daemon; resolved without the script"
+                ),
+                "missing daemon-only [Host] script trace: stdout={dns_stdout} stderr={dns_stderr}"
+            );
+            assert!(!dns_stdout.contains("W0027"), "{dns_stdout}");
+            assert!(!dns_stderr.contains("W0027"), "{dns_stderr}");
+            assert!(dns_stdout.contains("127.0.0.55"), "{dns_stdout}");
+
+            // 4. Real `rurge run` daemon executing all four script hooks end to end.
+            let mut cmd = rurge_run(&conf, &data);
+            cmd.args(["--log-level", "info"])
+                .arg("--log-file")
+                .arg(daemon_logs_dir.join("rurge.log"));
+            let (mut daemon, errors) =
+                tokio::task::spawn_blocking(move || spawn_command_reading_stderr(cmd))
+                    .await
+                    .unwrap();
+            let api = api_port(&daemon);
+            let http_port = daemon.http;
+
+            let url = format!("http://hooked.test:{origin_port}/echo");
+            let response = http_get_off_the_runtime(http_port, &url, "").await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(
+                response
+                    .to_ascii_lowercase()
+                    .contains("x-resp-script: patched"),
+                "missing response script header: {response}"
+            );
+            assert!(
+                response.ends_with("origin-body:rewritten"),
+                "missing response script body rewrite: {response}"
+            );
+
+            let seen = origin.requests();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(
+                seen[0].header("x-req-script"),
+                Some("applied"),
+                "missing request script header at origin: {:?}",
+                seen[0]
+            );
+
+            // Check GET /v1/requests/recent contains notes from all hooks and no secret.
+            let recent_body = tokio::task::spawn_blocking(move || {
+                let mut captured = String::new();
+                wait_until("recent request record with script notes", || {
+                    let (status, body) =
+                        api_call(api, "GET", "/v1/requests/recent", "testkey", None);
+                    if status != 200 {
+                        return false;
+                    }
+                    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
+                        return false;
+                    };
+                    let found = parsed["requests"].as_array().is_some_and(|reqs| {
+                        reqs.iter().any(|r| {
+                            r["url"].as_str().is_some_and(|u| u.ends_with("/echo"))
+                                && r["status"] == "completed"
+                        })
+                    });
+                    if found {
+                        captured = body;
+                    }
+                    found
+                });
+                captured
+            })
+            .await
+            .unwrap();
+            assert!(!recent_body.contains("S3CR3T"), "{recent_body}");
+            let recent_json: Value = serde_json::from_str(&recent_body).unwrap();
+            let rec = recent_json["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/echo")))
+                .expect("request record for /echo");
+            let notes: Vec<&str> = rec["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(
+                notes.contains(&"SCRIPT `rule-hook`: matched"),
+                "missing SCRIPT rule note: {notes:?}"
+            );
+            assert!(
+                notes.contains(&"http-request script `req-hook` changed the headers"),
+                "missing http-request note: {notes:?}"
+            );
+            assert!(
+                notes.contains(&"http-response script `resp-hook` changed the headers, body"),
+                "missing http-response note: {notes:?}"
+            );
+
+            // Check GET /v1/dns contains `script:dns-hook` cache entry and no secret.
+            let (dns_status, dns_api_body) = tokio::task::spawn_blocking(move || {
+                api_call(api, "GET", "/v1/dns", "testkey", None)
+            })
+            .await
+            .unwrap();
+            assert_eq!(dns_status, 200, "{dns_api_body}");
+            assert!(!dns_api_body.contains("S3CR3T"), "{dns_api_body}");
+            let dns_json: Value = serde_json::from_str(&dns_api_body).unwrap();
+            let dns_entry = dns_json["dnsCache"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["domain"] == "hooked.test")
+                .expect("hooked.test must be cached in GET /v1/dns");
+            assert_eq!(dns_entry["server"], "script:dns-hook", "{dns_json:#}");
+            assert_eq!(dns_entry["data"], json!(["127.0.0.1"]), "{dns_json:#}");
+
+            // Check GET /v1/scripting shows done == 1 for all 4 scripts and no secret.
+            let (scripting_status, scripting_body) = tokio::task::spawn_blocking(move || {
+                api_call(api, "GET", "/v1/scripting", "testkey", None)
+            })
+            .await
+            .unwrap();
+            assert_eq!(scripting_status, 200, "{scripting_body}");
+            assert!(!scripting_body.contains("S3CR3T"), "{scripting_body}");
+            assert!(!scripting_body.contains("argument"), "{scripting_body}");
+            let scripting_json: Value = serde_json::from_str(&scripting_body).unwrap();
+            let listed = scripting_json["scripts"].as_array().unwrap();
+            assert_eq!(listed.len(), 4, "{scripting_json:#}");
+            for name in ["dns-hook", "rule-hook", "req-hook", "resp-hook"] {
+                let entry = listed
+                    .iter()
+                    .find(|s| s["name"] == name)
+                    .unwrap_or_else(|| panic!("missing script {name} in {scripting_json:#}"));
+                assert_eq!(
+                    entry["runs"]["done"], 1,
+                    "script {name} should have runs.done == 1: {entry:#}"
+                );
+            }
+
+            // Graceful stop via POST /v1/stop and exit code 0.
+            let (stop_status, stop_body) = tokio::task::spawn_blocking(move || {
+                api_call(api, "POST", "/v1/stop", "testkey", Some("{}"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(stop_status, 200, "{stop_body}");
+            assert!(!stop_body.contains("S3CR3T"), "{stop_body}");
+            let exit_code =
+                tokio::task::spawn_blocking(move || (wait_for_exit(&mut daemon, 5), daemon))
+                    .await
+                    .unwrap();
+            let (code, daemon) = exit_code;
+            assert_eq!(
+                code,
+                Some(0),
+                "daemon should exit cleanly with code 0 after POST /v1/stop"
+            );
+
+            // Verify stdout, stderr, and ALL daily-rotated `daemon-logs/rurge.log*` files.
+            let stdout_lines = drained(&daemon.lines);
+            let stderr_lines = drained(&errors);
+            assert!(
+                stdout_lines.iter().all(|line| !line.contains("S3CR3T")),
+                "daemon stdout leaked secret: {stdout_lines:#?}"
+            );
+            assert!(
+                stderr_lines.iter().all(|line| !line.contains("S3CR3T")),
+                "daemon stderr leaked secret: {stderr_lines:#?}"
+            );
+
+            let mut daemon_log_files = 0usize;
+            let mut daemon_log_text = String::new();
+            for entry in std::fs::read_dir(&daemon_logs_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("rurge.log"))
+                {
+                    daemon_log_files += 1;
+                    daemon_log_text.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
+            }
+            assert!(
+                daemon_log_files >= 1,
+                "expected at least one rurge.log* file in {}",
+                daemon_logs_dir.display()
+            );
+            assert!(
+                daemon_log_text.contains("rurge running"),
+                "daemon log missing startup INFO line: {daemon_log_text}"
+            );
+            assert!(!daemon_log_text.contains("S3CR3T"), "{daemon_log_text}");
+        }
+
         #[test]
         fn script_cli_flags_reject_out_of_range_values() {
             let dir = tempfile::tempdir().unwrap();

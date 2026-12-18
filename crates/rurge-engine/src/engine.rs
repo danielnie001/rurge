@@ -1134,6 +1134,11 @@ impl Engine {
         if let Some(hit) = &decision.sub_rule {
             note_sub_rule(handle, hit);
         }
+        // Forward per-evaluation rule notes (such as `SCRIPT` rule outcomes,
+        // `phase 5 M3 design 5.6`) onto the session record.
+        for note in decision.notes {
+            handle.add_note(note);
+        }
         match decision.outcome {
             Outcome::Policy(p) => Chosen::Policy(p),
             Outcome::DnsFailed => Chosen::DnsFailed,
