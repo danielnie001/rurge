@@ -859,5 +859,5 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 - **M4b 全局与 WebAPI JS 绑定及 `notification` 事件分派尚未接入**：`typeof $network`、`typeof $utils`、`typeof $surge`、`typeof $notification`、`typeof $httpClient` 及 WebAPI JS 全局仍为 `undefined`，`$notification.post` 尚未向 `notification` 事件脚本派发。
 - **`generic` 脚本手动/面板运行**：`POST /v1/scripting/evaluate` 与 `POST /v1/scripting/cron/evaluate` 仍答 404（阶段 6，FR-SCR-08）。
 - **`br` 与 `zstd` 解压**：`http-response` 仅自动解压 `gzip` / `x-gzip` / `deflate`，`br` 与 `zstd` 仍属阶段 4 / M3c（等阶段 4 总设计 Q4），遇到时跳过脚本并记 `A2`。
-- **M3b 提交尚未经 CI 验证**：M3b 提交目前仅在本地分支 `phase5-m3b`，尚未推送至远端，CI 尚未运行过 M3b（全部测试数均来自一台 Windows 11 x86-64 开发机上的一次运行）。
+- **M3b 提交尚未经 CI 验证**：M3b 提交仅在本地分支 `phase5-m3b`，尚未推送至远端，CI 尚未运行过 M3b（全部测试数均来自一台 Windows 11 x86-64 开发机上的一次运行）。
 - **手工验收一项也没有做**：`docs/acceptance/phase5-manual.md` 新增 `M3/1` ～ `M3/6` 后共 24 项（M1 12 + M2 6 + M3 6），尚未在任何真机平台执行。

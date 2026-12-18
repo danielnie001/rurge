@@ -1625,7 +1625,7 @@ M3b 做完了（2026-12-18；实施计划 `13e3c4a` 与任务 0 `6136bf2` 于 20
   - 任务 1（`7feb613`，2026-12-18）：`98 / 5913 / 0 / 33`（`fmt=0`、`clippy=0`、`loop20` 20/20）。
   - 任务 2（`0c9adad`，2026-12-18）：`98 / 5918 / 0 / 33`（`fmt=0`、`clippy=0`、`loop20` 20/20）。
   - 任务 3（`5965c45`，2026-12-18）：`98 / 5923 / 0 / 33`（`fmt=0`、`clippy=0`、`loop20` 20/20）。
-  - 任务 4（测试与修复提交 `8cab3c8`，2026-12-18）：4 条新端到端用例连续 20 次稳定循环 `20/20`（耗时 1 分 17 秒，0 抖动）；完整三步门禁 `98 / 5927 / 0 / 33`（`fmt=0`、`clippy=0`，耗时 6 分 8 秒，`D` 盘门禁前后 `60.61 GiB -> 60.64 GiB`，零 `STATUS_HEAP_CORRUPTION` 重跑；`Cargo.lock=525`、`unsafe_functions.rs=23`、`sockets.rs=26`）。本收尾文档提交只改 9 份文档，未重跑门禁。
+  - 任务 4（测试与修复提交 `8cab3c8`、收尾文档提交 `8dc8e10` 及评审修正第 1 轮，2026-12-18）：4 条新端到端用例连续 20 次稳定循环 `20/20`（耗时 1 分 17 秒，0 抖动）；完整三步门禁 `98 / 5927 / 0 / 33`（`fmt=0`、`clippy=0`，耗时 6 分 8 秒，`D` 盘门禁前后 `60.61 GiB -> 60.64 GiB`，零 `STATUS_HEAP_CORRUPTION` 重跑；`Cargo.lock=525`、`unsafe_functions.rs=23`、`sockets.rs=26`）；`8dc8e10` 只改 9 份收尾文档，未重跑门禁；随后的评审修正第 1 轮收紧 `raw_http_exchange` 超时断言并修正三处文档细节（复跑 `fmt`、`clippy` 与 `m3b_` 覆盖测试及稳定循环全绿）。
 
 没做的，与不要当成已经有的：
 
@@ -1638,11 +1638,11 @@ M3b 做完了（2026-12-18；实施计划 `13e3c4a` 与任务 0 `6136bf2` 于 20
 以后的会话必须知道的事（改那一块之前读对应的一条与 M3b 计划 P1 ～ P8）：
 
 - **首代/重载注入与 `EngineShared.scripting_on`**：`Runtime::build` 构造 `ScriptHooks` 早于 `Engine::new` 与 `Engine::start_scripts`，经共享 `EngineShared::{scripts, scripting_on}` 在 `start_scripts` 后立即可用并跨 `set_scripting`/`restore_switches`/`swap_runtime` 动态同步；离线命令经 `build_stack`（`scripts: None`）不注入。
-- **`Engine::choose_policy_with` 转发规则 `notes`**：`8cab3c8` 修复了 `choose_policy_with` 漏掉 `for note in decision.notes { handle.add_note(note); }` 的问题；任何规则层（含 `SCRIPT` 规则与 `sub_rule`）写入 `decision.notes` 的备注现均会进入 `RequestRecord.notes` 与 `GET /v1/requests/recent`。
+- **`Engine::choose_policy_with` 转发规则 `notes`**：`8cab3c8` 修复了 `choose_policy_with` 漏掉 `for note in decision.notes { handle.add_note(note); }` 的问题；`decision.notes` 承载 `SCRIPT` 规则结局、规则求值期 DNS 失败与每条规则一次的不支持规则告警，现均会进入 `RequestRecord.notes` 与 `GET /v1/requests/recent`（集合子规则命中继续由 `decision.sub_rule` 经 `note_sub_rule` 单独转发）。
 - **`IN_SCRIPT_HTTP` 防递归与单并发度**：`ScriptHooks` 的 `RuleScripts::run` 与 `DnsScripts::run` 入口均先检 `in_script_http()` 并立即返回 `"skipped inside script request"`，确保未来 M4b 的 `$httpClient` 在 `--script-concurrency=1` 下亦绝不死锁。
 - **去 `X2` 与 `Resolver` 单锁在途合并均已收口**：`HttpScripting` 携带 `OriginTlsConfig`，无重写节即可 `https://` 改目标；`Resolver::{query_coalesced, run_script}` 均单锁 `HashMap::entry` 且 `bypass_cache` 跳过在途表（M3a 延后第 1、3 行闭环）。
 - **`Report::log` 封顶与防二次截断**：`Lines` 仅 O(1) 保留前 16 行并计 `dropped` 经 `Answered::dropped` 汇总到 `note_log`；`rurge-http` 的 `cut()` 对已截断至 `<= LOG_LINE_MAX + CUT.len()` 且以 `CUT` 结尾的行不再二次截断。
-- **门禁的四个数是 M3b 最终代码树全量实测结果**：`98 / 5927 / 0 / 33`（`8cab3c8` 单机运行，不是 CI）；本收尾文档提交只改 9 份文档，无代码改动。
+- **门禁的四个数是 M3b 最终产品代码树全量实测结果**：`98 / 5927 / 0 / 33`（`8cab3c8` 单机运行，不是 CI）；`8dc8e10` 只改 9 份文档，评审修正第 1 轮只改 1 处测试辅助函数超时断言与 3 处文档细节（未改产品代码，复跑 `fmt`、`clippy` 与覆盖 E2E 测试均通过）。
 
 去向写着项目所有者的事：
 

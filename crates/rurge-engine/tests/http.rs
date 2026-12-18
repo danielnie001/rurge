@@ -3202,7 +3202,9 @@ async fn raw_http_exchange(proxy: SocketAddr, raw: &[u8]) -> Vec<u8> {
     let mut s = TcpStream::connect(proxy).await.unwrap();
     s.write_all(raw).await.unwrap();
     let mut out = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out))
+        .await
+        .expect("raw HTTP exchange should end within 10s");
     out
 }
 
