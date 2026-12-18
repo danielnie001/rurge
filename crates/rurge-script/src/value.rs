@@ -57,7 +57,8 @@ impl fmt::Debug for Value {
 /// Encodes each byte as the Unicode scalar value `U+0000..=U+00FF` (Latin-1 /
 /// Fetch ByteString).
 pub fn encode_latin1(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+    let non_ascii = bytes.iter().filter(|&&b| b >= 0x80).count();
+    let mut out = String::with_capacity(bytes.len() + non_ascii);
     for &b in bytes {
         out.push(char::from(b));
     }
@@ -67,10 +68,19 @@ pub fn encode_latin1(bytes: &[u8]) -> String {
 /// Decodes a Latin-1 string back into raw bytes, returning `None` if any
 /// character is above `U+00FF`.
 pub fn decode_latin1(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len());
+    if text.is_ascii() {
+        return Some(text.as_bytes().to_vec());
+    }
+    let mut count = 0usize;
     for ch in text.chars() {
-        let byte = u8::try_from(u32::from(ch)).ok()?;
-        out.push(byte);
+        if u32::from(ch) > 0xFF {
+            return None;
+        }
+        count += 1;
+    }
+    let mut out = Vec::with_capacity(count);
+    for ch in text.chars() {
+        out.push(ch as u8);
     }
     Some(out)
 }

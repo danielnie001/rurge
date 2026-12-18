@@ -1,7 +1,7 @@
 //! JavaScript executor (`QuickJs`), timer table, and event loop (phase 5 M2
 //! design 11.2).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,7 @@ use rquickjs::{
 };
 use rurge_config::script::{Script, ScriptSource};
 
+use crate::convert::PersistentHelpers;
 use crate::logs::{Logs, truncate_record};
 use crate::runner::{Executor, Outcome, RunControl};
 use crate::store::Store;
@@ -294,7 +295,10 @@ impl TimerTable {
 #[derive(Clone)]
 pub(crate) struct RunState {
     pub(crate) done: Arc<AtomicBool>,
+    pub(crate) done_entered: Rc<Cell<bool>>,
+    pub(crate) report: Arc<Report>,
     pub(crate) timers: Rc<RefCell<TimerTable>>,
+    pub(crate) helpers: Rc<RefCell<Option<PersistentHelpers>>>,
     pub(crate) session_id: String,
     pub(crate) start_time_secs: f64,
     pub(crate) script: Arc<Script>,
@@ -314,14 +318,21 @@ impl RunState {
     }
 }
 
-/// Ensures every `Persistent` handle inside `TimerTable` is dropped before
-/// `Context` and `Runtime` are torn down, even on panic unwind.
-struct TimerCleanup<'a>(&'a Rc<RefCell<TimerTable>>);
+/// Ensures every `Persistent` handle inside `TimerTable` and
+/// `PersistentHelpers` is dropped before `Context` and `Runtime` are torn
+/// down, even on panic unwind.
+struct RunCleanup<'a> {
+    timers: &'a Rc<RefCell<TimerTable>>,
+    helpers: &'a Rc<RefCell<Option<PersistentHelpers>>>,
+}
 
-impl Drop for TimerCleanup<'_> {
+impl Drop for RunCleanup<'_> {
     fn drop(&mut self) {
-        if let Ok(mut timers) = self.0.try_borrow_mut() {
+        if let Ok(mut timers) = self.timers.try_borrow_mut() {
             timers.clear();
+        }
+        if let Ok(mut helpers) = self.helpers.try_borrow_mut() {
+            *helpers = None;
         }
     }
 }
@@ -482,7 +493,10 @@ impl Executor<ScriptJob> for QuickJs {
 
         let state = RunState {
             done,
+            done_entered: Rc::new(Cell::new(false)),
+            report: Arc::clone(&job.report),
             timers: Rc::new(RefCell::new(TimerTable::default())),
+            helpers: Rc::new(RefCell::new(None)),
             session_id,
             start_time_secs,
             script: Arc::clone(&job.script),
@@ -493,12 +507,16 @@ impl Executor<ScriptJob> for QuickJs {
             deadline: ctl.deadline(),
             closing: ctl.closing_flag(),
         };
-        let _cleanup = TimerCleanup(&state.timers);
+        let _cleanup = RunCleanup {
+            timers: &state.timers,
+            helpers: &state.helpers,
+        };
 
         let outcome = run_event_loop(&rt, &ctx, &state, ctl, text.as_ref());
         // Drop all `Persistent` handles inside `ctx.with` before `Context` and `Runtime` drop.
         ctx.with(|_| {
             state.timers.borrow_mut().clear();
+            *state.helpers.borrow_mut() = None;
         });
         outcome
     }

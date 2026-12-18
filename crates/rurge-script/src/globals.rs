@@ -3,7 +3,7 @@
 //! bindings (`$cronexp` / `$event`) (phase 5 M2 design 11.3 & 11.4).
 
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -11,8 +11,9 @@ use rquickjs::function::{Func, Opt, Rest};
 use rquickjs::{
     Coerced, Ctx, Exception, FromJs, Function, Object, Persistent, String as JsString, Value,
 };
-use rurge_config::script::{Script, ScriptSource};
+use rurge_config::script::{Script, ScriptKind, ScriptSource};
 
+use crate::convert::{JsConvertError, JsHelpers};
 use crate::engine::{Environment, Input, MAX_TIMER_DELAY_MS, MAX_TIMERS, RunState, is_oom_value};
 use crate::store::Identity;
 
@@ -31,14 +32,16 @@ const FORBIDDEN_GLOBALS: [&str; 11] = [
     "$notification",
 ];
 
-/// Installs M2 global objects and trigger inputs onto the JS global object.
+/// Installs M2/M3 global objects and trigger inputs onto the JS global object.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: &RunState) -> rquickjs::Result<()> {
     let globals = ctx.globals();
     clear_forbidden_globals(&globals)?;
+    let helpers = crate::convert::init_helpers(ctx)?;
+    *state.helpers.borrow_mut() = Some(helpers.save(ctx));
     install_environment(ctx, &globals, &state.env)?;
     install_script(ctx, &globals, state)?;
     install_argument(&globals, &state.script)?;
-    install_input(ctx, &globals, &state.input)?;
+    install_input(ctx, &globals, &state.input, &helpers)?;
     install_done(&globals, state)?;
     install_timers(&globals, state)?;
     install_console(ctx, &globals, state)?;
@@ -84,7 +87,11 @@ fn install_script<'js>(
     obj.set("type", state.script.kind.name())?;
     obj.set("startTime", state.start_time_secs)?;
     obj.set("sessionID", state.session_id.as_str())?;
-    obj.set("binaryBodyMode", false)?;
+    let binary_body_mode = match &state.script.kind {
+        ScriptKind::HttpRequest(http) | ScriptKind::HttpResponse(http) => http.binary_body_mode,
+        _ => false,
+    };
+    obj.set("binaryBodyMode", binary_body_mode)?;
     globals.set("$script", obj)
 }
 
@@ -103,6 +110,7 @@ fn install_input<'js>(
     ctx: &Ctx<'js>,
     globals: &Object<'js>,
     input: &Input,
+    helpers: &JsHelpers<'js>,
 ) -> rquickjs::Result<()> {
     for name in TRIGGER_GLOBALS {
         remove_if_present(globals, name)?;
@@ -115,23 +123,88 @@ fn install_input<'js>(
             event.set("data", Object::new(ctx.clone())?)?;
             globals.set("$event", event)
         }
+        Input::Rule { request } => {
+            let req = crate::convert::value_to_js(ctx, request)?;
+            globals.set("$request", req)
+        }
         Input::Dns { domain } => globals.set("$domain", domain.as_str()),
-        Input::Rule { request: _ }
-        | Input::HttpRequest { request: _ }
-        | Input::HttpResponse {
-            request: _,
-            response: _,
-        } => Ok(()),
+        Input::HttpRequest { request } => {
+            let req = crate::convert::value_to_js(ctx, request)?;
+            if let Some(req_obj) = req.as_object() {
+                crate::convert::wrap_headers_field(ctx, helpers, req_obj, "headers")?;
+            }
+            globals.set("$request", req)
+        }
+        Input::HttpResponse { request, response } => {
+            let req = crate::convert::value_to_js(ctx, request)?;
+            if let Some(req_obj) = req.as_object() {
+                crate::convert::wrap_headers_field(ctx, helpers, req_obj, "headers")?;
+            }
+            let resp = crate::convert::value_to_js(ctx, response)?;
+            if let Some(resp_obj) = resp.as_object() {
+                crate::convert::wrap_headers_field(ctx, helpers, resp_obj, "headers")?;
+            }
+            globals.set("$request", req)?;
+            globals.set("$response", resp)
+        }
     }
 }
 
 fn install_done<'js>(globals: &Object<'js>, state: &RunState) -> rquickjs::Result<()> {
-    let done = Arc::clone(&state.done);
+    let run = state.clone();
     globals.set(
         "$done",
-        Func::from(move |_args: Rest<Value<'js>>| {
-            done.store(true, Ordering::Relaxed);
-        }),
+        Func::from(
+            move |ctx: Ctx<'js>,
+                  first: Opt<Value<'js>>,
+                  _rest: Rest<Value<'js>>|
+                  -> rquickjs::Result<()> {
+                if run.done_entered.get() {
+                    return Ok(());
+                }
+                run.done_entered.set(true);
+
+                let saved_helpers = run.helpers.borrow().clone();
+                let Some(saved_helpers) = saved_helpers else {
+                    return Err(Exception::throw_internal(
+                        &ctx,
+                        "script conversion helpers unavailable",
+                    ));
+                };
+                let helpers = saved_helpers.restore(&ctx)?;
+
+                // Keep `run.done` false during conversion so the interrupt handler does not
+                // abort our private JS helpers, while timeout and cancellation remain active.
+                match crate::convert::js_to_done_value(&ctx, &helpers, first.0, &run) {
+                    Ok(value) => {
+                        let mut slot = run
+                            .report
+                            .result
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        *slot = Some(Ok(value));
+                        drop(slot);
+                        run.done.store(true, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(JsConvertError::Unusable(reason)) => {
+                        let mut slot = run
+                            .report
+                            .result
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        *slot = Some(Err(reason));
+                        drop(slot);
+                        run.done.store(true, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(JsConvertError::Fatal(err)) => {
+                        // Do not mark `done` so `classify_error` reports OutOfMemory / Timeout / Cancelled.
+                        Err(err)
+                    }
+                }
+            },
+        ),
     )
 }
 
@@ -220,6 +293,11 @@ fn install_console<'js>(
 ) -> rquickjs::Result<()> {
     let console = Object::new(ctx.clone())?;
     let run = state.clone();
+    let capture_report_log = run.script.debug
+        && matches!(
+            run.script.kind,
+            ScriptKind::HttpRequest(_) | ScriptKind::HttpResponse(_)
+        );
     console.set(
         "log",
         Func::from(
@@ -230,6 +308,14 @@ fn install_console<'js>(
                 }
                 let line = parts.join(" ");
                 run.logs.write(&run.script.name, &run.session_id, &line);
+                if capture_report_log {
+                    let mut log = run
+                        .report
+                        .log
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    log.push(&line);
+                }
                 Ok(())
             },
         ),
@@ -323,8 +409,8 @@ fn clear_benign_exceptions<'js>(ctx: &Ctx<'js>, state: &RunState) -> Option<rqui
 }
 
 /// Re-raises interrupt, `Allocation`, and OOM errors so fallback formatting
-/// never swallows fatal runtime termination conditions.
-fn propagate_if_fatal<'js>(
+/// and `$done` conversion never swallow fatal runtime termination conditions.
+pub(crate) fn propagate_if_fatal<'js>(
     ctx: &Ctx<'js>,
     err: rquickjs::Error,
     state: &RunState,

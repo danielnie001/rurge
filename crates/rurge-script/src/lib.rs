@@ -12,6 +12,7 @@
 //! and the `fetch` adapter). `host::ScriptHost` is implemented by
 //! `rurge-engine` (wired with HTTP hooks in M3b and host globals in M4b).
 
+mod convert;
 pub mod cookies;
 pub mod engine;
 mod files;
