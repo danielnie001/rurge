@@ -873,3 +873,7 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 ## 第 26 次 CI 运行（2026-12-21）
 
 本节订正上面关于 `4c58d0c` 待 macOS CI 确认的一句：`main` 推送至 `99fc1a4` 后，第 26 次 CI 运行（50722821317，2026-12-21，总耗时 17 分 48 秒）中 `bench`（1 分 37 秒）、`check (ubuntu-latest)` 与 `check (macos-latest)`（0 错误——`4c58d0c` 生效）均全绿；`check (windows-latest)` 通过了 M3b 全部代码与端到端用例，仅失败 1 条阶段 1 / M5b 旧用例（`-p rurge-engine --test profile_sources :: a_move_is_not_lost_when_its_source_is_registered_again`，Windows NTFS 约 15.6 ms 粗时钟 `mtime` 滞后于高精度 `fetched_at` 致源被误注销，与 M3b 无关，已修在本地 `d727f3d`）。第 24 ～ 26 次连续三次运行中 M3b 在三平台均 0 失败；单次三平台全绿 CI 证据与 `d727f3d` 在 Windows CI 上的确认需待下一次推送；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 26 次 CI 运行」。
+
+## 第 27 次 CI 运行（2026-12-21）
+
+本节订正上面关于 `d727f3d` 待 Windows CI 确认的一句：`main` 推送至 `d418bf4` 后，第 27 次 CI 运行（50761002236，2026-12-21，总耗时 20 分 11 秒）中 `bench`（1 分 44 秒）、`check (macos-latest)` 与 `check (windows-latest)`（0 错误——`d727f3d` 生效）均全绿；`check (ubuntu-latest)` 通过了 M3b 全部代码与端到端用例，仅失败 1 条阶段 2 互操作用例（`-p rurge-interop --test xray :: vmess_udp_with_either_cipher`，`Reference::wait_ready` 在 `xray` 启动完成前误判就绪，与 M3b 无关，已修在本地 `e89f985`）。第 24 ～ 27 次连续四次运行中 M3b 在三平台均 0 失败；单次三平台全绿 CI 证据与 `e89f985` 在三平台 CI 上的确认需待下一次推送；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 27 次 CI 运行」。
