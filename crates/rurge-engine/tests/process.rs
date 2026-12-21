@@ -208,8 +208,19 @@ fn shared_with(fake: &Arc<Fake>) -> EngineShared {
     }
 }
 
+/// Like `shared_with`, but widens `process_wait` to 5 seconds so tests that
+/// check rule matching or waiting behavior (rather than the 200 ms timeout)
+/// do not falsely hit the 200 ms wall-clock deadline under CI scheduling load.
+fn shared_with_generous_wait(fake: &Arc<Fake>) -> EngineShared {
+    EngineShared {
+        owners: Some(fake.clone()),
+        process_wait: Duration::from_secs(5),
+        ..EngineShared::default()
+    }
+}
+
 /// An engine that looks processes up with `fake`, with `rules` before the
-/// `FINAL,DIRECT` of the profile.
+/// `FINAL,DIRECT` of the profile (keeping the production 200 ms `PROCESS_WAIT`).
 async fn engine(rules: &str, fake: &Arc<Fake>) -> Harness {
     harness_with(
         Profile {
@@ -217,6 +228,18 @@ async fn engine(rules: &str, fake: &Arc<Fake>) -> Harness {
             ..Profile::default()
         },
         shared_with(fake),
+    )
+    .await
+}
+
+/// Like `engine`, with `shared_with_generous_wait`.
+async fn engine_waiting(rules: &str, fake: &Arc<Fake>) -> Harness {
+    harness_with(
+        Profile {
+            rules,
+            ..Profile::default()
+        },
+        shared_with_generous_wait(fake),
     )
     .await
 }
@@ -236,15 +259,30 @@ async fn refused_by_http(h: &Harness, echo: SocketAddr) {
         .await
         .unwrap();
     let mut answer = Vec::new();
-    // a reset says as much as the end of the stream does
-    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut answer))
-        .await
-        .expect("the refusal comes within the bound");
-    assert!(
-        !answer.starts_with(b"HTTP/1.1 200"),
-        "{}",
-        String::from_utf8_lossy(&answer)
-    );
+    let mut buf = [0u8; 256];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // Read incrementally so an accidental `HTTP/1.1 200` tunnel (which
+        // stays open because `echo` waits for client bytes) fails immediately
+        // with the status line instead of hiding behind a 5-second timeout.
+        match tokio::time::timeout(left, s.read(&mut buf)).await {
+            // a reset says as much as the end of the stream does
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                answer.extend_from_slice(&buf[..n]);
+                assert!(
+                    !answer.starts_with(b"HTTP/1.1 200"),
+                    "expected refusal, but proxy answered: {}",
+                    String::from_utf8_lossy(&answer)
+                );
+            }
+            Err(_) => panic!(
+                "the refusal comes within the bound (read so far: {:?})",
+                String::from_utf8_lossy(&answer)
+            ),
+        }
+    }
 }
 
 /// A SOCKS5 `CONNECT` to the echo through the SOCKS5 listener; the reply code.
@@ -298,7 +336,7 @@ fn gave_up_waiting(record: &RequestRecord) -> bool {
 #[tokio::test]
 async fn a_process_rule_matches_through_both_listeners() {
     let fake = Arc::new(Fake::finding(app()));
-    let h = engine("PROCESS-NAME,app.exe,REJECT", &fake).await;
+    let h = engine_waiting("PROCESS-NAME,app.exe,REJECT", &fake).await;
     let echo = echo_server().await;
     refused_by_http(&h, echo).await;
     assert_eq!(
@@ -383,7 +421,7 @@ async fn the_requests_on_an_engine_connection_carry_its_process() {
             hosts: "target.test = 127.0.0.1",
             ..Profile::default()
         },
-        shared_with(&fake),
+        shared_with_generous_wait(&fake),
     )
     .await;
 
@@ -446,12 +484,12 @@ async fn a_session_that_needs_no_process_does_not_wait() {
     assert_eq!(record.process.found(), Some(&app()));
 }
 
-/// A lookup that takes a while, inside the 200 ms the rules give it, is
-/// waited for: the rule that names the process matches.
+/// A lookup that takes a while, inside the rules' wait window, is waited
+/// for: the rule that names the process matches.
 #[tokio::test]
 async fn a_rule_waits_for_the_lookup() {
     let fake = Arc::new(Fake::finding(app()).after(Duration::from_millis(50)));
-    let h = engine("PROCESS-NAME,app.exe,REJECT", &fake).await;
+    let h = engine_waiting("PROCESS-NAME,app.exe,REJECT", &fake).await;
     let echo = echo_server().await;
     refused_by_http(&h, echo).await;
     let record = finished(&h, 1).await.remove(0);
@@ -531,7 +569,7 @@ async fn the_first_slow_lookup_is_warned_once() {
 async fn a_source_that_is_not_local_is_not_looked_up() {
     let fake = Arc::new(Fake::finding(app()));
     fake.is_local_says(Some(false));
-    let h = engine("PROCESS-NAME,app.exe,REJECT", &fake).await;
+    let h = engine_waiting("PROCESS-NAME,app.exe,REJECT", &fake).await;
     let echo = echo_server().await;
     // the rule cannot match: no process, and no waiting for one
     let_through(&h, echo).await;
@@ -609,7 +647,7 @@ async fn a_udp_association_is_looked_up_once() {
     let fake = Arc::new(Fake::finding(app()));
     // a flow goes out only if the process matched: anything else to the
     // loopback is refused
-    let h = engine(
+    let h = engine_waiting(
         "PROCESS-NAME,app.exe,DIRECT\nIP-CIDR,127.0.0.0/8,REJECT,no-resolve",
         &fake,
     )
@@ -760,7 +798,7 @@ async fn a_burst_of_sessions_with_a_slow_lookup_all_complete() {
 #[tokio::test]
 async fn a_lookup_that_fails_finds_no_process_and_gives_its_place_back() {
     let fake = Arc::new(Fake::finding(app()).failing());
-    let h = engine("PROCESS-NAME,app.exe,REJECT", &fake).await;
+    let h = engine_waiting("PROCESS-NAME,app.exe,REJECT", &fake).await;
     let echo = echo_server().await;
     // one more than there are places: a place that a failed lookup kept
     // would leave the last one waiting for the whole window
@@ -786,7 +824,7 @@ async fn a_finished_lookup_is_logged_at_debug_and_nowhere_higher() {
     // The rule's pattern is not the program's whole name: a line above DEBUG
     // may say which rule decided a session, and must not give the name away
     // that way.
-    let h = engine("PROCESS-NAME,app*,REJECT", &fake).await;
+    let h = engine_waiting("PROCESS-NAME,app*,REJECT", &fake).await;
     let echo = echo_server().await;
     refused_by_http(&h, echo).await;
     let said = |what: &str| {

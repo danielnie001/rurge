@@ -134,18 +134,26 @@ pub(crate) async fn find(
 }
 
 /// A session's slot as what the rules ask for the process of the session: the
-/// answer is the slot's, waited for until `PROCESS_WAIT` after its lookup was
-/// launched — a slot that has none is settled, and answers at once. When the
-/// wait ends first, the rules decide without the process, and this says so.
+/// answer is the slot's, waited for until `wait` (in production,
+/// `PROCESS_WAIT`) after its lookup was launched — a slot that has none is
+/// settled, and answers at once. When the wait ends first, the rules decide
+/// without the process, and this says so.
 pub(crate) struct SlotProcess<'a> {
     slot: &'a ProcessSlot,
+    wait: Duration,
     timed_out: AtomicBool,
 }
 
 impl<'a> SlotProcess<'a> {
+    #[cfg(test)]
     pub(crate) fn new(slot: &'a ProcessSlot) -> SlotProcess<'a> {
+        SlotProcess::with_wait(slot, PROCESS_WAIT)
+    }
+
+    pub(crate) fn with_wait(slot: &'a ProcessSlot, wait: Duration) -> SlotProcess<'a> {
         SlotProcess {
             slot,
+            wait,
             timed_out: AtomicBool::new(false),
         }
     }
@@ -164,7 +172,7 @@ impl LazyProcess for SlotProcess<'_> {
             let deadline = self
                 .slot
                 .launched()
-                .map_or_else(Instant::now, |launched| launched + PROCESS_WAIT);
+                .map_or_else(Instant::now, |launched| launched + self.wait);
             match self.slot.settled_by(deadline).await {
                 Some(found) => found,
                 None => {
@@ -326,6 +334,27 @@ mod tests {
             async move { slot.settle(Some(app())) }
         });
         let wait = SlotProcess::new(&slot);
+        let answer = wait.process().await;
+        settling.await.expect("the settling ends");
+        assert_eq!(answer, Some(app()));
+        assert!(!wait.timed_out());
+    }
+
+    /// `EngineShared::default()` keeps the production 200 ms `PROCESS_WAIT`,
+    /// and `SlotProcess::with_wait` honors a widened window for tests that
+    /// check rule waiting without racing the 200 ms wall clock.
+    #[tokio::test]
+    async fn engine_shared_defaults_process_wait_and_custom_wait_applies() {
+        assert_eq!(crate::EngineShared::default().process_wait, PROCESS_WAIT);
+        let launched = Instant::now()
+            .checked_sub(Duration::from_millis(300))
+            .expect("the machine has been up for 300 ms");
+        let slot = ProcessSlot::pending_at(launched);
+        let wait = SlotProcess::with_wait(&slot, Duration::from_secs(5));
+        let settling = tokio::spawn({
+            let slot = slot.clone();
+            async move { slot.settle(Some(app())) }
+        });
         let answer = wait.process().await;
         settling.await.expect("the settling ends");
         assert_eq!(answer, Some(app()));

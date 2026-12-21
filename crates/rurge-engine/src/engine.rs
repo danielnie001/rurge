@@ -1079,7 +1079,7 @@ impl Engine {
         // the process of the session, waited for only while an `external`
         // program runs (M4 design 11, M4b plan P16): the same `SlotProcess`
         // the rules go on with, so neither waits twice
-        let process = SlotProcess::new(handle.process());
+        let process = SlotProcess::with_wait(handle.process(), self.shared.process_wait);
         // a session of an external program or of what it started is DIRECT,
         // whatever the rules and the outbound mode say (M4-D21)
         if self.shared.externals.any_running()

@@ -205,6 +205,11 @@ pub struct EngineShared {
     /// what every test that is not about processes uses; `rurge run` puts
     /// the platform's here.
     pub owners: Option<Arc<dyn OwnerLookup>>,
+    /// How long a rule waits for a session's process lookup (phase 3 M2
+    /// design 4.2): `crate::owner::PROCESS_WAIT` (200 ms). Only tests widen
+    /// it when checking matching behavior without racing the 200 ms wall
+    /// clock under CI load.
+    pub process_wait: Duration,
     /// How long a sniffable session's first bytes are waited for (phase 4 M1
     /// design 6.3): `rurge_http::sniff::SNIFF_WAIT`. Only tests shorten it.
     pub sniff_wait: Duration,
@@ -259,6 +264,7 @@ impl EngineShared {
             externals: Arc::new(ExternalPrograms::default()),
             network: Arc::new(NetworkCell::new(NetworkFacts::default())),
             owners: None,
+            process_wait: crate::owner::PROCESS_WAIT,
             sniff_wait: rurge_http::sniff::SNIFF_WAIT,
             mitm: Arc::new(MitmShared::new()),
             rewrite: Arc::new(rurge_http::RewriteCounters::default()),
