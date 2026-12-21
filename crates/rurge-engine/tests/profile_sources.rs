@@ -296,13 +296,43 @@ async fn a_move_is_not_lost_when_its_source_is_registered_again() {
     sources.track(&w.load());
     w.move_to(&sources, "/managed", COPY.replace("copy", "moved").as_str())
         .await;
+    let fetched = sources.statuses()[0].fetched_at.expect("fetched time");
     let waiting = tokio::spawn({
         let sources = sources.clone();
         async move { sources.changed().await }
     });
     tokio::task::yield_now().await;
     w.write_managed("/managed", "interval=7200");
-    sources.track(&w.load());
+    // On Windows NTFS (and Linux coarse-tick filesystems), `std::fs::write`
+    // stamps mtime from the coarse kernel clock (~15.6 ms on Windows Server),
+    // which can lag behind `SystemTime::now()` (`GetSystemTimePreciseAsFileTime`)
+    // recorded as `fetched_at` by `move_to`. When `mtime <= fetched`,
+    // `managed::choose` picks the downloaded copy (which has no
+    // `#!MANAGED-CONFIG` line) and retires the source instead of re-registering
+    // it. Stamp mtime explicitly after `fetched` and not in the future.
+    let touch_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = SystemTime::now();
+        if now > fetched {
+            w.touch(now);
+            let mtime = std::fs::metadata(w.profile()).unwrap().modified().unwrap();
+            if mtime > fetched {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < touch_deadline,
+            "timed out advancing profile mtime past fetched_at ({fetched:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let info = w.load();
+    assert_eq!(
+        info.main_text, info.main,
+        "the edited local file is in effect"
+    );
+    sources.track(&info);
+    assert_eq!(sources.statuses().len(), 1, "the source was re-registered");
     timeout(Duration::from_secs(4), waiting)
         .await
         .expect("reported")
