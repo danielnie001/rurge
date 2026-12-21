@@ -85,12 +85,15 @@ impl Xray {
         std::fs::write(&config, render(&with_ports).to_string()).expect("write the config");
         let mut command = Command::new(binary);
         command.arg("run").arg("-c").arg(&config).current_dir(dir);
-        Xray(Reference::start(
-            "xray",
-            command,
-            ports,
-            dir.join("xray.log"),
-        ))
+        let mut running = Reference::spawn_unready("xray", command, ports, dir.join("xray.log"));
+        // Xray v26.3.27 logs `Xray <ver> started` at Warning level only after
+        // every inbound has bound its listener (`core/xray.go`). Waiting for it
+        // before probing TCP ensures `wait_ready` cannot return early against a
+        // self-connect or transient socket while xray is still booting (CI run
+        // 50761002236).
+        running.wait_for_output(" started");
+        running.wait_ready();
+        Xray(running)
     }
 
     /// The loopback port of the `index`-th inbound.

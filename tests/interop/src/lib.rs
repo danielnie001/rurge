@@ -463,10 +463,17 @@ pub(crate) struct Reference {
     log: PathBuf,
 }
 
+/// Whether a loopback TCP readiness probe connected back to itself (Linux
+/// simultaneous open when the kernel's ephemeral port range overlaps `peer`).
+fn is_self_connect(local: std::io::Result<SocketAddr>, peer: SocketAddr) -> bool {
+    local.ok() == Some(peer)
+}
+
 impl Reference {
-    /// Starts `command` with its output in `log` and waits until every port
-    /// accepts connections.
-    pub(crate) fn start(
+    /// Starts `command` with its output in `log` without waiting yet: callers
+    /// that wait for a startup log line (`wait_for_output`) before probing
+    /// `ports` (`wait_ready`) use this.
+    pub(crate) fn spawn_unready(
         what: &'static str,
         mut command: Command,
         ports: Vec<u16>,
@@ -479,17 +486,28 @@ impl Reference {
             .stderr(out)
             .spawn()
             .unwrap_or_else(|e| panic!("cannot start {what}: {e}"));
-        let mut running = Reference {
+        Reference {
             what,
             child,
             ports,
             log,
-        };
+        }
+    }
+
+    /// Starts `command` with its output in `log` and waits until every port
+    /// accepts connections.
+    pub(crate) fn start(
+        what: &'static str,
+        command: Command,
+        ports: Vec<u16>,
+        log: PathBuf,
+    ) -> Reference {
+        let mut running = Reference::spawn_unready(what, command, ports, log);
         running.wait_ready();
         running
     }
 
-    fn wait_ready(&mut self) {
+    pub(crate) fn wait_ready(&mut self) {
         let deadline = Instant::now() + READY_TIMEOUT;
         for port in self.ports.clone() {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -504,7 +522,9 @@ impl Reference {
                         self.log_text()
                     );
                 }
-                if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+                if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+                    && !is_self_connect(stream.local_addr(), addr)
+                {
                     break;
                 }
                 assert!(
@@ -1272,5 +1292,17 @@ mod tests {
                 "sing-box had exited by itself before the test failed (exit status: 1); its log is empty"
             );
         }
+    }
+
+    #[test]
+    fn self_connect_is_rejected_by_readiness_check() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 24567));
+        let other = SocketAddr::from(([127, 0, 0, 1], 54321));
+        assert!(is_self_connect(Ok(peer), peer));
+        assert!(!is_self_connect(Ok(other), peer));
+        assert!(!is_self_connect(
+            Err(std::io::Error::other("unknown")),
+            peer
+        ));
     }
 }
