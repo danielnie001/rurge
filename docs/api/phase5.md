@@ -869,3 +869,7 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 ## 第 25 次 CI 运行（2026-12-21）
 
 本节订正上面关于 `f177ad5` 待 Linux CI 确认的一句：`main` 推送至 `85c32f7` 后，第 25 次 CI 运行（50700520448，2026-12-21，总耗时 16 分 35 秒）中 `bench`（1 分 44 秒）、`check (ubuntu-latest)`（10 分 32 秒，0 错误——`f177ad5` 生效）与 `check (windows-latest)`（16 分 30 秒）均全绿；`check (macos-latest)`（15 分 4 秒）通过了 M3b 全部代码与端到端用例，仅失败 1 条阶段 3 / M2 旧用例（`-p rurge-engine --test process :: a_rule_waits_for_the_lookup`，macOS arm64 负载下 50 ms 假查找竞态 200 ms `PROCESS_WAIT` 墙钟上限且 `refused_by_http` 的 `read_to_end` 被 `echo_server` 挂死 5 秒，与 M3b 无关，已修在本地 `4c58d0c`）。第 24、25 次各取全绿平台拼起来，M3b 已在三个平台均全绿通过过；单次三平台全绿 CI 证据与 `4c58d0c` 在 macOS CI 上的确认需待下一次推送；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 25 次 CI 运行」。
+
+## 第 26 次 CI 运行（2026-12-21）
+
+本节订正上面关于 `4c58d0c` 待 macOS CI 确认的一句：`main` 推送至 `99fc1a4` 后，第 26 次 CI 运行（50722821317，2026-12-21，总耗时 17 分 48 秒）中 `bench`（1 分 37 秒）、`check (ubuntu-latest)` 与 `check (macos-latest)`（0 错误——`4c58d0c` 生效）均全绿；`check (windows-latest)` 通过了 M3b 全部代码与端到端用例，仅失败 1 条阶段 1 / M5b 旧用例（`-p rurge-engine --test profile_sources :: a_move_is_not_lost_when_its_source_is_registered_again`，Windows NTFS 约 15.6 ms 粗时钟 `mtime` 滞后于高精度 `fetched_at` 致源被误注销，与 M3b 无关，已修在本地 `d727f3d`）。第 24 ～ 26 次连续三次运行中 M3b 在三平台均 0 失败；单次三平台全绿 CI 证据与 `d727f3d` 在 Windows CI 上的确认需待下一次推送；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 26 次 CI 运行」。
