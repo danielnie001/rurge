@@ -865,3 +865,7 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 ## 第 24 次 CI 运行（2026-12-18）
 
 本节订正上面「没有覆盖的」中关于「M3b 提交尚未经 CI 验证」的一条：`phase5-m3b` 已快进合并回 `main` 并推送至 `02e04e7`，第 24 次 CI 运行（50237187967，2026-12-18，总耗时 18 分 19 秒）中 `bench`（1 分 47 秒）、`check (macos-latest)`（14 分 51 秒）与 `check (windows-latest)`（18 分 15 秒）均 0 错误全绿，`check (ubuntu-latest)`（14 分 11 秒）通过了 M3b 全部代码与端到端用例，仅失败 1 条阶段 2 旧用例（`-p rurge-engine --test udp :: an_association_has_at_most_1024_flows`，Linux 回环 1,025 个 UDP 包突发冲溢默认 `SO_RCVBUF` 丢包，已修在本地 `f177ad5`）。M3b 单次三平台全绿 CI 证据及 `f177ad5` 在 Linux CI 上的确认需待下一次推送；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 24 次 CI 运行」。
+
+## 第 25 次 CI 运行（2026-12-21）
+
+本节订正上面关于 `f177ad5` 待 Linux CI 确认的一句：`main` 推送至 `85c32f7` 后，第 25 次 CI 运行（50700520448，2026-12-21，总耗时 16 分 35 秒）中 `bench`（1 分 44 秒）、`check (ubuntu-latest)`（10 分 32 秒，0 错误——`f177ad5` 生效）与 `check (windows-latest)`（16 分 30 秒）均全绿；`check (macos-latest)`（15 分 4 秒）通过了 M3b 全部代码与端到端用例，仅失败 1 条阶段 3 / M2 旧用例（`-p rurge-engine --test process :: a_rule_waits_for_the_lookup`，macOS arm64 负载下 50 ms 假查找竞态 200 ms `PROCESS_WAIT` 墙钟上限且 `refused_by_http` 的 `read_to_end` 被 `echo_server` 挂死 5 秒，与 M3b 无关，已修在本地 `4c58d0c`）。第 24、25 次各取全绿平台拼起来，M3b 已在三个平台均全绿通过过；单次三平台全绿 CI 证据与 `4c58d0c` 在 macOS CI 上的确认需待下一次推送；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 25 次 CI 运行」。

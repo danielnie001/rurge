@@ -691,3 +691,9 @@ M1a 起另有一节（M1a 计划 `docs/superpowers/plans/2026-11-12-phase5-m1a-m
 CI 运行 50237187967（第 24 次，`02e04e7`，2026-12-18）起另有一条：
 
 **在单线程 `#[tokio::test]` 里向本机回环 UDP 套接字连续发送数百上千个数据报的用例，分小批发送并在批间让出调度与等待接收端消化，不要紧循环一次性突击发完**（修在 `f177ad5`）：Linux 上即使 1 字节负载的回环 UDP 数据报，每个 `sk_buff` 也会占用数百字节内核元空间（`truesize`）；单线程 `current_thread` 运行时下，回环 `UdpSocket::send_to` 几乎总是立即就绪、只在 Tokio 协作配额耗尽时才让出，在 CI 并发负载下紧循环连发上千包极易冲溢 Linux 默认约 208 KiB 的 `SO_RCVBUF` 并静默丢包。第 24 次运行的 `ubuntu-latest` 上，`crates/rurge-engine/tests/udp.rs` 的 `an_association_has_at_most_1024_flows` 连发 1,025 个关闭端口数据报（仅留 1 个包余量），丢掉 `>= 2` 个包后活跃流数停在 `<= 1023` 导致 `timed out waiting for 1024 flows`（同文件 `what_waits_for_an_outbound_is_bounded_in_bytes` 原本已对 60 KB 数据报在每包之间节制，此处因负载短小未做）。该用例现改为每批至多 32 个互异关闭端口、`yield_now` 并等待引擎消化（总上限 10 秒），达 1024 条活跃流后再发额外关闭端口与 `echo` 端口并断言静默 300 毫秒且活跃数仍严格为 1024。`f177ad5` 在本地 Windows 连续循环 20/20 通过，Linux CI 实效待下次推送确认。
+
+### 第 25 次 CI 运行起：不测 200 ms 进程等待上限的用例放宽 `process_wait`，`refused_by_http` 逐块读
+
+CI 运行 50700520448（第 25 次，`85c32f7`，2026-12-21；前次 `f177ad5` 已在 `ubuntu-latest` 0 错误通过）起另有一条（修在 `4c58d0c`）：
+
+**`crates/rurge-engine/tests/process.rs` 里只验进程匹配与等待行为、不测 200 ms 超时窗口本身的用例，经 `EngineShared::process_wait` 放宽至 5 秒（`shared_with_generous_wait` / `engine_waiting`），不要与 200 ms 墙钟上限竞态；验证 `CONNECT` 被拒的辅助函数逐块读，收到 `HTTP/1.1 200` 立即失败**：第 25 次运行的 `macos-latest` 上，`a_rule_waits_for_the_lookup` 让假查找在 `spawn_blocking` 线程休眠 50 ms，并发负载下冷启动阻塞线程与调度抖动跨过 `PROCESS_WAIT`（200 ms）墙钟上限，使规则落到 `FINAL,DIRECT` 并建通 `echo_server` 隧道；原 `refused_by_http` 调 `s.read_to_end` 等对端关流，而 `echo_server` 永不主动关闭，导致意外的 `HTTP/1.1 200` 被掩盖为 5 秒 `Elapsed(())` 超时。现由 `EngineShared::process_wait`（默认恒为 200 ms，由 `owner::tests::engine_shared_defaults_process_wait_and_custom_wait_applies` 钉住）把 4 条显式测 200 ms 窗口的用例与 7 条匹配/等待类用例分开，`refused_by_http` 改为逐块读取遇 `HTTP/1.1 200` 即断言失败。`4c58d0c` 在本地 Windows 通过 `a_rule_waits_for_the_lookup` 20/20 精确循环与全部 15 条 `process` 用例 20/20 串行循环，macOS CI 实效待下次推送确认。
