@@ -877,3 +877,7 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 ## 第 27 次 CI 运行（2026-12-21）
 
 本节订正上面关于 `d727f3d` 待 Windows CI 确认的一句：`main` 推送至 `d418bf4` 后，第 27 次 CI 运行（50761002236，2026-12-21，总耗时 20 分 11 秒）中 `bench`（1 分 44 秒）、`check (macos-latest)` 与 `check (windows-latest)`（0 错误——`d727f3d` 生效）均全绿；`check (ubuntu-latest)` 通过了 M3b 全部代码与端到端用例，仅失败 1 条阶段 2 互操作用例（`-p rurge-interop --test xray :: vmess_udp_with_either_cipher`，`Reference::wait_ready` 在 `xray` 启动完成前误判就绪，与 M3b 无关，已修在本地 `e89f985`）。第 24 ～ 27 次连续四次运行中 M3b 在三平台均 0 失败；单次三平台全绿 CI 证据与 `e89f985` 在三平台 CI 上的确认需待下一次推送；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 27 次 CI 运行」。
+
+## 第 28 次 CI 运行（2026-12-21，三平台全绿）
+
+本节订正上面关于 M3b 尚缺单次三平台全绿 CI 证据与 `e89f985` 待确认的两句：`main` 推送至 `32f33c7` 后，第 28 次 CI 运行（50779843201，2026-12-21 运行、2026-12-22 读回，第 1 次尝试、零重跑，总耗时 16 分 59 秒）中 `bench`（2 分 6 秒）、`check (ubuntu-latest)`、`check (macos-latest)` 与 `check (windows-latest)` **一次性全部 0 错误通过（Success，0 errors）**，成为仓库历史上第六次三平台全绿，阶段 5 / M3b 全部代码与真实脚本端到端用例及 `f177ad5` / `4c58d0c` / `d727f3d` / `e89f985` 均已取得单次三平台全绿 CI 证据；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 28 次 CI 运行」。
