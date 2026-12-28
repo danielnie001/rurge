@@ -10287,6 +10287,94 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn daemon_fetch_dispatches_notifications_after_reload_with_one_worker() {
+            let origin = TestServer::spawn().await;
+            origin.set("/status", r#"{"message":"ready"}"#);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let data = root.join("data");
+            let net = root.join("network.json");
+            put_network(&net, &network_snapshot("Office", "192.0.2.1"));
+            std::fs::write(root.join("deny.js"), "$done({matched:true});").unwrap();
+            std::fs::write(
+                root.join("post.js"),
+                r#"
+                    fetch($argument).then(response => response.json()).then(data => {
+                        $notification.post($network.wifi.ssid, null, data.message, {test:true});
+                        $done();
+                    });
+                "#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("receive.js"),
+                r#"
+                    const d = $event.data;
+                    if (d.title !== "Office" || d.body !== "ready" || !d["script-options"].test)
+                        throw Error("bad notification");
+                    $done();
+                "#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("guard.js"),
+                "$notification.post('loop'); $done();",
+            )
+            .unwrap();
+            let conf = root.join("t.conf");
+            let profile = format!(
+                "[General]\nhttp-listen = 127.0.0.1:0\nsocks5-listen = 127.0.0.1:0\n\
+                 http-api = testkey@127.0.0.1:0\n[Rule]\nSCRIPT,deny,REJECT\nFINAL,DIRECT\n\
+                 [Script]\ndeny = type=rule, script-path=deny.js\n\
+                 post = type=event, event-name=profile-reloaded, script-path=post.js, argument={}\n",
+                origin.url("/status")
+            );
+            std::fs::write(&conf, &profile).unwrap();
+            let mut cmd = rurge_run(&conf, &data);
+            cmd.args(["--script-concurrency", "1"])
+                .env("RURGE_NETWORK_BACKEND", format!("file:{}", net.display()));
+            let (mut daemon, _errors) = spawn_command_reading_stderr(cmd);
+            let api = api_port(&daemon);
+
+            // The sink must use the new generation. SCRIPT,deny must not run
+            // recursively while fetch is holding the only worker.
+            std::fs::write(
+                &conf,
+                profile
+                    + "receive = type=event, event-name=notification, script-path=receive.js\n\
+                           guard = type=event, event-name=notification, script-path=guard.js\n",
+            )
+            .unwrap();
+            let (status, body) =
+                api_call(api, "POST", "/v1/profiles/reload", "testkey", Some("{}"));
+            assert_eq!(status, 200, "{body}");
+            wait_until("notification guard to reject the recursive post", || {
+                let (status, body) = api_call(api, "GET", "/v1/scripting", "testkey", None);
+                assert_eq!(status, 200, "{body}");
+                let report: Value = serde_json::from_str(&body).unwrap();
+                let scripts = &report["scripts"];
+                if scripts[3]["runs"]["exception"] != 1 {
+                    return false;
+                }
+                assert!(scripts[0]["runs"]["done"].is_null(), "{body}");
+                assert_eq!(scripts[1]["runs"]["done"], 1, "{body}");
+                assert_eq!(scripts[2]["runs"]["done"], 1, "{body}");
+                true
+            });
+            assert_eq!(origin.hits("/status"), 1);
+            let log = read_script_log(&data.join("scripts/logs"), "guard").unwrap();
+            assert!(
+                log.contains("inside a notification event script is not allowed"),
+                "{log}"
+            );
+            assert_eq!(
+                api_call(api, "POST", "/v1/stop", "testkey", Some("{}")).0,
+                200
+            );
+            assert_eq!(wait_for_exit(&mut daemon, 5), Some(0));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn daemon_runs_http_rule_and_dns_scripts_and_offline_cli_behaviors() {
             use rurge_dns::testing::MockDns;
 

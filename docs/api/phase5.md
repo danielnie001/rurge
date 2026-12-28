@@ -1,5 +1,7 @@
 # rurge HTTP API（阶段 5）
 
+**2026-12-22 更新**　当前可用的脚本全局对象、请求回调和通知载荷见文末「M4b　QuickJS 全局 API 与通知脚本」。前面各节保留各自实现时的状态。
+
 阶段 5 / M1（模块）、M2a（脚本里不要引擎的部分）、M3a（不要引擎的挂接）与 M4a（其余的全局 API，不要引擎的部分）的 API 参考；M2a、M3a 与 M4a 的设计、计划与它们新增和变了的写在后面「M2a」「M3a」「M4a」三节，这一段与下一段说的是 M1。M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
 
 **这一份写的是本地提交的行为：M1、M2a、M3a 与 M4a 的提交都在本地，CI 没有见过。** 下面每一处行为都只在一台 Windows 11 x86-64 开发机上的一次运行里由用例断言过（一台机器上的一次运行，不是 CI），没有手工验收。`modules/` 与 `modules.json` 在 Unix 上的权限（`0o700` 与 `0o600`）本机编译不到，CI 也还没有编译过；M2a 的 `scripts/store/` 与 `scripts/logs/` 同样。
@@ -881,3 +883,33 @@ M2a 里会出现的只有 L9；L1 ～ L8 写在 `rurge-script` 里，M2b 接上�
 ## 第 28 次 CI 运行（2026-12-21，三平台全绿）
 
 本节订正上面关于 M3b 尚缺单次三平台全绿 CI 证据与 `e89f985` 待确认的两句：`main` 推送至 `32f33c7` 后，第 28 次 CI 运行（50779843201，2026-12-21 运行、2026-12-22 读回，第 1 次尝试、零重跑，总耗时 16 分 59 秒）中 `bench`（2 分 6 秒）、`check (ubuntu-latest)`、`check (macos-latest)` 与 `check (windows-latest)` **一次性全部 0 错误通过（Success，0 errors）**，成为仓库历史上第六次三平台全绿，阶段 5 / M3b 全部代码与真实脚本端到端用例及 `f177ad5` / `4c58d0c` / `d727f3d` / `e89f985` 均已取得单次三平台全绿 CI 证据；全部 API 合同、错误码与备注文本无变更，细节见 `docs/status.md`「第 28 次 CI 运行」。
+
+## M4b　QuickJS 全局 API 与通知脚本（2026-12-22）
+
+本节更新 M4a、M2b 与 M3b 中尚未绑定的部分。守护进程启动脚本服务后，所有脚本类型共享下列接口。每次执行各自拥有上下文、请求额度和回调表。
+
+| 接口 | 行为 |
+| --- | --- |
+| `$network` | 运行开始时的只读快照。提供 `wifi`、`v4`、`v6` 和 `dns`。缺失的字段为 `null`，无 DNS 时为 `[]`，不提供蜂窝信息。 |
+| `$utils` | `geoip`、`ipasn`、`ipaso` 只接受 IP 字符串，其他类型或查不到时返回 `null`。`ungzip` 接受字节数组，成功返回 `Uint8Array`，格式不对或输出超过 128 MiB 时返回 `null`。 |
+| `$surge` | 九个方法沿用 M4a 的控制规则。设置方法同步返回布尔值。`retestGroup(name, callback)` 异步回调，成功给出含 `availablePolicyNames` 的对象，失败给出空对象。每次运行最多有 64 个待交付的重测回调，单独计数。`setEnhancedModeEnabled` 仍检查来源权限。 |
+| `$notification.post(title, subtitle, body, options)` | 写入脚本日志，并按当前配置顺序提交 `notification` 脚本。事件的 `data` 带 `identifier` 与调用时提供的文本，空串保留，缺失字段省略。选项对象经 JSON 传给 `data["script-options"]`。接收脚本再调用 `post` 会抛异常，改写 `$event.name` 无法解除限制。桌面显示留待阶段 6。 |
+| `$httpClient` | 七个方法接受 URL 或 M4a 所列选项。成功回调为 `(null, response, data)`，失败为 `(error, null, null)`。响应含 `status`、`headers`，仅在存在尾部字段时含 `trailers`。头可按任意大小写读取，启用 `full-header-mode` 后返回保留重复项的数组。`binary-mode` 返回字节数组。 |
+| `fetch` | 返回 Promise，与 `$httpClient` 共用每次运行 64 个请求名额。请求从提交到交付回调占一个名额。支持七种方法和三种重定向模式，不使用自动 Cookie。响应含 `status`、`ok`、`headers` 和一次性读取方法 `text()`、`json()`、`bytes()`、`arrayBuffer()`。 |
+| WebAPI | 支持 Base64、UTF-8 编解码、`URL` 和双向同步的 `searchParams`。修改 `host` 或 `protocol` 会同步更新 `href` 和 `origin`。遍历查询参数时，后续读取会反映增删操作。随机数和 `crypto.subtle` 复用 M4a 的算法及限制，提供摘要、原始密钥导入、HMAC 签名与验证、AES-GCM 加解密。未提供流式正文、流式文本解码或密钥导出。 |
+
+例如，启动事件脚本可以向本机测试服务取 JSON，处理完成后结束运行。
+
+```js
+fetch("http://127.0.0.1:8080/status")
+    .then(response => response.json())
+    .then(data => $notification.post("服务状态", "", String(data.status)))
+    .catch(() => console.log("status request failed"))
+    .finally(() => $done())
+```
+
+等待期间定时器仍会执行。每个回调返回后先处理 Promise 微任务。`$done()`、异常、超时和停机都会取消剩余请求。同步控制调用被超时或停机打断后，紧随的 `$done()` 无法把结局改成成功。
+
+脚本发起的 HTTP 请求遇到 `[Host] script:` 时走标准 DNS 解析，跳过脚本缓存和同名脚本的等待队列。`$httpClient` 的选项转换失败（例如正文含循环引用）也会异步回调错误。`fetch` 按 UTF-8 读取响应头。`json()` 遇到非法 UTF-8 或无效 JSON 时以 `TypeError` 拒绝，读取失败同样消耗正文。
+
+通知提交后独立排队，不受发送脚本正常结束影响。每条通知为全部接收脚本一次性预留名额，这些脚本共享一份序列化数据。进程最多预留 1024 个接收任务和 32 MiB 的事件数据。最后一个接收任务结束或取消时归还该批额度。任一额度不足时保留发布日志，跳过这一条通知的全部脚本分派并记录告警，发送脚本无需等待。

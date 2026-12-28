@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, header};
+use http::HeaderMap;
 use rurge_config::Config;
 use rurge_config::rule::ProtocolKind;
 use rurge_config::script::{Missing, Script, ScriptKind, ScriptText};
@@ -23,7 +23,7 @@ use rurge_net::BoxFuture;
 use rurge_rules::{RuleAnswer, RuleScriptInput, RuleScripts};
 use rurge_script::engine::{Input, Report, ScriptJob};
 use rurge_script::runner::{Outcome, Submission};
-use rurge_script::value::{Value, decode_latin1, encode_latin1};
+use rurge_script::value::{Value, decode_latin1};
 
 use crate::runtime::RemoteScript;
 use crate::scripting::{ScriptRuntime, resolve_script_text_from};
@@ -140,10 +140,14 @@ impl RuleScripts for ScriptHooks {
 }
 
 impl DnsScripts for ScriptHooks {
+    fn skip_reason(&self) -> Option<&'static str> {
+        crate::script_host::in_script_http().then_some("skipped inside script request")
+    }
+
     fn run<'a>(&'a self, name: &'a str, domain: &'a str) -> BoxFuture<'a, DnsAnswer> {
         Box::pin(async move {
-            if crate::script_host::in_script_http() {
-                return DnsAnswer::Standard("skipped inside script request".to_string());
+            if let Some(why) = self.skip_reason() {
+                return DnsAnswer::Standard(why.to_string());
             }
             let Some(runtime) = self.active_runtime() else {
                 return DnsAnswer::Standard("disabled".to_string());
@@ -564,43 +568,12 @@ fn parse_dns_ttl(val: &Value) -> Result<Option<Duration>, &'static str> {
 /// Encodes HTTP headers into either `{field, value}` array (`full_header_mode`)
 /// or lowercase-keyed folded object (`phase 5 M3 design 9.3`).
 fn encode_headers(headers: &HeaderMap, full_header_mode: bool) -> Value {
-    if full_header_mode {
-        let mut items = Vec::with_capacity(headers.len());
-        for (name, value) in headers {
-            items.push(Value::Object(vec![
-                (
-                    "field".to_string(),
-                    Value::String(name.as_str().to_string()),
-                ),
-                (
-                    "value".to_string(),
-                    Value::String(encode_latin1(value.as_bytes())),
-                ),
-            ]));
-        }
-        return Value::Array(items);
-    }
-
-    let mut entries = Vec::with_capacity(headers.keys_len());
-    for name in headers.keys() {
-        let mut values = headers.get_all(name).iter();
-        let Some(first) = values.next() else {
-            continue;
-        };
-        let joined = if *name == header::SET_COOKIE {
-            encode_latin1(first.as_bytes())
-        } else {
-            let sep = if *name == header::COOKIE { "; " } else { ", " };
-            let mut out = encode_latin1(first.as_bytes());
-            for next in values {
-                out.push_str(sep);
-                out.push_str(&encode_latin1(next.as_bytes()));
-            }
-            out
-        };
-        entries.push((name.as_str().to_string(), Value::String(joined)));
-    }
-    Value::Object(entries)
+    rurge_script::value::encode_headers(
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes())),
+        full_header_mode,
+    )
 }
 
 /// Encodes an optional HTTP body (`phase 5 M3 design 7.4, 8.3, 9.4`).

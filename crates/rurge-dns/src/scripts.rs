@@ -31,5 +31,11 @@ pub enum DnsAnswer {
 /// script host in production and by test doubles in unit tests. No time limit
 /// of its own: the script's `timeout` bounds it (design 4.1).
 pub trait DnsScripts: Send + Sync {
+    /// A lookup made by a script's own HTTP request must not wait on a
+    /// script already in flight, even when it would never start a new run.
+    fn skip_reason(&self) -> Option<&'static str> {
+        None
+    }
+
     fn run<'a>(&'a self, name: &'a str, domain: &'a str) -> BoxFuture<'a, DnsAnswer>;
 }

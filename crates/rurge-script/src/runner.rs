@@ -336,6 +336,7 @@ impl Future for RunHandle {
 /// What one run is told: when its deadline is, and whether it was interrupted
 /// (design 9.1, 9.2). `interrupted` reads an atomic and the clock, so an
 /// executor may call it as often as it likes.
+#[derive(Clone)]
 pub struct RunControl {
     deadline: Instant,
     closing: Arc<AtomicBool>,
@@ -376,10 +377,21 @@ impl RunControl {
     /// Waits until `until`, the deadline or the closing of the runner,
     /// whichever comes first (design 9.2).
     pub fn wait(&self, until: Instant) {
+        self.wait_for(until, || false)
+    }
+
+    /// A host completion can race the worker going to sleep. Check its inbox
+    /// under the same mutex that the sender takes after delivering the result.
+    pub(crate) fn wake(&self) {
+        let _guard = lock(&self.signal.0);
+        self.signal.1.notify_all();
+    }
+
+    pub(crate) fn wait_for(&self, until: Instant, mut ready: impl FnMut() -> bool) {
         let (mutex, cond) = &*self.signal;
         let mut guard = lock(mutex);
         loop {
-            if self.closing.load(Ordering::Relaxed) {
+            if self.cancelled() || ready() {
                 return;
             }
             let now = Instant::now();

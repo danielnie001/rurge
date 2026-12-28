@@ -3,9 +3,8 @@
 //! the `crypto` calls and the `fetch` adapter over `ScriptHost::http_request`.
 //!
 //! Everything here is plain Rust on the packages the lock file already holds
-//! (`base64`, `url`, `ring`, `serde_json`); the JavaScript bindings that hand
-//! these calls to a script are M4b's, after the owner answers the phase 5
-//! design's Q1. No message here repeats what a script passed in: a key, a
+//! (`base64`, `url`, `ring`, `serde_json`). The JavaScript bindings live in
+//! `bindings`. No message here repeats what a script passed in: a key, a
 //! plaintext, a URL path or query, a header value (phase 5 design 11).
 
 use std::fmt;

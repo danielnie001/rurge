@@ -10,13 +10,16 @@ use std::time::Duration;
 use crate::engine::Engine;
 use crate::external_resources::laid_modules;
 use crate::runtime::{RemoteScript, Runtime};
+use crate::script_host::{NotificationEvent, NotificationSink};
 use rurge_config::cron::CronSpec;
 use rurge_config::script::{Missing, ScriptText};
 use rurge_config::{EventName, Script, ScriptKind, ScriptSource};
 use rurge_net::resource::ResourceState;
 use rurge_script::engine::{Environment, Input, QuickJs, Report, ScriptJob};
+use rurge_script::host::ScriptHost;
 use rurge_script::logs::Logs;
 use rurge_script::runner::{Counts, Executor, RunHandle, Runner, Submission};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Configuration for starting the process-level JavaScript script runner
 /// (`Engine::start_scripts`).
@@ -71,6 +74,81 @@ pub struct ScriptStatus {
     pub from_module: Option<String>,
     /// Execution counts and cumulative timings for this script's name.
     pub runs: Counts,
+}
+
+// A single worker can be both the producer and the only consumer. Reserve
+// room for an entire dispatch without blocking it or splitting the handlers.
+const NOTIFICATION_HANDLERS: usize = 1024;
+const NOTIFICATION_BYTES: usize = 32 * 1024 * 1024;
+
+struct ScriptNotifications {
+    engine: std::sync::Weak<Engine>,
+    handlers: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+struct NotificationBatch {
+    json: String,
+    _handlers: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for NotificationBatch {
+    fn as_ref(&self) -> &[u8] {
+        self.json.as_bytes()
+    }
+}
+
+impl ScriptNotifications {
+    fn reserve(&self, count: usize, json: String) -> Option<Input> {
+        let batch = NotificationBatch {
+            _handlers: self
+                .handlers
+                .clone()
+                .try_acquire_many_owned(count.try_into().ok()?)
+                .ok()?,
+            _bytes: self
+                .bytes
+                .clone()
+                .try_acquire_many_owned(json.len().try_into().ok()?)
+                .ok()?,
+            json,
+        };
+        // All handlers share the payload. Cancellation, queue drain and
+        // ordinary completion all release the permits with the last copy.
+        Some(Input::Notification {
+            data: bytes::Bytes::from_owner(batch),
+        })
+    }
+}
+
+impl NotificationSink for ScriptNotifications {
+    fn on_notification(&self, event: NotificationEvent) {
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        let mut data = serde_json::Map::new();
+        data.insert("identifier".into(), event.identifier.into());
+        for (key, text) in [
+            ("title", event.title),
+            ("subtitle", event.subtitle),
+            ("body", event.body),
+        ] {
+            if let Some(value) = text {
+                data.insert(key.into(), value.into());
+            }
+        }
+        if let Some(options) = event.script_options {
+            data.insert("script-options".into(), options.into());
+        }
+        engine.queue_event(EventName::Notification, |count| {
+            let input = self.reserve(count, serde_json::Value::Object(data).to_string());
+            if input.is_none() {
+                tracing::warn!("script notification queue full, skipped delivery");
+            }
+            input
+        });
+    }
 }
 
 impl Engine {
@@ -149,12 +227,15 @@ impl Engine {
             opts.data_dir.join("scripts").join("store"),
         ));
         let logs = Arc::new(Logs::open(opts.data_dir.join("scripts").join("logs")));
-        let executor: Arc<dyn Executor<ScriptJob>> = Arc::new(QuickJs::new(
-            store,
-            logs,
-            opts.environment,
-            opts.memory_limit,
-        ));
+        let weak = Arc::downgrade(self);
+        let executor: Arc<dyn Executor<ScriptJob>> =
+            Arc::new(
+                QuickJs::new(store, logs.clone(), opts.environment, opts.memory_limit).with_host(
+                    move || {
+                        Some(weak.upgrade()?.script_host(Some(logs.clone())) as Arc<dyn ScriptHost>)
+                    },
+                ),
+            );
         let runner = Arc::new(Runner::new(
             opts.concurrency,
             executor,
@@ -196,6 +277,14 @@ impl Engine {
             } else {
                 extra.runner.close(Duration::ZERO);
             }
+        } else {
+            self.shared
+                .notifications
+                .set_sink(Arc::new(ScriptNotifications {
+                    engine: Arc::downgrade(self),
+                    handlers: Arc::new(Semaphore::new(NOTIFICATION_HANDLERS)),
+                    bytes: Arc::new(Semaphore::new(NOTIFICATION_BYTES)),
+                }));
         }
         Ok(())
     }
@@ -205,6 +294,7 @@ impl Engine {
         let Some(sr) = self.shared.scripts.get() else {
             return;
         };
+        self.shared.notifications.clear_sink();
         let cron = sr
             .cron_stop
             .lock()
@@ -223,29 +313,48 @@ impl Engine {
 
     /// Queues every `event` script matching `event` in `Config::scripts` order.
     pub fn fire_script_event(&self, event: EventName) -> Vec<RunHandle> {
+        self.queue_event(event, |_| {
+            Some(Input::Event {
+                name: event.name().to_string(),
+            })
+        })
+    }
+
+    fn queue_event(
+        &self,
+        event: EventName,
+        make_input: impl FnOnce(usize) -> Option<Input>,
+    ) -> Vec<RunHandle> {
         let Some(sr) = self.shared.scripts.get() else {
             return Vec::new();
         };
         let runtime = self.runtime();
-        let mut handles = Vec::new();
-        for script in &runtime.config.scripts {
-            if matches!(script.kind, ScriptKind::Event(Some(name)) if name == event) {
-                let text = resolve_job_text(&runtime, script);
-                let handle = sr.runner.submit(Submission {
-                    name: Arc::from(script.name.as_str()),
-                    kind: script.kind.name(),
-                    timeout: script.timeout,
-                    job: ScriptJob {
-                        script: Arc::new(script.clone()),
-                        text,
-                        input: Input::Event {
-                            name: event.name().to_string(),
-                        },
-                        report: Arc::new(Report::default()),
-                    },
-                });
-                handles.push(handle);
-            }
+        let scripts =
+            runtime.config.scripts.iter().filter(
+                |script| matches!(script.kind, ScriptKind::Event(Some(name)) if name == event),
+            );
+        let count = scripts.clone().count();
+        if count == 0 {
+            return Vec::new();
+        }
+        let Some(input) = make_input(count) else {
+            return Vec::new();
+        };
+        let mut handles = Vec::with_capacity(count);
+        for script in scripts {
+            let text = resolve_job_text(&runtime, script);
+            let handle = sr.runner.submit(Submission {
+                name: Arc::from(script.name.as_str()),
+                kind: script.kind.name(),
+                timeout: script.timeout,
+                job: ScriptJob {
+                    script: Arc::new(script.clone()),
+                    text,
+                    input: input.clone(),
+                    report: Arc::new(Report::default()),
+                },
+            });
+            handles.push(handle);
         }
         handles
     }
@@ -336,6 +445,7 @@ fn resolve_job_text(runtime: &Runtime, script: &Script) -> Option<Arc<str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod m4b;
     use std::path::Path;
     use std::time::{Duration, Instant};
 

@@ -273,7 +273,19 @@ impl ParsedUrl {
             .map_err(|_| WebApiError::Type("cannot set the port".to_string()))
     }
 
-    /// Replace the host.
+    /// Assign a DOM URL host, including an optional port or bracketed IPv6.
+    pub fn set_host(&mut self, host: &str) -> Result<(), WebApiError> {
+        url::quirks::set_host(&mut self.inner, host)
+            .map_err(|_| WebApiError::Type("cannot set the host".to_string()))
+    }
+
+    /// Replace the scheme, with or without its trailing colon.
+    pub fn set_protocol(&mut self, protocol: &str) -> Result<(), WebApiError> {
+        url::quirks::set_protocol(&mut self.inner, protocol)
+            .map_err(|_| WebApiError::Type("cannot set the protocol".to_string()))
+    }
+
+    /// Replace the host name alone.
     pub fn set_hostname(&mut self, hostname: &str) -> Result<(), WebApiError> {
         self.inner
             .set_host(Some(hostname))

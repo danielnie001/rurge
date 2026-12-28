@@ -709,3 +709,11 @@ CI 运行 50722821317（第 26 次，`99fc1a4`，2026-12-21；前次 `4c58d0c` �
 CI 运行 50761002236（第 27 次，`d418bf4`，2026-12-21；前次 `d727f3d` 已在 `windows-latest` 0 错误通过）起另有一条（修在 `e89f985`）：
 
 **`tests/interop/src/lib.rs` 的 `Reference::wait_ready` 探测回环 TCP 端口时经 `is_self_connect` 拒绝 `local_addr == peer_addr` 的 Linux TCP 自连；启动后必定输出就绪日志的参照服务端（如 `xray`）经 `Reference::spawn_unready` 先等日志就绪行再做 TCP 端口探测**：第 27 次运行的 `ubuntu-latest` 上，`rurge-interop --test xray :: vmess_udp_with_either_cipher` 在首条 VMess UDP 拨号报 `Connection refused (os error 111)`，且诊断为 `xray was still running when the test failed; its log is empty`——对照 Xray-core v26.3.27 上游源码（`main/run.go:77`、`core/xray.go:395`、`infra/conf/log.go:31,61`），`xray` 在 `loglevel: warning` 下必先向 stdout 打版本横幅、在全部入站绑定监听后再打 `[Warning] core: Xray 26.3.27 started`，日志为空表明 `wait_ready` 在 `xray` 启动完成前即误判就绪。`Xray::spawn` 现先调 `wait_for_output(" started")` 再调 `wait_ready()`；本机无 `xray` 二进制，仅验了 `rurge-interop` 46/46 单测与工作区门禁，三平台 CI 真 `xray` 实效待下次推送确认。
+
+### 阶段 5 / M4b　脚本宿主与 WebAPI
+
+`cargo test -p rurge-script --lib webapi_globals` 在 QuickJS 中运行 UTF-8、Base64、URL、随机数、摘要、HMAC 与 AES-GCM 样本。URL 测试覆盖修改主机、协议、默认端口、IPv6 地址和遍历期间更新查询参数。
+
+`cargo test -p rurge-engine --lib scripting::tests::m4b` 启动真实引擎和一个脚本工作线程，覆盖控制调用中断、通知顺序和防环、通知过载与额度归还、GeoIP 入参、回环 HTTP 与尾部字段、请求参数转换失败、Fetch 解码、取消、请求上限以及零延时定时器。同名 DNS 用例让 `dns` 脚本请求正在解析的域名，通过回环 DNS 和 HTTP 服务的实际命中确认没有等待自身。网络用例使用本机临时端口。真实网卡、HTTPS 站点和社区脚本另见 [手工清单](acceptance/phase5-manual.md) 的 M4。
+
+`cargo test --workspace --test cli daemon_fetch_dispatches_notifications_after_reload_with_one_worker` 启动隔离的 `rurge run`，热重载加入两个通知脚本。配置的 `SCRIPT,deny,REJECT` 用来检查脚本自身的 HTTP 请求不会再次触发规则脚本。用例通过 `GET /v1/scripting` 确认发送、接收与防循环的结果，再通过 `POST /v1/stop` 停机。

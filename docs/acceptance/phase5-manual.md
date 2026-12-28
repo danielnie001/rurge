@@ -2,11 +2,11 @@
 
 需要真实的平台、真实的社区模块与真实的站点的项目。自动化测试只用回环地址：装与更新的是测试自己的 `TestServer`，模块、Profile 与 `modules.json` 都写在用例的临时目录里，端到端用例让模块的一条规则改变一个发往 `127.0.0.1` 的请求的去向。所以下面这些覆盖不了：真实的社区模块（它的写法、它引用的规则集与 `[MITM]` 名单都是别人写的）、从真实站点取一个 `.sgmodule`、真实的浏览器经代理发出的请求、Windows、Linux 与 macOS 上数据目录与文件的权限与属主（Unix 上的 `0o600` 与 `0o700` 带 `#[cfg(unix)]`：这台 Windows 开发机编译不到，M1 的提交 CI 也还没有见过，所以至今没有被编译、运行过）、真实的使用者对 `rurge module` 输出的观感。由项目所有者在自己的机器上验收；每一项记下日期、系统版本与结果。**一项也没有做过。**
 
-清单随里程碑逐节增加：现有 M1（模块，12 项）、M2（脚本引擎与运行，M2b，6 项）与 M3（HTTP、规则与 DNS 脚本挂接，M3b，6 项）三节，共 24 项，M4 ～ M5 的项随各自的里程碑加（M4b 与 M5 尚未完成）。阶段 5 的总设计是 `docs/superpowers/specs/2026-11-12-phase5-scripting-modules-design.md`，M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`（先读它第 22 节：第 1 ～ 21 条是写计划与执行时对正文的订正），M2 的设计是 `docs/superpowers/specs/2026-11-13-phase5-m2-script-runtime-design.md`（先读第 17、20 节），M3 的设计是 `docs/superpowers/specs/2026-11-15-phase5-m3-script-hooks-design.md`（先读第 16、17、19 节），已完成的实施计划包括 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`、`docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`、`docs/superpowers/plans/2026-12-16-phase5-m2b-script-engine-plan.md` 与 `docs/superpowers/plans/2026-12-17-phase5-m3b-script-hooks-engine-plan.md`；API、脚本运行时行为与每一句诊断见 `docs/api/phase5.md`，与 Surge 的差异登记在 `docs/surge-compatibility-matrix.md` 的 1.5 节与第 3、6、7、8、10 节。**每一项都要在 Windows、Linux 与 macOS 上各做一遍。**
+清单随里程碑逐节增加：现有 M1（模块，12 项）、M2（脚本引擎与运行，M2b，6 项）、M3（HTTP、规则与 DNS 脚本挂接，M3b，6 项）和 M4（全局 API，4 项）四节，共 28 项。阶段 5 的总设计是 `docs/superpowers/specs/2026-11-12-phase5-scripting-modules-design.md`，M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`（先读它第 22 节：第 1 ～ 21 条是写计划与执行时对正文的订正），M2 的设计是 `docs/superpowers/specs/2026-11-13-phase5-m2-script-runtime-design.md`（先读第 17、20 节），M3 的设计是 `docs/superpowers/specs/2026-11-15-phase5-m3-script-hooks-design.md`（先读第 16、17、19 节），已完成的实施计划包括 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`、`docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`、`docs/superpowers/plans/2026-12-16-phase5-m2b-script-engine-plan.md` 与 `docs/superpowers/plans/2026-12-17-phase5-m3b-script-hooks-engine-plan.md`；API、脚本运行时行为与每一句诊断见 `docs/api/phase5.md`，与 Surge 的差异登记在 `docs/surge-compatibility-matrix.md` 的 1.5 节与第 3、6、7、8、10 节。**每一项都要在 Windows、Linux 与 macOS 上各做一遍。**
 
 ## 怎么用
 
-**先做哪一节。** 现有 M1、M2 与 M3 三节（共 24 项），按节从上往下做：M1 里 1 ～ 8 只动 Profile 的目录与数据目录里的文件，9 只看文件的权限，10 手改坏一份状态文件（做完改回来），11 要 `rurge run --watch`，12 要另起一次带 `--no-network` 的守护进程；M2 里 `M2/1` ～ `M2/6` 验证真实平台上的事件与 cron 脚本运行、日志与存储权限、`debug=true` 热重读、网络切换、死循环/OOM 隔离及优雅停机；M3 里 `M3/1` ～ `M3/6` 验证真浏览器经 MITM 跑 `http-request` / `http-response`、真机进程路径与 DNS 解析下的 `SCRIPT` 规则与 `[Host] script:`、`scripting` 实时开关与热重载换代，以及离线 CLI 提示与告警清理。每一项做完把改过的文件与开关状态改回来；不再用到的模块或脚本删掉（1 放的那一个 `block.sgmodule` 留给 6 与 11 用）。
+**先做哪一节。** 现有 M1 至 M4 四节（共 28 项），按节从上往下做：M1 里 1 ～ 8 只动 Profile 的目录与数据目录里的文件，9 只看文件的权限，10 手改坏一份状态文件（做完改回来），11 要 `rurge run --watch`，12 要另起一次带 `--no-network` 的守护进程；M2 里 `M2/1` ～ `M2/6` 验证真实平台上的事件与 cron 脚本运行、日志与存储权限、`debug=true` 热重读、网络切换、死循环/OOM 隔离及优雅停机；M3 里 `M3/1` ～ `M3/6` 验证真浏览器经 MITM 跑 `http-request` / `http-response`、真机进程路径与 DNS 解析下的 `SCRIPT` 规则与 `[Host] script:`、`scripting` 实时开关与热重载换代，以及离线 CLI 提示与告警清理。M4 检查网络快照、请求、通知脚本和社区脚本。每一项做完把改过的文件与开关状态改回来；不再用到的模块或脚本删掉（1 放的那一个 `block.sgmodule` 留给 6 与 11 用）。
 
 **引用怎么写。** 这一份里引用清单的项一律写 `节/编号`（如 `M1/3`），同一节之内可以只写编号。
 
@@ -99,3 +99,16 @@
 | M3/4 | **真机 `[Host] script:` 缓存、清除、`server`/`servers` 与 `{}` 回退。** 在 `[Host]` 配三条 `script:`：(a) 返回 `{ address: "<测试 IP>", ttl: 120 }`；(b) 返回 `{ server: "<可达公共或内网 DNS IP>" }`（端口由宿主配 53）；(c) 返回 `{}` 回退标准解析。依次访问三个域名，检查 `GET /v1/dns`，再调 `POST /v1/dns/flush` 后再次访问 (a) | (a) 首次命中运行脚本、二次命中直接走缓存（`$persistentStore` 计数不变），`GET /v1/dns` 的 `dnsCache` 见 `server: "script:<name>"`，调 `POST /v1/dns/flush` 后该项清除并再次运行脚本；(b) 向指定 DNS 53 端口查询且结果不进缓存；(c) 回退标准解析且不落入后续 `[Host]` 条目 | `GET /v1/dns`；`POST /v1/dns/flush`；`GET /v1/scripting` `"runs"`；daemon DEBUG 日志（`[Host] script answered`） | | | |
 | M3/5 | **`scripting` 开关实时切换与配置热重载换代。** 在运行中调 `POST /v1/features/scripting` 置 `{"enabled":false}`，依次发请求触及 `http-request`、`http-response`、`SCRIPT` 与 `[Host] script:`；随后置回 `true` 再测；最后修改某脚本文件并改 `<conf>` 调 `POST /v1/profiles/reload`（或 `SIGHUP`）触发热重载再发请求 | 开关为 `false` 时四类脚本均不执行（请求记录见 `disabled` / 标准回退），置回 `true` 立即恢复执行（无需重启）；热重载后新一代 `ScriptHooks` 与新脚本文本生效，同名脚本 `GET /v1/scripting` `"runs"` 计数跨重载保留 | `POST /v1/features/scripting`；`POST /v1/profiles/reload`；`GET /v1/requests/recent`；`GET /v1/scripting` | | | |
 | M3/6 | **`rurge check` 与离线 `rule match` / `dns lookup` 提示。** 对同时含 `SCRIPT` 规则、`[Host] script:`、`http-request` 与 `http-response` 的 `<conf>` 依次执行 `rurge check -c <conf> --data-dir <数据目录>`、`rurge rule match -c <conf> --data-dir <数据目录> <域名> --explain` 与 `rurge dns lookup -c <conf> --data-dir <数据目录> <域名> --trace` | `rurge check` 退出码 `0` 且输出不含 `W0013`（`SCRIPT`）与 `W0027`（`script:`）；`rule match --explain` 输出含 `SCRIPT rules run only in the rurge daemon; treated as no match`；`dns lookup --trace` 的 `stderr` 含 ``[Host] `<域名>`: scripts run only in the rurge daemon; resolved without the script``、不含 `W0027` 并回退标准解析返回结果 | 三条命令的标准输出、标准错误与退出码 | | | |
+
+---
+
+## M4　全局 API 与通知事件（M4b）
+
+沿用 M3 的独立配置与数据目录。测试脚本使用 `type=event,event-name=engine-started`，异步用例在最后一个回调里调用 `$done()`。只记录比对结果，隐藏网络标识与凭据。
+
+| # | 操作 | 期望 | 怎么看 | 结果 | 日期 | 系统版本 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M4/1 | 切换真实网络，用 `network-changed` 脚本读取 `$network`。在有 GeoIP 数据的环境里查询一个已知地址 | 地址、接口、DNS 与当前网络相符，缺失项为空。国家与 AS 信息和本地库一致 | 对照系统网络设置和脚本日志 | | | |
+| M4/2 | 让 `$httpClient` 和 `fetch` 访问可控的 HTTPS 服务，分别用策略组和默认规则，检查重复头、二进制正文、重定向和 HTTP/2 尾部字段 | 选路符合配置，数组头保留同名字段，尾部字段存在时可读，正文与服务端相同 | 核对服务端记录及 `/v1/requests/recent` | | | |
+| M4/3 | 单工作线程下发一条带选项的通知，让两个 `notification` 脚本接收。让其中一个再发通知，随后热重载去掉一个接收脚本并重测 | 未提供的字段省略，选项回传，再次发送抛异常，无循环。重载后仅现有接收脚本运行 | 观察脚本日志与 `/v1/scripting` 计数。阶段 6 再核对桌面显示 | | | |
+| M4/4 | 用已审阅的社区脚本处理测试数据，覆盖 URL 查询参数、UTF-8 编解码、摘要和策略组切换 | 结果与样本预期相同，切换后的 `selectGroupDetails()` 与实际选择一致 | 比对脱敏后的输出及策略组状态，完成后恢复原选择 | | | |

@@ -17,20 +17,8 @@ use crate::convert::{JsConvertError, JsHelpers};
 use crate::engine::{Environment, Input, MAX_TIMER_DELAY_MS, MAX_TIMERS, RunState, is_oom_value};
 use crate::store::Identity;
 
-/// Globals explicitly absent in M2 (including platform-foreign and M4 globals).
-const FORBIDDEN_GLOBALS: [&str; 11] = [
-    "$trigger",
-    "Egern",
-    "module",
-    "$task",
-    "$loon",
-    "$rocket",
-    "$httpClient",
-    "$network",
-    "$utils",
-    "$surge",
-    "$notification",
-];
+/// Platform-foreign globals and the phase 6 manual trigger.
+const FORBIDDEN_GLOBALS: [&str; 6] = ["$trigger", "Egern", "module", "$task", "$loon", "$rocket"];
 
 /// Installs M2/M3 global objects and trigger inputs onto the JS global object.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: &RunState) -> rquickjs::Result<()> {
@@ -46,6 +34,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: &RunState) -> rquickjs::Result
     install_timers(&globals, state)?;
     install_console(ctx, &globals, state)?;
     install_persistent_store(ctx, &globals, state)?;
+    crate::bindings::install(ctx, &helpers, state.bridge.as_ref())?;
     Ok(())
 }
 
@@ -123,6 +112,12 @@ fn install_input<'js>(
             event.set("data", Object::new(ctx.clone())?)?;
             globals.set("$event", event)
         }
+        Input::Notification { data } => {
+            let event = Object::new(ctx.clone())?;
+            event.set("name", "notification")?;
+            event.set("data", ctx.json_parse(data.as_ref())?)?;
+            globals.set("$event", event)
+        }
         Input::Rule { request } => {
             let req = crate::convert::value_to_js(ctx, request)?;
             globals.set("$request", req)
@@ -159,7 +154,9 @@ fn install_done<'js>(globals: &Object<'js>, state: &RunState) -> rquickjs::Resul
                   first: Opt<Value<'js>>,
                   _rest: Rest<Value<'js>>|
                   -> rquickjs::Result<()> {
-                if run.done_entered.get() {
+                // A blocking host call may have exhausted the deadline before
+                // QuickJS polls its interrupt handler again.
+                if run.done_entered.get() || run.interrupted() {
                     return Ok(());
                 }
                 run.done_entered.set(true);
@@ -175,34 +172,22 @@ fn install_done<'js>(globals: &Object<'js>, state: &RunState) -> rquickjs::Resul
 
                 // Keep `run.done` false during conversion so the interrupt handler does not
                 // abort our private JS helpers, while timeout and cancellation remain active.
-                match crate::convert::js_to_done_value(&ctx, &helpers, first.0, &run) {
-                    Ok(value) => {
-                        let mut slot = run
-                            .report
-                            .result
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        *slot = Some(Ok(value));
-                        drop(slot);
-                        run.done.store(true, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    Err(JsConvertError::Unusable(reason)) => {
-                        let mut slot = run
-                            .report
-                            .result
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        *slot = Some(Err(reason));
-                        drop(slot);
-                        run.done.store(true, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    Err(JsConvertError::Fatal(err)) => {
-                        // Do not mark `done` so `classify_error` reports OutOfMemory / Timeout / Cancelled.
-                        Err(err)
-                    }
+                let result = match crate::convert::js_to_done_value(&ctx, &helpers, first.0, &run) {
+                    Ok(value) => Ok(value),
+                    Err(JsConvertError::Unusable(reason)) => Err(reason),
+                    Err(JsConvertError::Fatal(err)) => return Err(err),
+                };
+                let mut slot = run
+                    .report
+                    .result
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                // Conversion itself can call getters and reenter the host.
+                if !run.interrupted() {
+                    *slot = Some(result);
+                    run.done.store(true, Ordering::Relaxed);
                 }
+                Ok(())
             },
         ),
     )
@@ -802,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn forbidden_and_unimplemented_globals_are_undefined() {
+    fn hostless_executor_omits_host_and_platform_globals() {
         let dir = tempfile::tempdir().unwrap();
         let executor = Arc::new(make_executor(dir.path(), 64 * 1024 * 1024));
 
@@ -834,6 +819,74 @@ mod tests {
         let job = make_event_job("forbidden_globals", code, None);
         let (outcome, _) = run_with_runner(executor, job, Duration::from_secs(5));
         assert_eq!(outcome, Outcome::Done);
+    }
+
+    #[test]
+    fn webapi_globals_in_real_quickjs() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = Arc::new(make_executor(dir.path(), 16 * 1024 * 1024));
+        let code = r##"
+            function check(ok, label) { if (!ok) throw new Error(label); }
+            (async () => {
+                const enc = new TextEncoder();
+                const dec = new TextDecoder("utf8");
+                check(dec.decode(enc.encode("台北🌊")) === "台北🌊", "utf8");
+                check(dec.decode(new Uint8Array([0xef,0xbb,0xbf,65])) === "A", "BOM");
+                let fatal = false;
+                try { new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array([255])); }
+                catch (err) { fatal = err instanceof TypeError; }
+                check(fatal && atob(btoa("\x00\xff")) === "\x00\xff", "encoding");
+                const url = new URL("../p?z=0&a=1&a=2", "https://example.org/a/b");
+                const params = url.searchParams;
+                params.append("b", "x y");
+                params.sort();
+                check(url.href === "https://example.org/p?a=1&a=2&b=x+y&z=0", "query");
+                url.search = "?key=a+b&key=c";
+                check(params.getAll("key").join("/") === "a b/c", "live");
+                params.set("key", "ä");
+                url.hash = "#test";
+                check(url.search === "?key=%C3%A4" && params.size === 1 && url.hash === "#test", "set");
+                url.host = "[::1]:8080";
+                url.protocol = "http:";
+                check(url.origin === "http://[::1]:8080" && url.hostname === "[::1]" &&
+                    url.href === "http://[::1]:8080/p?key=%C3%A4#test", "host and scheme");
+                url.host = "example.org:80";
+                check(url.port === "" && url.host === "example.org", "default port");
+                url.search = "?a=1&b=2&c=3";
+                const it = params.entries();
+                check(it.next().value[0] === "a", "iterate");
+                params.delete("b");
+                check(it.next().value[0] === "c", "live delete");
+                url.search = "?a=1&c=2&d=3";
+                check(it.next().value[0] === "d", "live search");
+                const random = new Uint16Array(8);
+                check(crypto.getRandomValues(random) === random, "random");
+                const subtle = crypto.subtle, msg = enc.encode("abc");
+                const digest = new Uint8Array(await subtle.digest("SHA-256", msg));
+                check(digest.length === 32 && digest[0] === 186 && digest[31] === 173, "digest");
+                const h = await subtle.importKey("raw", msg, {name:"HMAC",hash:"SHA-256"}, false, ["sign","verify"]);
+                const sig = await subtle.sign("HMAC", h, msg);
+                check(await subtle.verify("HMAC",h,sig,msg), "verify");
+                check(!await subtle.verify("HMAC",h,sig,msg.subarray(1)), "signature mismatch");
+                const key = await subtle.importKey("raw", random, "AES-GCM", false, ["encrypt","decrypt"]);
+                const opts = {name:"AES-GCM",iv:crypto.getRandomValues(new Uint8Array(12)),additionalData:msg};
+                const cipher = await subtle.encrypt(opts,key,msg);
+                check(dec.decode(await subtle.decrypt(opts,key,cipher)) === "abc", "AES-GCM");
+                new Uint8Array(cipher)[0] ^= 1;
+                let rejected = false;
+                try { await subtle.decrypt(opts,key,cipher); } catch (e) { rejected = e.name === "OperationError"; }
+                check(rejected, "authentication");
+                $done();
+            })();
+        "##;
+        let job = make_event_job("web", code, None);
+        let (outcome, _) = run_with_runner(executor, job, Duration::from_secs(5));
+        assert_eq!(
+            outcome,
+            Outcome::Done,
+            "{:?}",
+            std::fs::read_to_string(script_log_file(dir.path(), "web"))
+        );
     }
 
     #[test]

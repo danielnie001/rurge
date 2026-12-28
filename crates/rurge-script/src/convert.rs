@@ -223,8 +223,8 @@ const HELPERS_JS: &str = r#"(function () {
 /// Per-context private JS conversion helpers evaluated from a single IIFE and
 /// never attached to `globalThis`.
 pub(crate) struct JsHelpers<'js> {
-    wrap_headers: Function<'js>,
-    bytes_to_latin1: Function<'js>,
+    pub(crate) wrap_headers: Function<'js>,
+    pub(crate) bytes_to_latin1: Function<'js>,
     is_plain_object: Function<'js>,
     object_keys: Function<'js>,
 }

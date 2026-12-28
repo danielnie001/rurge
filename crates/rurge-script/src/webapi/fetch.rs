@@ -105,7 +105,7 @@ impl FetchResponse {
             .headers
             .iter()
             .filter(|(header, _)| header.eq_ignore_ascii_case(name))
-            .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+            .map(|(_, value)| header_text(value))
             .collect();
         if values.is_empty() {
             None
@@ -134,11 +134,16 @@ impl FetchResponse {
 
     /// The body as JSON.
     pub fn json(&self) -> Result<serde_json::Value, WebApiError> {
-        // A body that is not JSON is a `TypeError` here: the WebAPI calls it a
-        // `SyntaxError`, and this subset keeps the one error shape.
-        serde_json::from_slice(&self.inner.body)
-            .map_err(|_| WebApiError::Type("invalid JSON body".to_string()))
+        parse_json(self.bytes())
     }
+}
+
+pub(crate) fn header_text(value: &[u8]) -> String {
+    String::from_utf8_lossy(value).into_owned()
+}
+
+pub(crate) fn parse_json(body: &[u8]) -> Result<serde_json::Value, WebApiError> {
+    serde_json::from_slice(body).map_err(|_| WebApiError::Type("invalid JSON body".to_string()))
 }
 
 impl fmt::Debug for FetchResponse {

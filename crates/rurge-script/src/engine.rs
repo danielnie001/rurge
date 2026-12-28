@@ -17,6 +17,7 @@ use rquickjs::{
 };
 use rurge_config::script::{Script, ScriptSource};
 
+use crate::bindings::{Bridge, HostFactory};
 use crate::convert::PersistentHelpers;
 use crate::logs::{Logs, truncate_record};
 use crate::runner::{Executor, Outcome, RunControl};
@@ -54,6 +55,7 @@ pub struct Environment {
 pub enum Input {
     Cron { cronexp: String },
     Event { name: String },
+    Notification { data: bytes::Bytes },
     Rule { request: Value },
     Dns { domain: String },
     HttpRequest { request: Value },
@@ -73,6 +75,10 @@ impl fmt::Debug for Input {
         match self {
             Input::Cron { cronexp } => f.debug_struct("Cron").field("cronexp", cronexp).finish(),
             Input::Event { name } => f.debug_struct("Event").field("name", name).finish(),
+            Input::Notification { data } => f
+                .debug_tuple("Notification")
+                .field(&ByteLen(data.len()))
+                .finish(),
             Input::Rule { request } => f.debug_struct("Rule").field("request", request).finish(),
             Input::Dns { domain } => f
                 .debug_struct("Dns")
@@ -294,6 +300,7 @@ impl TimerTable {
 /// Per-run state shared with JS bindings (`globals`).
 #[derive(Clone)]
 pub(crate) struct RunState {
+    pub(crate) bridge: Option<Rc<Bridge>>,
     pub(crate) done: Arc<AtomicBool>,
     pub(crate) done_entered: Rc<Cell<bool>>,
     pub(crate) report: Arc<Report>,
@@ -322,12 +329,16 @@ impl RunState {
 /// `PersistentHelpers` is dropped before `Context` and `Runtime` are torn
 /// down, even on panic unwind.
 struct RunCleanup<'a> {
+    bridge: Option<&'a Bridge>,
     timers: &'a Rc<RefCell<TimerTable>>,
     helpers: &'a Rc<RefCell<Option<PersistentHelpers>>>,
 }
 
 impl Drop for RunCleanup<'_> {
     fn drop(&mut self) {
+        if let Some(bridge) = self.bridge {
+            bridge.clear();
+        }
         if let Ok(mut timers) = self.timers.try_borrow_mut() {
             timers.clear();
         }
@@ -397,6 +408,7 @@ pub(crate) fn format_js_exception(ctx: &Ctx<'_>, val: JsValue<'_>) -> String {
 
 /// Embedded QuickJS-NG [`Executor`] for [`ScriptJob`].
 pub struct QuickJs {
+    host: Option<HostFactory>,
     store: Arc<Store>,
     logs: Arc<Logs>,
     env: Environment,
@@ -412,12 +424,23 @@ impl QuickJs {
         memory_limit: usize,
     ) -> QuickJs {
         QuickJs {
+            host: None,
             store,
             logs,
             env,
             memory_limit,
             rng: SystemRandom::new(),
         }
+    }
+
+    /// Resolve the host for each run. The executor may itself be owned by
+    /// the engine, so the factory should only keep a weak engine reference.
+    pub fn with_host(
+        mut self,
+        factory: impl Fn() -> Option<Arc<dyn crate::host::ScriptHost>> + Send + Sync + 'static,
+    ) -> Self {
+        self.host = Some(HostFactory::new(factory));
+        self
     }
 }
 
@@ -492,6 +515,10 @@ impl Executor<ScriptJob> for QuickJs {
         };
 
         let state = RunState {
+            bridge: self
+                .host
+                .as_ref()
+                .and_then(|factory| factory.start(ctl, &job.script, &session_id, &done)),
             done,
             done_entered: Rc::new(Cell::new(false)),
             report: Arc::clone(&job.report),
@@ -508,6 +535,7 @@ impl Executor<ScriptJob> for QuickJs {
             closing: ctl.closing_flag(),
         };
         let _cleanup = RunCleanup {
+            bridge: state.bridge.as_deref(),
             timers: &state.timers,
             helpers: &state.helpers,
         };
@@ -515,6 +543,9 @@ impl Executor<ScriptJob> for QuickJs {
         let outcome = run_event_loop(&rt, &ctx, &state, ctl, text.as_ref());
         // Drop all `Persistent` handles inside `ctx.with` before `Context` and `Runtime` drop.
         ctx.with(|_| {
+            if let Some(bridge) = &state.bridge {
+                bridge.clear();
+            }
             state.timers.borrow_mut().clear();
             *state.helpers.borrow_mut() = None;
         });
@@ -576,11 +607,12 @@ fn run_event_loop(
         return outcome;
     }
 
+    let mut prefer_timer = false;
     loop {
         if state.done.load(Ordering::Relaxed) {
             return Outcome::Done;
         }
-        while rt.is_job_pending() {
+        while rt.is_job_pending() && !ctl.interrupted() {
             match rt.execute_pending_job() {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -604,6 +636,31 @@ fn run_event_loop(
             return Outcome::Timeout;
         }
 
+        // Alternate when both are ready. A zero-delay timer can reschedule
+        // itself forever, and a host callback can start another request.
+        let next_fire = state.timers.borrow().next_fire_at();
+        if let Some(bridge) = &state.bridge
+            && bridge.pending()
+            && !(prefer_timer && next_fire.is_some_and(|at| at <= Instant::now()))
+        {
+            if let Some(reply) = bridge.receive(next_fire.unwrap_or(ctl.deadline())) {
+                let outcome = ctx.with(|ctx| {
+                    bridge
+                        .deliver(&ctx, reply)
+                        .err()
+                        .map(|err| classify_error(&ctx, err, state, ctl))
+                });
+                if let Some(outcome) = outcome {
+                    return outcome;
+                }
+                prefer_timer = true;
+                continue;
+            }
+            if ctl.interrupted() {
+                continue;
+            }
+        }
+        prefer_timer = false;
         // Pop at most one due timer at a time so its slot is freed before its
         // callback runs and any timer cleared by an earlier callback is skipped.
         let due = state.timers.borrow_mut().pop_due(Instant::now());
@@ -621,7 +678,7 @@ fn run_event_loop(
             continue;
         }
 
-        let Some(next_fire) = state.timers.borrow().next_fire_at() else {
+        let Some(next_fire) = next_fire else {
             return Outcome::NoDone;
         };
         ctl.wait(next_fire);

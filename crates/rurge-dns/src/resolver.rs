@@ -869,6 +869,12 @@ impl Resolver {
                         );
                         break;
                     };
+                    // Check before consulting either a script answer or its
+                    // in-flight table. A nested lookup could be its own waiter.
+                    if let Some(why) = host.skip_reason() {
+                        script_answered(&current, &name, "standard", Some(why));
+                        break;
+                    }
                     // The answer of this script for this name, if it is still
                     // fresh. Another source, an out-of-date entry and none are
                     // all answered by running the script: there is no server

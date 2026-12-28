@@ -2,6 +2,7 @@
 //! plus lossless Latin-1 byte-to-string helpers for binary and HTTP header
 //! round-trips.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use bytes::Bytes;
@@ -63,6 +64,48 @@ pub fn encode_latin1(bytes: &[u8]) -> String {
         out.push(char::from(b));
     }
     out
+}
+
+/// The header representation shared by script hooks and $httpClient.
+/// Object mode preserves the first occurrence's position for each name.
+pub fn encode_headers<'a>(
+    fields: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    full: bool,
+) -> Value {
+    if full {
+        return Value::Array(
+            fields
+                .into_iter()
+                .map(|(name, value)| {
+                    Value::Object(vec![
+                        ("field".into(), Value::String(name.to_owned())),
+                        ("value".into(), Value::String(encode_latin1(value))),
+                    ])
+                })
+                .collect(),
+        );
+    }
+    let mut indices = HashMap::<String, usize>::new();
+    let mut entries = Vec::<(String, String)>::new();
+    for (name, value) in fields {
+        let name = name.to_ascii_lowercase();
+        if let Some(&index) = indices.get(&name) {
+            if name != "set-cookie" {
+                let joined = &mut entries[index].1;
+                joined.push_str(if name == "cookie" { "; " } else { ", " });
+                joined.push_str(&encode_latin1(value));
+            }
+        } else {
+            indices.insert(name.clone(), entries.len());
+            entries.push((name, encode_latin1(value)));
+        }
+    }
+    Value::Object(
+        entries
+            .into_iter()
+            .map(|(name, value)| (name, Value::String(value)))
+            .collect(),
+    )
 }
 
 /// Decodes a Latin-1 string back into raw bytes, returning `None` if any
