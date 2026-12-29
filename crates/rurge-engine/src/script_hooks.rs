@@ -349,7 +349,7 @@ fn take_log(report: &Report) -> (Vec<String>, usize) {
 }
 
 /// Encodes `$request` for a `SCRIPT` rule (`phase 5 M3 design 5.8`).
-fn encode_rule_request(input: &RuleScriptInput<'_>) -> Value {
+pub(crate) fn encode_rule_request(input: &RuleScriptInput<'_>) -> Value {
     let session = input.session;
     let protocol = match session.protocol {
         Some(ProtocolKind::Http) => "HTTP",

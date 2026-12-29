@@ -17,7 +17,7 @@ use crate::convert::{JsConvertError, JsHelpers};
 use crate::engine::{Environment, Input, MAX_TIMER_DELAY_MS, MAX_TIMERS, RunState, is_oom_value};
 use crate::store::Identity;
 
-/// Platform-foreign globals and the phase 6 manual trigger.
+/// Clear the manual trigger before installing this run's actual input.
 const FORBIDDEN_GLOBALS: [&str; 6] = ["$trigger", "Egern", "module", "$task", "$loon", "$rocket"];
 
 /// Installs M2/M3 global objects and trigger inputs onto the JS global object.
@@ -105,6 +105,10 @@ fn install_input<'js>(
         remove_if_present(globals, name)?;
     }
     match input {
+        Input::HttpApi(inner) => {
+            globals.set("$trigger", "http-api")?;
+            install_input(ctx, globals, inner, helpers)
+        }
         Input::Generic => Ok(()),
         Input::Cron { cronexp } => globals.set("$cronexp", cronexp.as_str()),
         Input::Event { name } => {

@@ -13,4 +13,5 @@ pub mod profiles;
 pub mod requests;
 pub mod resources;
 pub mod rurge_http;
+pub mod scripting;
 pub mod traffic;

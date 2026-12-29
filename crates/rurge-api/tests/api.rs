@@ -1003,15 +1003,7 @@ ev = type=event, script-path=http://127.0.0.1:0/e.js\n"
     }
 }
 
-/// `GET /v1/scripting` reports per-script execution outcome counts and timings
-/// after a run without listing unoccurred outcomes or leaking `argument`.
-#[tokio::test]
-async fn scripting_reports_run_counts_without_leaking_secrets() {
-    let extra = "[Script]\nsecret-ev = type=event, event-name=engine-started, script-path=ev.js, argument=\"token=S3CR3T\"\n";
-    let api = api_built("", "", None, extra, |dir| {
-        std::fs::write(dir.join("ev.js"), "$done();").unwrap();
-    })
-    .await;
+fn start_api_scripts(api: &Api) {
     api.engine
         .start_scripts(rurge_engine::ScriptOptions {
             data_dir: api.dir.path().to_path_buf(),
@@ -1026,6 +1018,187 @@ async fn scripting_reports_run_counts_without_leaking_secrets() {
             memory_limit: 16 * 1024 * 1024,
         })
         .unwrap();
+}
+
+#[tokio::test]
+async fn scripting_evaluate_runs_every_mock_type_and_defaults_to_cron() {
+    let api = api().await;
+    start_api_scripts(&api);
+    let path = "/v1/scripting/evaluate";
+    for (kind, check) in [
+        (
+            "cron",
+            "typeof $cronexp === 'string' && $cronexp.length > 0",
+        ),
+        (
+            "event",
+            "$event.name === 'manually' && Object.keys($event.data).length === 0",
+        ),
+        (
+            "generic",
+            "typeof $input === 'undefined' && typeof $cronexp === 'undefined'",
+        ),
+        ("dns", "$domain === 'example.test'"),
+        ("rule", "$request.hostname === 'example.test'"),
+        (
+            "http-request",
+            "$request.method === 'GET' && $request.url === 'https://example.test/' && typeof $response === 'undefined'",
+        ),
+        (
+            "http-response",
+            "$request.method === 'GET' && $response.status === 200 && typeof $response.headers === 'object'",
+        ),
+    ] {
+        let text = format!(
+            "if ($trigger !== 'http-api' || $script.type !== '{kind}' || !({check})) throw Error('bad input'); $done({{secret:'S3CR3T'}});"
+        );
+        let mut request = json!({"script_text": text});
+        if kind != "cron" {
+            request["mock_type"] = json!(kind);
+        }
+        let (status, body) = post(&api, path, request).await;
+        assert_eq!(status, 200, "{kind}: {body}");
+        assert_eq!(body, json!({"outcome":"done"}));
+    }
+    for request in [
+        json!({
+            "script_text":"if ($argument !== 'S3CR3T') throw Error('wrong argument'); $done({argument:$argument});",
+            "mock_type":"cron",
+            "argument":"S3CR3T"
+        }),
+        json!({"script_text":"if (typeof $argument !== 'undefined') throw Error('stale argument'); $done();"}),
+    ] {
+        assert_eq!(
+            post(&api, path, request).await,
+            (200, json!({"outcome":"done"}))
+        );
+    }
+    assert_eq!(get(&api, "/v1/scripting").await.1, json!({"scripts":[]}));
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn scripting_evaluate_named_scripts_obey_type_and_share_cron_exclusion() {
+    const CRON: &str = "/v1/scripting/cron/evaluate";
+    const RUN: &str = "/v1/rurge/scripting/run";
+    let config = r#"[Script]
+nightly = type=cron, cronexp="0 2 * * *", script-path=cron.js, argument="token=S3CR3T"
+manual = type=event, event-name=network-changed, script-path=event.js
+other = type=event, script-path=other.js
+task = type=generic, script-path=task.js, debug=true
+absent = type=generic, script-path=absent.js
+held = type=cron, cronexp="1 2 * * *", script-path=held.js, timeout=60
+"#;
+    let api = api_built("", "", None, config, |dir| {
+        for (name, text) in [
+            ("cron.js", "if ($trigger === 'http-api' && $script.name === 'nightly' && $cronexp === '0 2 * * *' && $argument === 'token=S3CR3T') $done({token:$argument});"),
+            ("event.js", "if ($trigger === 'http-api' && $event.name === 'manually' && Object.keys($event.data).length === 0) $done();"),
+            ("other.js", "throw Error('unexpected broadcast');"),
+            ("task.js", "throw Error('stale copy');"),
+            ("held.js", "if (typeof $trigger === 'undefined') setTimeout(() => $done(), 50000); else $done();"),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+    }).await;
+    start_api_scripts(&api);
+    std::fs::write(
+        api.dir.path().join("task.js"),
+        "if ($trigger === 'http-api' && $script.type === 'generic') $done();",
+    )
+    .unwrap();
+    for (path, name, expected) in [
+        (CRON, "nightly", 200),
+        (RUN, "manual", 200),
+        (RUN, "task", 200),
+        (CRON, "task", 400),
+        (CRON, "manual", 400),
+        (RUN, "nightly", 400),
+        (RUN, "absent", 503),
+        (RUN, "S3CR3T", 404),
+        (CRON, "  ", 400),
+    ] {
+        let (status, body) = post(&api, path, json!({"script_name":name})).await;
+        assert_eq!(status, expected, "{name}: {body}");
+        assert!(!body.to_string().contains("S3CR3T"));
+        if expected == 200 {
+            assert_eq!(body, json!({"outcome":"done"}));
+        }
+    }
+    let (_, listed) = get(&api, "/v1/scripting").await;
+    for (i, expected) in [(0, 1), (1, 1), (3, 1)] {
+        assert_eq!(listed["scripts"][i]["runs"]["done"], expected, "{listed}");
+    }
+    assert!(listed["scripts"][2]["runs"].get("exception").is_none());
+    let held = api.engine.submit_cron("held").unwrap();
+    let (status, body) = post(&api, CRON, json!({"script_name":"held"})).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "skipped");
+    api.engine.stop_scripts().await;
+    assert_eq!(held.await, rurge_engine::ScriptOutcome::Cancelled);
+}
+
+#[tokio::test]
+async fn scripting_evaluate_rejects_bad_inputs_and_recovers_from_timeout() {
+    let api = api().await;
+    let path = "/v1/scripting/evaluate";
+    let valid = json!({"script_text":"$done();"});
+    for route in [
+        path,
+        "/v1/scripting/cron/evaluate",
+        "/v1/rurge/scripting/run",
+    ] {
+        assert_eq!(
+            call(api.addr, "POST", route, None, Some(valid.clone()))
+                .await
+                .0,
+            401
+        );
+    }
+    assert_eq!(post(&api, path, valid.clone()).await.0, 503);
+    start_api_scripts(&api);
+    for request in [
+        json!({}),
+        json!({"script_text":" "}),
+        json!({"script_text":"$done();", "mock_type":"S3CR3T"}),
+        json!({"script_text":"$done();", "timeout":0}),
+        json!({"script_text":"$done();", "timeout":61}),
+        json!({"script_text":"$done();", "timeout":"S3CR3T"}),
+        json!({"script_text":"$done();", "argument":{"token":"S3CR3T"}}),
+        json!({"script_text":{"secret":"S3CR3T"}}),
+    ] {
+        let (status, body) = post(&api, path, request).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(!body.to_string().contains("S3CR3T"));
+    }
+    for (text, code, error) in [
+        ("throw Error('S3CR3T');", 422, "exception"),
+        ("let x = 1;", 422, "no-done"),
+        ("while(true) {}", 504, "timeout"),
+    ] {
+        let (status, body) = post(&api, path, json!({"script_text":text, "timeout":1})).await;
+        assert_eq!(status, code, "{body}");
+        assert_eq!(body, json!({"error":error}));
+    }
+    api.engine.set_scripting(false).await;
+    assert_eq!(
+        post(&api, path, valid.clone()).await,
+        (409, json!({"error":"disabled"}))
+    );
+    api.engine.set_scripting(true).await;
+    assert_eq!(post(&api, path, valid).await.0, 200);
+    api.engine.stop_scripts().await;
+}
+
+/// `GET /v1/scripting` reports per-script execution outcome counts and timings
+/// after a run without listing unoccurred outcomes or leaking `argument`.
+#[tokio::test]
+async fn scripting_reports_run_counts_without_leaking_secrets() {
+    let extra = "[Script]\nsecret-ev = type=event, event-name=engine-started, script-path=ev.js, argument=\"token=S3CR3T\"\n";
+    let api = api_built("", "", None, extra, |dir| {
+        std::fs::write(dir.join("ev.js"), "$done();").unwrap();
+    })
+    .await;
+    start_api_scripts(&api);
 
     let mut handles = api
         .engine

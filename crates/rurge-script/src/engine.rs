@@ -53,14 +53,31 @@ pub struct Environment {
 /// inputs and prints only the byte length of `Dns::domain` (`phase 5 M3 design 12`).
 #[derive(Clone, PartialEq)]
 pub enum Input {
+    /// Manual evaluation keeps the normal type-specific input.
+    HttpApi(Box<Input>),
     Generic,
-    Cron { cronexp: String },
-    Event { name: String },
-    Notification { data: bytes::Bytes },
-    Rule { request: Value },
-    Dns { domain: String },
-    HttpRequest { request: Value },
-    HttpResponse { request: Value, response: Value },
+    Cron {
+        cronexp: String,
+    },
+    Event {
+        name: String,
+    },
+    Notification {
+        data: bytes::Bytes,
+    },
+    Rule {
+        request: Value,
+    },
+    Dns {
+        domain: String,
+    },
+    HttpRequest {
+        request: Value,
+    },
+    HttpResponse {
+        request: Value,
+        response: Value,
+    },
 }
 
 impl fmt::Debug for Input {
@@ -74,6 +91,7 @@ impl fmt::Debug for Input {
         }
 
         match self {
+            Input::HttpApi(_) => f.write_str("HttpApi"),
             Input::Generic => f.write_str("Generic"),
             Input::Cron { cronexp } => f.debug_struct("Cron").field("cronexp", cronexp).finish(),
             Input::Event { name } => f.debug_struct("Event").field("name", name).finish(),

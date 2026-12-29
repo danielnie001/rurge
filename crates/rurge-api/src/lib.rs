@@ -153,6 +153,9 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
             post(routes::modules::arguments),
         )
         .route("/v1/scripting", get(routes::misc::scripting))
+        .route("/v1/scripting/evaluate", post(routes::scripting::evaluate))
+        .route("/v1/scripting/cron/evaluate", post(routes::scripting::cron))
+        .route("/v1/rurge/scripting/run", post(routes::scripting::run))
         .route("/v1/events", get(routes::misc::events))
         .route("/v1/stop", post(routes::misc::stop))
         .fallback(routes::misc::not_found)

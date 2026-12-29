@@ -1,6 +1,9 @@
 //! The `[Script]` lines of the generation in use and the process-level script
 //! runner and cron driver (phase 5 M2 design 10.2, 11.5).
 
+mod manual;
+pub use manual::{EvaluationError, ScriptEvaluation};
+
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -33,6 +36,7 @@ pub struct ScriptOptions {
 
 /// Opaque process-level script runner and cron driver state held on `EngineShared`.
 pub struct ScriptRuntime {
+    manual_slots: Arc<Semaphore>,
     runner: Arc<Runner<ScriptJob>>,
     cron_tx: tokio::sync::watch::Sender<Vec<(Arc<str>, CronSpec)>>,
     cron_stop: Mutex<
@@ -52,6 +56,7 @@ impl ScriptRuntime {
     pub(crate) fn for_tests(runner: Arc<Runner<ScriptJob>>) -> Arc<ScriptRuntime> {
         let (cron_tx, _cron_rx) = tokio::sync::watch::channel(Vec::new());
         Arc::new(ScriptRuntime {
+            manual_slots: Arc::new(Semaphore::new(manual::MAX_PENDING)),
             runner,
             cron_tx,
             cron_stop: Mutex::new(None),
@@ -254,6 +259,7 @@ impl Engine {
             },
         ));
         let sr = Arc::new(ScriptRuntime {
+            manual_slots: Arc::new(Semaphore::new(manual::MAX_PENDING)),
             runner,
             cron_tx,
             cron_stop: Mutex::new(Some((stop_tx, handle))),
@@ -371,20 +377,13 @@ impl Engine {
         let ScriptKind::Cron(spec) = &script.kind else {
             return None;
         };
-        let text = resolve_job_text(&runtime, script);
-        Some(sr.runner.submit_exclusive(Submission {
-            name: Arc::from(script.name.as_str()),
-            kind: script.kind.name(),
-            timeout: script.timeout,
-            job: ScriptJob {
-                script: Arc::new(script.clone()),
-                text,
-                input: Input::Cron {
-                    cronexp: spec.source.clone(),
-                },
-                report: Arc::new(Report::default()),
+        Some(sr.submit_declaration(
+            &runtime,
+            script,
+            Input::Cron {
+                cronexp: spec.source.clone(),
             },
-        }))
+        ))
     }
 
     /// Pushes the new generation's cron entries to the running cron driver.
@@ -538,6 +537,68 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn manual_evaluation_keeps_its_slot_when_the_caller_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = "[General]\nipv6 = false\n[Proxy]\n[Rule]\nFINAL,DIRECT\n";
+        let engine =
+            Engine::new(build_runtime(dir.path(), profile, EngineShared::default(), None).await);
+        engine
+            .start_scripts(test_script_options(dir.path(), 1))
+            .unwrap();
+        let slots = &engine.shared.scripts.get().unwrap().manual_slots;
+        let _other_requests = slots
+            .clone()
+            .try_acquire_many_owned((manual::MAX_PENDING - 1) as u32)
+            .unwrap();
+        let store = Store::open(dir.path().join("scripts").join("store"));
+        let ready = Identity::key("ready").unwrap();
+        let release = Identity::key("release").unwrap();
+        let caller = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                engine
+                    .evaluate_script(ScriptEvaluation::Mock {
+                        kind: "generic",
+                        argument: None,
+                        timeout: 30,
+                        text: r#"
+                        $persistentStore.write("ready", "ready");
+                        function check() {
+                            if ($persistentStore.read("release")) $done();
+                            else setTimeout(check, 20);
+                        }
+                        check();
+                    "#,
+                    })
+                    .await
+            }
+        });
+        assert!(wait_until(Duration::from_secs(5), || store.read(&ready).is_some()).await);
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        let next = || ScriptEvaluation::Mock {
+            kind: "cron",
+            argument: None,
+            timeout: 1,
+            text: "$done();",
+        };
+        assert_eq!(
+            engine.evaluate_script(next()).await,
+            Err(EvaluationError::Busy)
+        );
+        assert!(store.write(&release, Some("go")));
+        assert!(
+            wait_until(Duration::from_secs(5), || slots
+                .clone()
+                .try_acquire_owned()
+                .is_ok())
+            .await
+        );
+        assert_eq!(engine.evaluate_script(next()).await, Ok(Outcome::Done));
+        engine.stop_scripts().await;
     }
 
     #[tokio::test]

@@ -219,7 +219,7 @@ pub enum ScriptKind {
     HttpResponse(HttpScript),
     Rule,
     Dns,
-    /// `None`: no `event-name`, so it never runs (the manual).
+    /// Without an `event-name`, only a manual trigger can run this script.
     Event(Option<EventName>),
     Cron(CronSpec),
     Generic,
@@ -1343,7 +1343,7 @@ FromUrl = type=generic, script-path=https://h.test/u.js\n\
             assert!(!http.full_header_mode, "{}", script.name);
             assert_eq!(http.max_size, MaxSize::Bytes(10_485_760), "{}", script.name);
         }
-        // an `event` without `event-name` never runs, and no `type` is generic
+        // An event without an event name has no automatic trigger.
         assert_eq!(scripts[4].kind, ScriptKind::Event(None));
         // a relative path starts at the folder of the profile, and a URL is
         // downloaded every 86400 seconds unless the line says otherwise

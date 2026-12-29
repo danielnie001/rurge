@@ -57,7 +57,9 @@ pub use rurge_script::runner::{
     Counts as ScriptCounts, Outcome as ScriptOutcome, RunHandle as ScriptRunHandle,
 };
 pub use rurge_tun::Counters as TunCounters;
-pub use scripting::{ScriptOptions, ScriptRuntime, ScriptStatus};
+pub use scripting::{
+    EvaluationError, ScriptEvaluation, ScriptOptions, ScriptRuntime, ScriptStatus,
+};
 pub use serve::{HttpCounts, QuicSniffed, SniffedCounts};
 pub use shared::{EngineShared, ExternalPrograms, ResolverCell};
 pub use subscriptions::check_profile;

@@ -10040,6 +10040,62 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
         }
 
         #[test]
+        fn daemon_manual_scripts_use_the_current_profile_after_reload() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let data = root.join("data");
+            let conf = root.join("t.conf");
+            let write_profile = |kind: &str| {
+                std::fs::write(
+                    &conf,
+                    format!(
+                        "[General]\n{API_GENERAL}\n[Proxy]\n[Rule]\nFINAL,DIRECT\n\
+                             [Script]\nmanual = type={kind}, script-path=manual.js\n"
+                    ),
+                )
+                .unwrap();
+            };
+            std::fs::write(
+                root.join("manual.js"),
+                r#"
+                const trigger = typeof $trigger === "undefined" ? "timer" : $trigger;
+                const what = $script.type === "event" ? $event.name : $cronexp;
+                $persistentStore.write(trigger + ":" + what, "manual-result");
+                $done();
+                "#,
+            )
+            .unwrap();
+            write_profile("event");
+            let mut daemon = spawn_daemon(&conf, &data);
+            let api = api_port(&daemon);
+            let store = Store::open(data.join("scripts").join("store"));
+            let id = Identity::key("manual-result").unwrap();
+            let call = |path, request: Value, code| {
+                let (status, body) = api_call(api, "POST", path, "k", Some(&request.to_string()));
+                assert_eq!(status, code, "{path}: {body}");
+            };
+            let named = json!({"script_name": "manual"});
+            call("/v1/rurge/scripting/run", named.clone(), 200);
+            assert_eq!(store.read(&id).as_deref(), Some("http-api:manually"));
+            write_profile(r#"cron, cronexp="0 0 29 2 *""#);
+            call("/v1/profiles/reload", json!({}), 200);
+            call("/v1/rurge/scripting/run", named.clone(), 400);
+            call("/v1/scripting/cron/evaluate", named, 200);
+            assert_eq!(store.read(&id).as_deref(), Some("http-api:0 0 29 2 *"));
+            call(
+                "/v1/scripting/evaluate",
+                json!({
+                    "mock_type": "dns",
+                    "script_text": "$persistentStore.write($trigger + ':' + $domain, 'manual-result'); $done();"
+                }),
+                200,
+            );
+            assert_eq!(store.read(&id).as_deref(), Some("http-api:example.test"));
+            call("/v1/stop", json!({}), 200);
+            assert_eq!(wait_for_exit(&mut daemon, 5), Some(0));
+        }
+
+        #[test]
         fn daemon_runs_started_reloaded_network_cron_and_debug_scripts() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
