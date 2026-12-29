@@ -1,6 +1,8 @@
 # rurge HTTP API（阶段 5）
 
-**2026-12-22 更新**　当前可用的脚本全局对象、请求回调和通知载荷见文末「M4b　QuickJS 全局 API 与通知脚本」。前面各节保留各自实现时的状态。
+**2026-12-29 更新**　脚本全局对象、请求回调和通知载荷见「M4b　QuickJS 全局 API 与通知脚本」，HTTP 脚本的[应答尾部字段](#response-trailers)见文末。前面各节保留各自实现时的状态。
+
+阶段 6 / M1 已接入[手动执行和 `$trigger`](phase6.md)。下文两条评估路径返回 404 的记录只适用于阶段 5。
 
 阶段 5 / M1（模块）、M2a（脚本里不要引擎的部分）、M3a（不要引擎的挂接）与 M4a（其余的全局 API，不要引擎的部分）的 API 参考；M2a、M3a 与 M4a 的设计、计划与它们新增和变了的写在后面「M2a」「M3a」「M4a」三节，这一段与下一段说的是 M1。M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。
 
@@ -913,3 +915,22 @@ fetch("http://127.0.0.1:8080/status")
 脚本发起的 HTTP 请求遇到 `[Host] script:` 时走标准 DNS 解析，跳过脚本缓存和同名脚本的等待队列。`$httpClient` 的选项转换失败（例如正文含循环引用）也会异步回调错误。`fetch` 按 UTF-8 读取响应头。`json()` 遇到非法 UTF-8 或无效 JSON 时以 `TypeError` 拒绝，读取失败同样消耗正文。
 
 通知提交后独立排队，不受发送脚本正常结束影响。每条通知为全部接收脚本一次性预留名额，这些脚本共享一份序列化数据。进程最多预留 1024 个接收任务和 32 MiB 的事件数据。最后一个接收任务结束或取消时归还该批额度。任一额度不足时保留发布日志，跳过这一条通知的全部脚本分派并记录告警，发送脚本无需等待。
+
+<a id="response-trailers"></a>
+## M5 补遗　HTTP 应答尾部字段（2026-12-29）
+
+尾部字段在正文之后到达。它们与普通应答头分开传递，常用于 gRPC 的 `grpc-status` 和 `grpc-message`。
+
+| 脚本 | 读取与返回 |
+| --- | --- |
+| `http-request` | 直接应答可用 `$done({response: {status: 200, body: "", trailers: {"grpc-status": "0"}}})`。无需开启 `requires-body`。 |
+| `http-response`，`requires-body=true` | 上游的分块 HTTP/1.1 或 HTTP/2 应答带有通过过滤的字段时，提供 `$response.trailers`，即使正文为空。返回结果中的 `trailers` 省略或为 `null` 时保留原值，包括改写正文时。对象或数组替换整组，`{}` 或 `[]` 清空。 |
+| `http-response`，`requires-body=false` | 没有 `$response.trailers`。交回的 `trailers` 被忽略，请求记录加一条备注。交回正文仍会中止连接。 |
+
+与 `headers` 共用大小写不敏感的对象和 Latin-1 字节转换。要保留同名多行，使用 `full-header-mode=true`，此时传入 `[{field, value}, …]`。结果中的字段类型与头部一致。非法容器或值类型沿用脚本结果无效的处理。
+
+服务器与脚本的字段均经过过滤。会影响消息分帧、路由、认证、Cookie、请求条件、应答控制和正文解释的字段以及非法字段名和值会被丢弃。最多保留 32 行，重复行分别计数。仅向 HTTP/2 客户端发送尾部帧。HEAD、204、304 不发送。
+
+启用[内存抓包](phase4.md)后，`GET /v1/rurge/capture/entries/<id>` 详情中的 `response.trailers` 按 `response.headers` 的格式返回 `[{name, value}, …]`，沿用相同的脱敏规则和内存计费。HTTP/1.1 客户端的抓包也能查看最终字段。没有字段时省略该键。普通请求列表、HAR 和 `$httpClient` 回调的格式保持不变。
+
+参考 [Surge 请求脚本](https://manual.nssurge.com/scripting/http-request.html)、[应答脚本](https://manual.nssurge.com/scripting/http-response.html)及 [RFC 9110 §6.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.5.1)。

@@ -553,12 +553,17 @@ flowchart LR
 - **状态（2026-12-21，第 28 次 CI，三平台全绿）**：`main` 推送至 `32f33c7`（含 `e89f985`）后，第 28 次 CI 运行（50779843201，2026-12-21 运行、2026-12-22 读回，第 1 次尝试、零重跑，总耗时 16 分 59 秒）在 Linux、macOS、Windows 三个平台上**一次性全绿（Success，0 errors）**——`bench`（2 分 6 秒）与三平台 `check` 全部 0 错误通过。阶段 5 / M3b 全部代码、单锁在途合并与真实 `QuickJs` 端到端用例，以及 `f177ad5` / `4c58d0c` / `d727f3d` / `e89f985` 四处旧测试修正（含三平台真实 `xray v26.3.27` 进程）均已获单次三平台全绿 CI 证据（仓库历史上第 6 次三平台全绿）。仍待做：M4b 全局与 WebAPI JS 绑定及 `notification` 分派、M5 验收、阶段 6 `generic` 手动/面板运行与手工验收清单（[`docs/acceptance/phase5-manual.md`](acceptance/phase5-manual.md) 共 24 项一项未做）。细节见 [`docs/status.md`](status.md)「第 28 次 CI 运行」。
 - **状态（2026-12-22，M4b）**　[QuickJS 全局绑定与通知事件](superpowers/plans/2026-12-22-phase5-m4b-global-apis-engine-plan.md)已接入守护进程。FR-SCR-04 的并发数依 [M4 设计第 16 节](superpowers/specs/2026-12-15-phase5-m4-global-apis-design.md)与[脚本 API 手册](https://manual.nssurge.com/scripting/api.html)从 20 更新到 64。当前覆盖范围见 [API 说明](api/phase5.md)。M5 和手工验收尚未完成。
 
+- **状态（2026-12-28，M5）**　[本地验收记录](acceptance/phase5-acceptance.md)对照了七类脚本、模块快照、运行限制与相关需求。按项目所有者对 Q5 的决定，FR-CFG-08 暂保留 `22` 与 `5.7.0`，验收后再议。当前分支的三平台 CI 和 28 项手工检查尚未完成。手动触发与面板仍在阶段 6。
+- **2026-12-29，FR-SCR-03 补遗**　直接应答可附带尾部字段，应答脚本在 `requires-body=true` 时可以读写。仅向 HTTP/2 客户端发送，开启抓包后可在详情查看最终字段。见[接口说明](api/phase5.md#response-trailers)。
+
 ### 阶段 6：API、Dashboard 与工具
 
 - **目标**：完整的控制面与可观测性。
 - **范围**：FR-CFG-15（完整）；FR-OUT-14；FR-GRP-08；FR-RULE-10 ～ 13；FR-DNS-11（CLI）；FR-SCR-04（剩余）、08；FR-MOD-02、03；FR-NET-08；FR-OBS-02 ～ 09（完整）。
 - **交付物**：全部 HTTP API、Web Dashboard、CLI 全集、Logbook、通知、指标、诊断命令、服务安装。
 - **验收标准**：至少一个现有第三方 Surge Web 面板无需修改即可连接并正常显示；CLI 覆盖清单 10.3 全部"同名"命令；Prometheus 能抓取指标；通知在三平台弹出；Logbook 记录事件并可远程读取。
+- **2026-12-29，M1**　FR-SCR-08 的[手动执行接口](api/phase6.md)支持传入文本模拟七种类型、按名执行 cron、事件和 generic 脚本。手动事件名为 `manually`。FR-SCR-04 的面板触发、`$input` 和 `$httpAPI` 后续接入。
+- **2026-12-29，M1 补充**　对照[第三方面板](reports/2026-12-29-phase6-dashboard-survey.md)，给活动和最近请求添加五个显示字段。FR-OBS-02 还需继续对齐其他端点和响应结构。
 
 ### 阶段 7：网关与服务端能力
 
@@ -618,7 +623,7 @@ Tailscale 策略、Ponte 替代方案、Metered Network Mode、Snell v6 与 v5 �
 | Q1 | 数据目录与配置目录的具体布局（多 Profile、缓存、状态、日志） | 采用第 6 节默认目录，配置目录下每个 `.conf` 为一个 Profile | 1 |
 | Q2 | rurge 是否回写配置文件（Surge 会在保存时迁移旧键） | 不回写；迁移只在内存中进行 | 1（已在 FR-CFG-02 采纳） |
 | Q3 | `CORE_VERSION` 的报告策略 | FR-CFG-08 的递增方案 | 1，每阶段复核（阶段 2 的复核：上调到 22，M8-D18） |
-| Q4 | Web Dashboard 技术栈：复用开源的 Surge 兼容面板还是自研 | 阶段 6 前调研现有面板的许可证与完成度 | 6 |
+| Q4 | Web Dashboard 技术栈：复用开源的 Surge 兼容面板还是自研 | 已[调研面板的许可证与完成度](reports/2026-12-29-phase6-dashboard-survey.md)，已在 Windows 浏览器验证部分流程，技术栈待项目所有者决定 | 6 |
 | Q5 | Windows 网关模式的实现方式 | 阶段 7 评估 WinDivert 等方案 | 7 |
 | Q6 | 是否提供 Surge 没有的 API（如 `GET /v1/panels`） | 允许以 `/v1/rurge/...` 命名空间扩展，不占用 Surge 路径 | 6 |
 | Q7 | 用户态协议栈选型（smoltcp、自研或其他） | 阶段 2 的 WireGuard 出站先用 smoltcp（阶段 2 设计文档 D9）；阶段 3 设计（P3-D2）：TUN 的 TCP 用 smoltcp 0.12 按四元组分片、每连接的缓冲按总预算分配，M3 的第一个任务先过基准门槛（NFR-01 的 70%），达不到时换自写的 TCP 被动一端；内核 TCP + 地址改写不做；升到 0.14（要 Rust 1.91）由项目所有者定 | 2（M4）、3 |

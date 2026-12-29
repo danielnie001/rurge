@@ -1,0 +1,83 @@
+# 阶段 6 控制接口
+
+## M1 手动执行脚本
+
+三个入口都使用现有 HTTP API 监听器和密钥。请求使用 `Content-Type: application/json`，推荐通过 `X-Key` 请求头传入密钥。能够使用该密钥的调用者可以执行 JavaScript，并通过已有脚本接口发起网络请求、读写脚本存储及改变部分运行状态。请按控制权限管理密钥。
+
+| 方法和路径 | 执行内容 | 必填字段 |
+| --- | --- | --- |
+| `POST /v1/scripting/evaluate` | 在模拟环境中执行传入的 JavaScript | `script_text` |
+| `POST /v1/scripting/cron/evaluate` | 按名立即执行当前配置中的 cron 脚本 | `script_name` |
+| `POST /v1/rurge/scripting/run` | 按名运行当前配置中的 event 或 generic 脚本，属于 rurge 扩展 | `script_name` |
+
+### 模拟执行
+
+```json
+{
+  "script_text": "if ($trigger === 'http-api' && $response.status === 200) $done()",
+  "mock_type": "http-response",
+  "timeout": 5
+}
+```
+
+`mock_type` 缺省为 `cron`，`timeout` 缺省为 5 秒。模拟运行的超时范围为 1 至 60 整秒，排队计入超时。文本不能为空或只有空白。沿用原 HTTP API 的 JSON 请求大小限制。文本不写入配置，也不会生成定时任务。可选字符串 `argument` 仅在本次执行中设置 `$argument`，省略时不定义该变量。模拟脚本使用空名称，权限按非本地来源处理。多次模拟共用默认的脚本存储标识及日志文件。每次运行有自己的 JS 上下文。
+
+| 类型 | 模拟输入 |
+| --- | --- |
+| `cron` | `$cronexp` 为 `0 0 * * *` |
+| `event` | `$event` 为 `{"name":"manually","data":{}}` |
+| `generic` | 没有面板的 `$input` |
+| `dns` | `$domain` 为 `example.test` |
+| `rule` | 按规则脚本格式提供到 `example.test:443` 的 HTTPS 会话，不做实际解析 |
+| `http-request` | `$request` 为访问 `https://example.test/` 的 GET，id 为字符串 `0`，头为空 |
+| `http-response` | 同上，另有 `$response`，状态为 200，头为空 |
+
+模拟输入本身不产生真实流量。显式调用 `$httpClient`、`fetch` 等接口会使用正常的脚本宿主。模拟结果不改写代理流量。
+
+### 按名执行
+
+假设配置中有 `nightly` 这一条 cron，向 `/v1/scripting/cron/evaluate` 提交以下请求。
+
+```json
+{"script_name":"nightly"}
+```
+
+名字区分大小写。查找以提交时的生效配置为准，沿用原有参数、来源权限、超时、缓存与 `debug=true` 的本地重读。cron 与定时触发共用同名互斥，已排队或正在运行时返回 409。手动事件只触发指定的脚本，`$event.name` 为 `manually`，`$event.data` 为 `{}`。配置里未指定 `event-name` 的事件脚本也能单独运行。
+
+三个手动入口都设置 `$trigger` 为 `http-api`。手册明确约定了文本评估的取值，另外两个入口采用相同取值。正常定时、自动事件及 HTTP、规则、DNS 的自动触发仍不设置它。
+
+### 返回结果与资源限制
+
+请求等到脚本结束。成功返回 HTTP 200 和 `{"outcome":"done"}`。可通过 `GET /v1/scripting` 查看具名脚本累计的 `runs`。响应中不包含脚本文本、参数、`$done` 的值、日志或异常原文。脚本自己的 `console.log` 和异常仍按[阶段 5 的脚本日志规则](phase5.md)写入数据目录。
+
+失败返回 `{"error":"…"}`。以下是本项目采用的状态约定。
+
+| HTTP 状态 | 条件 |
+| --- | --- |
+| 400 | JSON、超时、文本、名字或类型不合要求，或者脚本类型与入口不符 |
+| 401 / 403 | 密钥不正确或来源处于封禁期 |
+| 404 | 当前配置中没有这个脚本 |
+| 409 | `disabled` 脚本功能关闭，或 `skipped` 同名 cron 已在途 |
+| 422 | `exception`、`no-done` 或 `out-of-memory` |
+| 429 | 已有 16 个排队或运行中的手动任务 |
+| 500 | 运行器报告 `failed` |
+| 503 | 运行器不可用、脚本文本暂不可用（`missing`）或停机取消（`cancelled`） |
+| 504 | `timeout` |
+
+16 个名额按引擎共享，实际并发仍由 `--script-concurrency` 决定。请求方断开连接不会撤销已经提交的脚本，任务结束后才释放名额。
+
+对应 [Surge HTTP API](https://manual.nssurge.com/tools/http-api.html)、[事件脚本](https://manual.nssurge.com/scripting/event.html)和[脚本 API](https://manual.nssurge.com/scripting/api.html)。
+
+## M1　Web 面板的请求列表
+
+`GET /v1/requests/recent` 和 `GET /v1/requests/active` 在[原有字段](phase1.md)的末尾追加下列字段。每条请求的两组字段都取自同一份记录。
+
+| 字段 | 含义 |
+| --- | --- |
+| `startDate` | Unix 秒，含毫秒小数，来自 `startedMs / 1000` |
+| `duration` | 毫秒，等于 `elapsedMs`。活动请求计到读取时 |
+| `inBytes` | 下载字节数，等于 `down` |
+| `outBytes` | 上传字节数，等于 `up` |
+| `policyName` | `policy` 数组的末项。尚无策略时为 `null`，完整路径仍在 `policy` 中 |
+
+这些字段用于[第三方面板](../reports/2026-12-29-phase6-dashboard-survey.md)显示请求。HTTP 上下行沿用原有上游字节统计，正文长度仍分别见 `requestBodyBytes` 和 `responseBodyBytes`。

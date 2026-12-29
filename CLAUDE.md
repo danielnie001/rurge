@@ -10,7 +10,9 @@ rurge 是用 Rust 复刻 Surge（macOS / iOS 网络代理工具）全部功能�
 
 ## 现在在哪里
 
-- **2026-12-22　阶段 5 / M4b** 已在本地接入 QuickJS 全局 API、WebAPI 子集和 `notification` 分派。见 `docs/status.md` 最后一节阶段 5 交接和 `docs/api/phase5.md`。第 28 次 CI 只覆盖到 M3b。下一步为 M5 收尾与验收。
+- **2026-12-29　阶段 6 / M1** 手动脚本执行已接入 HTTP API，见 `docs/api/phase6.md`。`/v1/scripting/evaluate` 模拟七种类型，`/v1/scripting/cron/evaluate` 按名运行 cron，`/v1/rurge/scripting/run` 按名运行 event 或 generic。最近、活动请求已补上第三方面板使用的五个字段，见 `docs/reports/2026-12-29-phase6-dashboard-survey.md`。`[Panel]` 和 `$httpAPI` 仍待接入。版本决定不变。
+- **2026-12-29　M5 补遗** HTTP 脚本应答尾部字段已接通，见 `docs/api/phase5.md` 末节与 `docs/status.md`。直接应答和应答脚本均支持，仅向 HTTP/2 发送，开启抓包后两种协议均可查。版本决定不变。
+- **2026-12-28　阶段 5 / M5** 本地验收见 `docs/acceptance/phase5-acceptance.md`，复跑见 `docs/testing.md`。项目所有者决定保留 `CORE_VERSION=22` 和 `surge-version=5.7.0`，验收后再议。第 28 次 CI 仅覆盖至 M3b。M4b、M5 的三平台 CI 和 28 项手工验收待做。阶段 6 再接手动触发、面板、`$httpAPI` 与桌面显示。
 
 - 阶段 1（核心骨架）与阶段 2（出站协议与策略组）的功能做完了，验收没有完成：三份手工验收清单（`docs/acceptance/phase*-manual.md`）一项也没有做过。
 - 阶段 1 的需求逐句对过代码（`docs/acceptance/phase1-acceptance.md`），结果是三个数，要一起说：1 句没有做完、37 句阶段栏与登记不一致、10 句有意不同。阶段 2 逐条的证据在 `docs/acceptance/phase2-acceptance.md`。

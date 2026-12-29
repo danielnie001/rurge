@@ -717,3 +717,47 @@ CI 运行 50761002236（第 27 次，`d418bf4`，2026-12-21；前次 `d727f3d` �
 `cargo test -p rurge-engine --lib scripting::tests::m4b` 启动真实引擎和一个脚本工作线程，覆盖控制调用中断、通知顺序和防环、通知过载与额度归还、GeoIP 入参、回环 HTTP 与尾部字段、请求参数转换失败、Fetch 解码、取消、请求上限以及零延时定时器。同名 DNS 用例让 `dns` 脚本请求正在解析的域名，通过回环 DNS 和 HTTP 服务的实际命中确认没有等待自身。网络用例使用本机临时端口。真实网卡、HTTPS 站点和社区脚本另见 [手工清单](acceptance/phase5-manual.md) 的 M4。
 
 `cargo test --workspace --test cli daemon_fetch_dispatches_notifications_after_reload_with_one_worker` 启动隔离的 `rurge run`，热重载加入两个通知脚本。配置的 `SCRIPT,deny,REJECT` 用来检查脚本自身的 HTTP 请求不会再次触发规则脚本。用例通过 `GET /v1/scripting` 确认发送、接收与防循环的结果，再通过 `POST /v1/stop` 停机。
+
+### 阶段 5 / M5　样本与测量
+
+在仓库根目录执行。测试使用临时目录，真实宿主的网络探测只访问回环端口。七类样本从配置和文件读取脚本，每轮检查上下文隔离、类型和返回值。`generic` 仅在测试中注入空输入。
+
+```text
+cargo test --locked -p rurge-script --lib seven_declared_types
+cargo test --locked -p rurge-engine --lib m5_environment_probe
+cargo test --locked -p rurge-config --test modules
+cargo test --locked -p rurge-config --lib ordered_lines_go_to_the_front
+cargo test --locked -p rurge-http --lib script_body_limit_keeps_the_hard_cap
+cargo test --locked -p rurge-engine --test http --lib -- response_scripts_read_chunked_trailers http_response_host_reads http_request_host_reads
+cargo test --locked -p rurge-http -p rurge-api --lib --test api -- trailers request_scripts_answer_directly an_entry_is_shown_whole entry_ids_are_numbers_of_entries an_entry_costs
+cargo test --locked -p rurge-external-tests --test outbound a_program_that_exits_ends_its_whole_tree
+cargo test --locked --release -p rurge-script --lib bench_m5_ -- --ignored --test-threads=1 --nocapture
+```
+
+最后一条单独运行，避免同时编译其他目标。四个基准默认忽略，按耗时升序取第 `ceil(n × p)` 个样本，输出单位为微秒。每次使用独立 QuickJS 上下文，结果校验在计时外。具体输入、测量范围和本机结果见[验收记录](acceptance/phase5-acceptance.md)。
+
+尾部字段用例通过回环源站验证分块 HTTP/1.1、HTTP/2、脚本直接应答和正文重写。还会验证未启用 `requires-body` 时的请求备注、空正文、重复字段、32 行上限、抓包计费与脱敏。无需外部站点或系统证书。
+
+### 阶段 6 / M1　手动执行脚本
+
+使用临时配置、测试密钥与回环监听器，从仓库根目录执行。守护进程测试使用 `--no-network` 与独立数据目录。
+
+```text
+cargo test --locked -j 4 --workspace --test api -- scripting_evaluate
+cargo test --locked -j 4 --workspace --lib -- manual_evaluation_keeps_its_slot
+cargo test --locked -j 4 --workspace --test cli -- daemon_manual_scripts_use_the_current_profile_after_reload
+```
+
+- API 用例检查七种模拟环境、缺省参数、`argument` 在两次调用间的隔离、鉴权、类型限制、调试重读、同名 cron 互斥、停机、敏感数据、超时和开关恢复。
+- 引擎用例保留最后一个手动名额，调用者退出后验证名额仍由脚本持有，脚本结束才可再次提交。
+- 守护进程用例把事件脚本改为同名 cron 后重载，检查新旧入口的类型约束和持久存储中的实际执行结果，再模拟 DNS 脚本并正常停机。
+
+### 阶段 6 / M1　第三方面板
+
+```text
+cargo test --locked -j 4 --workspace --lib --test api -- dashboard_fields_before_a_policy_is_known every_field_of_a_record_is_sent_under_its_own_name recent_and_active_requests_and_kill
+```
+
+用例覆盖请求字段序列化、还未选出策略的空路径、已完成的 HTTP 请求和活动隧道。面板本身的验证方法和结果见[浏览器记录](reports/2026-12-29-phase6-dashboard-survey.md)。第三方面板不在 Cargo 测试的依赖中。
+
+手工验证时用临时目录和一次性密钥。先显式设置主机、端口和协议，保存后核对三者，再输入密钥。Kunkun 新增配置预填的是局域网目标。测试须限制页面只访问本机测试源站，另检查本地转发代理接收的目标只指向测试 API。
