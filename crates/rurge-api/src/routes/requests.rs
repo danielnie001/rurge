@@ -88,6 +88,13 @@ pub struct RequestJson {
     pub reject_kind: Option<String>,
     pub error: Option<String>,
     pub notes: Vec<String>,
+    // Dashboard fields for both endpoints. Keep the original keys above
+    // and derive these from the same snapshot, including for active sessions.
+    pub start_date: f64,
+    pub duration: u64,
+    pub in_bytes: u64,
+    pub out_bytes: u64,
+    pub policy_name: Option<String>,
 }
 
 impl From<&RequestRecord> for RequestJson {
@@ -137,6 +144,11 @@ impl From<&RequestRecord> for RequestJson {
             reject_kind,
             error: r.error.clone(),
             notes: r.notes.clone(),
+            start_date: r.started_ms as f64 / 1000.0,
+            duration: r.elapsed_ms,
+            in_bytes: r.down,
+            out_bytes: r.up,
+            policy_name: r.policy.last().cloned(),
         }
     }
 }
@@ -284,7 +296,7 @@ mod tests {
             response_body_bytes: Some(1234),
             up: 1234,
             down: 56789,
-            started_ms: 1_757_200_000_000,
+            started_ms: 1_757_200_000_125,
             elapsed_ms: 812,
             connect_ms: Some(35),
             first_byte_ms: Some(120),
@@ -317,7 +329,7 @@ mod tests {
                 "responseBodyBytes": 1234,
                 "up": 1234,
                 "down": 56789,
-                "startedMs": 1_757_200_000_000_u64,
+                "startedMs": 1_757_200_000_125_u64,
                 "elapsedMs": 812,
                 "connectMs": 35,
                 "firstByteMs": 120,
@@ -327,8 +339,24 @@ mod tests {
                 "rejectKind": "REJECT-TINYGIF",
                 "error": "an explanation",
                 "notes": ["a note"],
+                "startDate": 1_757_200_000.125,
+                "duration": 812,
+                "inBytes": 56789,
+                "outBytes": 1234,
+                "policyName": "HK",
             })
         );
+    }
+
+    #[test]
+    fn dashboard_fields_before_a_policy_is_known() {
+        let r = record(1, ListenerKind::Http);
+        let v = serde_json::to_value(RequestJson::from(&r)).unwrap();
+        assert_eq!(v.get("policyName"), Some(&Value::Null));
+        assert_eq!(v["policy"], json!([]));
+        assert_eq!(v["inBytes"], 0);
+        assert_eq!(v["outBytes"], 0);
+        assert_eq!(v["duration"], 0);
     }
 
     /// The process is `null` twice over when it is not known — a session

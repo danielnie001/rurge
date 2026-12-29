@@ -1611,6 +1611,15 @@ async fn the_rules_after_the_first_final_are_not_listed() {
 
 #[tokio::test]
 async fn recent_and_active_requests_and_kill() {
+    fn check_dashboard_fields(r: &Value) {
+        assert_eq!(r["policyName"], "DIRECT");
+        assert_eq!(r["inBytes"], r["down"]);
+        assert_eq!(r["outBytes"], r["up"]);
+        assert_eq!(r["duration"], r["elapsedMs"]);
+        let start_ms = (r["startDate"].as_f64().unwrap() * 1000.0).round() as u64;
+        assert_eq!(start_ms, r["startedMs"].as_u64().unwrap());
+    }
+
     let api = api().await;
     let (head, _) = get_via_proxy(api.http(), &api.target_url()).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
@@ -1630,6 +1639,7 @@ async fn recent_and_active_requests_and_kill() {
     assert_eq!(r["rule"], "FINAL,DIRECT");
     assert!(r["up"].as_u64().unwrap() > 0 && r["down"].as_u64().unwrap() > 0);
     assert!(r["startedMs"].as_u64().unwrap() > 0);
+    check_dashboard_fields(r);
     assert!(r["rejectKind"].is_null() && r["error"].is_null());
     // a second, distinguishable request: ads.test is REJECTed by a domain
     // rule (no DNS entry needed, since domain rules never resolve)
@@ -1682,6 +1692,7 @@ async fn recent_and_active_requests_and_kill() {
             .find(|r| r["dst"] == dst && r["status"] == "active")
             .cloned();
         if let Some(r) = found {
+            check_dashboard_fields(&r);
             active_id = r["id"].as_u64().unwrap();
         }
         active_id != 0
