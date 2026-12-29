@@ -105,6 +105,7 @@ fn install_input<'js>(
         remove_if_present(globals, name)?;
     }
     match input {
+        Input::Generic => Ok(()),
         Input::Cron { cronexp } => globals.set("$cronexp", cronexp.as_str()),
         Input::Event { name } => {
             let event = Object::new(ctx.clone())?;

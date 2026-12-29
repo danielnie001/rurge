@@ -848,8 +848,12 @@ mod tests {
             "Rule",
             "Host",
             "URL Rewrite",
+            "Header Rewrite",
+            "Body Rewrite",
+            "IP Rewrite",
             "Map Local",
             "Script",
+            "SSID Setting",
             "Panel",
         ] {
             let text = format!("[{name}]\nx1\nx2\n");

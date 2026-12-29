@@ -53,6 +53,7 @@ pub struct Environment {
 /// inputs and prints only the byte length of `Dns::domain` (`phase 5 M3 design 12`).
 #[derive(Clone, PartialEq)]
 pub enum Input {
+    Generic,
     Cron { cronexp: String },
     Event { name: String },
     Notification { data: bytes::Bytes },
@@ -73,6 +74,7 @@ impl fmt::Debug for Input {
         }
 
         match self {
+            Input::Generic => f.write_str("Generic"),
             Input::Cron { cronexp } => f.debug_struct("Cron").field("cronexp", cronexp).finish(),
             Input::Event { name } => f.debug_struct("Event").field("name", name).finish(),
             Input::Notification { data } => f
@@ -738,6 +740,8 @@ fn classify_error(
 
 #[cfg(test)]
 mod tests {
+    mod m5;
+
     use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;

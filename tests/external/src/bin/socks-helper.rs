@@ -85,6 +85,18 @@ fn main() {
     // Windows Job Object)
     if let Some(file) = value(&args, "--child") {
         start_child(&file, value(&args, "--child-pid").as_deref());
+        // A limited server can finish its last session before the child even
+        // starts. Wait for the child's atomic port publication before serving.
+        if serve.is_some() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !std::path::Path::new(&file).is_file() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "child listener did not start"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
     if let Some(limit) = serve {
         let mut relayed = 0;

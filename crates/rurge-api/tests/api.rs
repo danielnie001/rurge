@@ -5018,6 +5018,7 @@ async fn modules_lists_what_the_load_found() {
         std::fs::write(
             dir.join("a.sgmodule"),
             "#!name=A\n#!desc=first\n#!version=1.2\n#!arguments=token\n\
+#!arguments-desc=Service token\n#!system=mac\n#!requirement=CORE_VERSION>=1\n\
 [Rule]\nDOMAIN,{{{token}}}.test,REJECT\n",
         )
         .unwrap();
@@ -5054,7 +5055,15 @@ async fn modules_lists_what_the_load_found() {
     assert_eq!(a["category"], Value::Null);
     assert_eq!(
         a["header"],
-        json!({"arguments": "token", "desc": "first", "name": "A", "version": "1.2"}),
+        json!({
+            "arguments": "token",
+            "arguments-desc": "Service token",
+            "desc": "first",
+            "name": "A",
+            "requirement": "CORE_VERSION>=1",
+            "system": "mac",
+            "version": "1.2"
+        }),
         "the header, key for key"
     );
     assert_eq!(a["arguments"], json!(["token"]));

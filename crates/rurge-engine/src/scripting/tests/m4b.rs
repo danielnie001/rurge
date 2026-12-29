@@ -44,6 +44,46 @@ async fn run(dir: &Path, engine: &Engine) {
 }
 
 #[tokio::test]
+async fn m5_environment_probe_selects_surge_and_uses_its_host_apis() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = TestServer::spawn().await;
+    web.set("/probe", "ready");
+    // Independent sample based on the environment checks in the engine
+    // survey, section 4. Exercise the branch it selects on a real host.
+    let source = r#"
+        function platform(g) {
+            if (typeof g.Egern !== "undefined") return "Egern";
+            if (g.$environment?.["surge-version"]) return "Surge";
+            if (g.$environment?.["stash-version"]) return "Stash";
+            if (g.module?.exports) return "Node";
+            if (g.$task) return "Quantumult X";
+            if (g.$loon) return "Loon";
+            if (g.$rocket) return "Shadowrocket";
+            return "unknown";
+        }
+        const name = platform(globalThis);
+        if (name !== "Surge" || ["module","$task","$loon","$rocket"].some(k => k in globalThis))
+            throw Error("ambiguous environment");
+        if (!$persistentStore.write(name, "platform")) throw Error("write failed");
+        $httpClient.get("PROBE_URL", (err, r, body) => {
+            if (err || r.status !== 200 || body !== "ready") throw Error("request failed");
+            $notification.post($persistentStore.read("platform"), "", body);
+            $done();
+        });
+    "#
+    .replace("PROBE_URL", web.url("/probe").as_str());
+    let engine = start(dir.path(), &source, "").await;
+    run(dir.path(), &engine).await;
+    engine.stop_scripts().await;
+    assert_eq!(web.hits("/probe"), 1);
+    assert!(
+        logs(dir.path())
+            .iter()
+            .any(|line| line.contains("Surge | ready"))
+    );
+}
+
+#[tokio::test]
 async fn dns_script_fetching_its_own_name_uses_standard_dns() {
     let dir = tempfile::tempdir().unwrap();
     let dns = rurge_dns::testing::MockDns::spawn().await;

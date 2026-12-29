@@ -464,6 +464,25 @@ pub(crate) const Y1: &str = "the status is not between 200 and 599";
 mod tests {
     use super::*;
 
+    #[test]
+    fn script_body_limit_keeps_the_hard_cap_even_when_unlimited() {
+        use rurge_config::script::{HttpScript, MaxSize};
+
+        let mut script = HttpScript {
+            pattern: rurge_config::rule::Pattern::new(".*").unwrap(),
+            requires_body: true,
+            max_size: MaxSize::Unlimited,
+            binary_body_mode: false,
+            full_header_mode: false,
+        };
+        const CAP: u64 = 32 * 1024 * 1024;
+        assert_eq!(script_limit(&script), CAP);
+        script.max_size = MaxSize::Bytes(CAP + 1);
+        assert_eq!(script_limit(&script), CAP);
+        script.max_size = MaxSize::Bytes(CAP - 1);
+        assert_eq!(script_limit(&script), CAP - 1);
+    }
+
     /// The credential marker every crate's tests use (`crates/rurge-config/
     /// tests/secrets.rs`): what a `Debug` must never show.
     const MARKER: &str = "S3CR3T";
