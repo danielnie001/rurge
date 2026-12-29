@@ -10040,6 +10040,33 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
         }
 
         #[test]
+        fn daemon_script_http_api_works_without_an_http_listener() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let data = root.join("data");
+            let conf = root.join("t.conf");
+            std::fs::write(&conf,
+                "[General]\nhttp-listen = 127.0.0.1:0\nsocks5-listen = 127.0.0.1:0\n\
+                 [Rule]\nFINAL,DIRECT\n[Script]\nstart = type=event,event-name=engine-started,script-path=start.js\n"
+            ).unwrap();
+            std::fs::write(root.join("start.js"),r#"
+                $httpAPI("POST", "/v1/outbound", {mode:"direct"}, reply => {
+                    $httpAPI("GET", "/v1/outbound", null, result => {
+                        $persistentStore.write(reply.error || result.mode || "missing", "api-result");
+                        $done();
+                    });
+                });
+            "#).unwrap();
+            let _daemon = spawn_daemon(&conf, &data);
+            let store = Store::open(data.join("scripts").join("store"));
+            let key = Identity::key("api-result").unwrap();
+            wait_until("script control result without an API listener", || {
+                store.read(&key).is_some()
+            });
+            assert_eq!(store.read(&key).as_deref(), Some("direct"));
+        }
+
+        #[test]
         fn daemon_panel_cache_does_not_cross_a_profile_reload() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();

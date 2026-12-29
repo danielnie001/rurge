@@ -39,6 +39,27 @@
         }
     };
 
+    globalThis.$httpAPI = function (method, path, body, callback) {
+        if (typeof body === "function" && callback === undefined) {
+            callback = body;
+            body = null;
+        }
+        if (typeof callback !== "function") throw new TypeError("$httpAPI requires a callback");
+        const fail = error => Promise.resolve().then(() => callback({error}));
+        let json;
+        try {
+            json = stringify(body ?? {});
+        } catch {
+            fail("invalid API request");
+            return;
+        }
+        if (typeof method !== "string" || typeof path !== "string" || typeof json !== "string") {
+            fail("invalid API request");
+        } else if (!host.api(method, path, json, callback)) {
+            fail("too many API requests");
+        }
+    };
+
     function request(method, options, redirect, callback) {
         const o = typeof options === "string" ? {url: options} : options;
         const headers = o.headers == null ? null :

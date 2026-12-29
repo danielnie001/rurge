@@ -60,6 +60,16 @@ impl EngineScriptHost {
 }
 
 impl ScriptHost for EngineScriptHost {
+    fn http_api(
+        &self,
+        request: crate::control::ApiRequest,
+    ) -> BoxFuture<'_, Result<String, &'static str>> {
+        Box::pin(async move {
+            let api = self.engine.script_api().ok_or("API unavailable")?;
+            IN_SCRIPT_HTTP.scope(true, api.call(request)).await
+        })
+    }
+
     fn network(&self) -> NetworkView {
         let facts = self.engine.network();
         NetworkView {

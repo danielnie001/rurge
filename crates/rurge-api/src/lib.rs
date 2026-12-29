@@ -7,6 +7,7 @@ mod har;
 mod linger;
 mod panels;
 mod routes;
+mod script_api;
 mod tls;
 
 use axum::Router;
@@ -27,6 +28,9 @@ use tls::{TlsListener, TlsSource};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+
+use rurge_engine::control::ScriptApi;
+pub use script_api::attach_script_api;
 
 pub use auth::{BAN_DURATION, BAN_FAILURES, BAN_WINDOW};
 
@@ -52,7 +56,6 @@ pub(crate) struct Shared {
     pub(crate) load_options: LoadOptions,
     pub(crate) sources: Option<Arc<ProfileSources>>,
     pub(crate) modules: Option<Arc<ModuleStore>>,
-    pub(crate) auth: auth::AuthState,
     /// Unix seconds when the API came up (`/v1/traffic` `startTime`).
     pub(crate) started_secs: f64,
 }
@@ -61,25 +64,23 @@ pub(crate) type App = Arc<Shared>;
 
 pub type ServerFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-/// The API's routes, guarded by the `X-Key` layer. They are served the way
-/// [`serve`] and [`serve_tls`] do, with
-/// `into_make_service_with_connect_info::<Peer>()` over a [`Lingering`]
-/// listener, or over the TLS listener that wraps one: the auth layer needs the
-/// peer address to count failures and ban a source, and gets it from that and
-/// nothing else.
-pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
-    let app: App = Arc::new(Shared {
+fn shared(ctx: ApiContext) -> App {
+    Arc::new(Shared {
         engine: ctx.engine,
         control: ctx.control,
         load_options: ctx.load_options,
         sources: ctx.sources,
         modules: ctx.modules,
-        auth: auth::AuthState::new(key),
         started_secs: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0),
-    });
+    })
+}
+
+// Only these JSON handlers can be reached by the in-process dispatcher.
+// Keep endpoints that may run another script on the external router.
+fn script_routes() -> Router<App> {
     Router::new()
         .route(
             "/v1/outbound",
@@ -111,6 +112,24 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
         .route("/v1/requests/active", get(routes::requests::active))
         .route("/v1/requests/kill", post(routes::requests::kill))
         .route("/v1/traffic", get(routes::traffic::traffic))
+        .route("/v1/dns", get(routes::dns::dns))
+        .route("/v1/dns/flush", post(routes::dns::flush))
+        .route("/v1/geoip", get(routes::geoip::geoip))
+        .route("/v1/scripting", get(routes::misc::scripting))
+        .route("/v1/events", get(routes::misc::events))
+        .route("/v1/modules", get(routes::modules::list))
+}
+
+/// The API's routes, guarded by the `X-Key` layer. They are served the way
+/// [`serve`] and [`serve_tls`] do, with
+/// `into_make_service_with_connect_info::<Peer>()` over a [`Lingering`]
+/// listener, or over the TLS listener that wraps one: the auth layer needs the
+/// peer address to count failures and ban a source, and gets it from that and
+/// nothing else.
+fn router(key: String, ctx: ApiContext) -> (Router, Arc<dyn ScriptApi>) {
+    let app = shared(ctx);
+    let scripts = script_api::attach(app.clone());
+    let network = script_routes()
         .route("/v1/rurge/http", get(routes::rurge_http::http))
         .route("/v1/rurge/capture", get(routes::capture::status))
         .route("/v1/rurge/capture/sessions", get(routes::capture::sessions))
@@ -128,10 +147,7 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
         )
         .route("/v1/rurge/capture/clear", post(routes::capture::clear))
         .route("/v1/mitm/ca", get(routes::mitm::ca))
-        .route("/v1/dns", get(routes::dns::dns))
-        .route("/v1/dns/flush", post(routes::dns::flush))
         .route("/v1/test/dns_delay", post(routes::dns::dns_delay))
-        .route("/v1/geoip", get(routes::geoip::geoip))
         .route("/v1/external_resources", get(routes::resources::list))
         .route(
             "/v1/external_resources/update",
@@ -141,10 +157,7 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
         .route("/v1/profiles/reload", post(routes::profiles::reload))
         .route("/v1/profiles/check", post(routes::profiles::check))
         .route("/v1/log/level", post(routes::log::set_level))
-        .route(
-            "/v1/modules",
-            get(routes::modules::list).post(routes::modules::set_enabled),
-        )
+        .route("/v1/modules", post(routes::modules::set_enabled))
         .route("/v1/modules/detail", get(routes::modules::detail))
         .route("/v1/rurge/modules/install", post(routes::modules::install))
         .route("/v1/rurge/modules/update", post(routes::modules::update))
@@ -153,24 +166,23 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
             "/v1/rurge/modules/arguments",
             post(routes::modules::arguments),
         )
-        .route("/v1/scripting", get(routes::misc::scripting))
         .route("/v1/scripting/evaluate", post(routes::scripting::evaluate))
         .route("/v1/scripting/cron/evaluate", post(routes::scripting::cron))
         .route("/v1/rurge/scripting/run", post(routes::scripting::run))
-        .route("/v1/events", get(routes::misc::events))
         .route("/v1/panels", get(routes::panels::list))
         .route("/v1/panels/refresh", post(routes::panels::refresh))
         .route("/v1/stop", post(routes::misc::stop))
         .fallback(routes::misc::not_found)
         .method_not_allowed_fallback(routes::misc::method_not_allowed)
         .layer(middleware::from_fn_with_state(
-            app.clone(),
+            Arc::new(auth::AuthState::new(key)),
             auth::require_key,
         ))
         .route("/panels", get(panels::page))
         .route("/panels/app.js", get(panels::app))
         .route("/panels/style.css", get(panels::style))
-        .with_state(app)
+        .with_state(app);
+    (network, scripts)
 }
 
 /// Binds `addr` for the API and says what is bound: the port a `:0` asked for,
@@ -214,7 +226,7 @@ pub async fn serve(
     shutdown: CancellationToken,
 ) -> io::Result<(SocketAddr, ServerFuture)> {
     let (listener, local) = bind(addr).await?;
-    let app = router(key, ctx);
+    let (app, scripts) = router(key, ctx);
     let listener = Lingering::new(listener);
     let connections = listener.connections();
     let fut = async move {
@@ -222,6 +234,7 @@ pub async fn serve(
             .with_graceful_shutdown(async move { shutdown.cancelled().await })
             .await;
         stopped(result, connections).await;
+        drop(scripts);
     };
     Ok((local, Box::pin(fut)))
 }
@@ -241,7 +254,7 @@ pub async fn serve_tls(
     // plan's P9)
     let engine = Arc::clone(&ctx.engine);
     let source: TlsSource = Arc::new(move || engine.api_tls());
-    let app = router(key, ctx);
+    let (app, scripts) = router(key, ctx);
     let listener = Lingering::new(listener);
     let connections = listener.connections();
     let listener = TlsListener::new(listener, source, shutdown.clone());
@@ -250,6 +263,7 @@ pub async fn serve_tls(
             .with_graceful_shutdown(async move { shutdown.cancelled().await })
             .await;
         stopped(result, connections).await;
+        drop(scripts);
     };
     Ok((local, Box::pin(fut)))
 }

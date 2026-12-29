@@ -137,4 +137,54 @@ $done({
 - 执行失败后，`GET` 仍返回 200，在受影响的面板上附加 `error`，保留上次成功的内容或静态初值。下一次成功即清除错误。重载后从新配置开始，旧任务完成也不会修改新面板。
 - `POST` 失败统一返回 `{"error":"..."}`。请求格式错误、空名称或静态面板为 400，找不到面板为 404，脚本功能关闭为 409，脚本异常或返回值无效为 422，已有刷新进行中或名额耗尽为 429，脚本不可用为 503，超时为 504。鉴权失败和封禁沿用 401 与 403。
 
-脚本行为对照 [Surge 信息面板](https://manual.nssurge.com/tools/panel.html)与 [generic 脚本](https://manual.nssurge.com/scripting/generic.html)。完整 Dashboard 与脚本调用控制面的 `$httpAPI` 仍在后续范围内。
+脚本行为对照 [Surge 信息面板](https://manual.nssurge.com/tools/panel.html)与 [generic 脚本](https://manual.nssurge.com/scripting/generic.html)。完整 Dashboard 的技术选型仍见 Q4。
+
+<a id="script-http-api"></a>
+
+## M3　脚本调用控制接口
+
+守护进程中的 JavaScript 可以用 `$httpAPI(method, path, body, callback)` 查询和调整当前实例。调用在进程内完成，无需启用 `http-api`，也无需传入密钥。外部 HTTP 和 HTTPS 请求仍需鉴权，外部来源的封禁仍有效。参数和回调参照 [Surge 脚本手册](https://manual.nssurge.com/scripting/api.html)。下列路径和资源限制适用于 rurge。
+
+### 示例
+
+把以下两行分别加入对应的配置节，把脚本保存为配置旁的 `mode.js`。在[面板页](#panels)点击“刷新”会显示当前出站模式。查看网页需要启用 `http-api`。
+
+```ini
+[Script]
+mode = type=generic, script-path=mode.js
+
+[Panel]
+Routing = title="出站模式", script-name=mode
+```
+
+```js
+$httpAPI("GET", "/v1/outbound", {}, result => {
+  if (result.error) {
+    $done({title: "读取失败", style: "error"});
+    return;
+  }
+  $done({title: "出站模式", content: result.mode, style: "info"});
+});
+```
+
+如需按名查询策略组，使用 `$httpAPI("GET", "/v1/policy_groups/select", {group_name: "Office"}, callback)`。切换时改用 `POST`，传入 `{group_name: "Office", policy: "DIRECT"}`。组及成员必须已存在，修改与外部 HTTP API 一样会作用于运行中的实例。
+
+### 请求与响应
+
+- 支持 GET、POST，方法名不区分大小写。路径以 `/v1/` 开头。路径部分仅允许 ASCII 字母、数字、斜杠、连字符和下划线。不要传完整 URL、片段或密钥。
+- `body` 使用对象，省略或传 `null` 等效于空对象。GET 把字符串、数字和布尔值转为查询参数，按表单规则编码并追加到已有查询串。空值忽略，数组和嵌套对象会报错。POST 使用 JSON。
+- 回调异步收到一个已解析的对象。成功字段与同一 HTTP 接口一致。失败时收到 `{error: "..."}`，例如 `invalid API request`、`API route unavailable` 或 `API request failed`。底层处理函数的错误原文可能包含输入内容，脚本只收到固定提示。回调中仍需按脚本类型调用 `$done`。
+- 每次运行最多同时保留 4 个待回调的控制请求，超出时异步报告 `too many API requests`。路径连同查询串最多 8192 字节，请求和响应 JSON 各限 1 MiB。已完成的调用在进入回调前释放名额。脚本结束或被取消时清理剩余任务与回调，已经生效的操作不会回滚。
+
+### 可用范围
+
+表中“本地文件”专指本地配置或本地模块声明、来源权限为 `Reach::Anywhere` 且从本机文件加载的脚本。URL 脚本和手动提交的脚本文本都只能使用公共范围。所有路径均列出完整名称。
+
+| 来源 | 方法 | 路径 |
+| --- | --- | --- |
+| 全部 | GET | `/v1/outbound`、`/v1/outbound/global`、`/v1/features/{name}`、`/v1/policies`、`/v1/policy_groups`、`/v1/policy_groups/select`、`/v1/policy_groups/test_results`、`/v1/traffic`、`/v1/geoip`、`/v1/events` |
+| 全部 | POST | `/v1/outbound`、`/v1/policy_groups/select`、`/v1/policy_groups/test`、`/v1/features/rewrite`、`/v1/features/capture` |
+| 仅本地文件 | GET | `/v1/rules`、`/v1/requests/recent`、`/v1/requests/active`、`/v1/dns`、`/v1/scripting`、`/v1/modules`、`/v1/policies/detail` |
+| 仅本地文件 | POST | `/v1/outbound/global`、`/v1/requests/kill`、`/v1/dns/flush`、`/v1/policies/test` |
+
+未列出的入口不提供给脚本，包括配置原文、抓包内容、系统代理开关、模块安装、重载和停机。为避免等待当前脚本占用的工作线程，不能在脚本里通过该接口再次执行脚本、读取或刷新面板。

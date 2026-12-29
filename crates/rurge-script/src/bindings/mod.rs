@@ -15,7 +15,7 @@ use std::sync::{
 use std::time::Instant;
 
 use rquickjs::{Ctx, Exception, Function, Object, Persistent, Result, function::Func};
-use rurge_config::{EventName, Script, ScriptKind};
+use rurge_config::{EventName, Reach, Script, ScriptKind, ScriptSource};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
@@ -52,6 +52,8 @@ impl HostFactory {
             ctl: ctl.clone(),
             done: done.clone(),
             host,
+            local_script: script.reach == Reach::Anywhere
+                && matches!(script.source, ScriptSource::Local { .. }),
             caller: ScriptCaller {
                 name: Arc::from(script.name.as_str()),
                 session_id: Arc::from(session),
@@ -72,6 +74,7 @@ impl HostFactory {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
+    Api,
     Request,
     Retest,
 }
@@ -83,6 +86,7 @@ struct Pending {
 }
 
 pub(crate) enum Reply {
+    Api(std::result::Result<String, &'static str>),
     Http(http::Response),
     Retest(Option<Vec<String>>),
 }
@@ -92,6 +96,7 @@ pub(crate) struct Bridge {
     ctl: RunControl,
     done: Arc<AtomicBool>,
     host: Arc<dyn ScriptHost>,
+    local_script: bool,
     caller: ScriptCaller,
     budget: HttpRunBudget,
     tx: mpsc::Sender<(u64, Reply)>,
@@ -125,6 +130,13 @@ impl Bridge {
         // Bound completed-but-undelivered results too. The host independently
         // enforces its own HTTP limit while requests are actually in flight.
         // Retests have their own slots so they cannot consume HTTP capacity.
+        // API responses can be large. Keep at most four, including those
+        // awaiting callback delivery on the worker.
+        let limit = if operation == Operation::Api {
+            4
+        } else {
+            HTTP_MAX_CONCURRENT
+        };
         if self.stopped()
             || self
                 .callbacks
@@ -132,7 +144,7 @@ impl Bridge {
                 .values()
                 .filter(|pending| pending.operation == operation)
                 .count()
-                >= HTTP_MAX_CONCURRENT
+                >= limit
         {
             return false;
         }
@@ -173,6 +185,14 @@ impl Bridge {
         };
         let callback = pending.callback.restore(ctx)?;
         match reply {
+            Reply::Api(result) => match result {
+                Ok(json) => callback.call((ctx.json_parse(json)?,)),
+                Err(message) => {
+                    let error = Object::new(ctx.clone())?;
+                    error.set("error", message)?;
+                    callback.call((error,))
+                }
+            },
             Reply::Http(response) => response.deliver(ctx, callback),
             Reply::Retest(names) => {
                 let obj = Object::new(ctx.clone())?;
@@ -235,6 +255,28 @@ pub(crate) fn install<'js>(
 }
 
 fn install_host<'js>(native: &Object<'js>, bridge: &Rc<Bridge>) -> Result<()> {
+    let b = bridge.clone();
+    native.set(
+        "api",
+        Func::from(
+            move |ctx: Ctx<'js>,
+                  method: String,
+                  path: String,
+                  body: String,
+                  callback: Function<'js>| {
+                let host = b.host.clone();
+                let request = crate::host::ApiRequest {
+                    method,
+                    path,
+                    body,
+                    local: b.local_script,
+                };
+                b.spawn(Operation::Api, &ctx, callback, async move {
+                    Reply::Api(host.http_api(request).await)
+                })
+            },
+        ),
+    )?;
     let n = bridge.host.network();
     native.set("network", serde_json::json!({
         "wifi": {"ssid": n.wifi.ssid, "bssid": n.wifi.bssid},

@@ -564,7 +564,8 @@ flowchart LR
 - **验收标准**：至少一个现有第三方 Surge Web 面板无需修改即可连接并正常显示；CLI 覆盖清单 10.3 全部"同名"命令；Prometheus 能抓取指标；通知在三平台弹出；Logbook 记录事件并可远程读取。
 - **2026-12-29，M1**　FR-SCR-08 的[手动执行接口](api/phase6.md)支持传入文本模拟七种类型、按名执行 cron、事件和 generic 脚本。手动事件名为 `manually`。
 - **2026-12-29，M1 补充**　对照[第三方面板](reports/2026-12-29-phase6-dashboard-survey.md)，给活动和最近请求添加五个显示字段。FR-OBS-02 还需继续对齐其他端点和响应结构。
-- **2026-12-29，M2**　FR-MOD-03 的[信息面板](api/phase6.md#panels)支持静态内容、generic 按钮刷新和打开时到期刷新。FR-SCR-04 已接入面板 `$input` 与 `$trigger`，`$httpAPI` 待做。FR-OBS-02、03 已有同源双语面板页及鉴权接口。图标只映射部分名称，完整 Dashboard 选型见 Q4。
+- **2026-12-29，M2**　FR-MOD-03 的[信息面板](api/phase6.md#panels)支持静态内容、generic 按钮刷新和打开时到期刷新。FR-SCR-04 已接入面板 `$input` 与 `$trigger`。FR-OBS-02、03 已有同源双语面板页及鉴权接口。图标只映射部分名称，完整 Dashboard 选型见 Q4。
+- **2026-12-29，M3**　FR-SCR-04 的 [`$httpAPI`](api/phase6.md#script-http-api) 复用 FR-OBS-02 的部分 JSON 接口，无需开启 HTTP 监听。按脚本来源限制可用路径，阻止再次触发脚本。
 
 ### 阶段 7：网关与服务端能力
 

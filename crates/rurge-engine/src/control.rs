@@ -4,6 +4,13 @@
 use crate::TunCounters;
 use rurge_net::BoxFuture;
 use rurge_rules::OutboundMode;
+pub use rurge_script::host::ApiRequest;
+
+/// Only the API layer knows its route table. The engine holds a weak
+/// reference to the dispatcher for the lifetime of the daemon.
+pub trait ScriptApi: Send + Sync {
+    fn call(&self, request: ApiRequest) -> BoxFuture<'_, Result<String, &'static str>>;
+}
 
 /// The outbound mode as exposed by `GET/POST /v1/outbound`. `Proxy` routes
 /// everything through the global policy (`Engine::global_policy`).

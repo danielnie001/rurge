@@ -101,6 +101,15 @@ pub struct SelectGroupDetails {
     pub decisions: BTreeMap<String, String>,
 }
 
+/// In-process control request. The path and JSON may contain secrets.
+/// The host determines the script's provenance before dispatch.
+pub struct ApiRequest {
+    pub method: String,
+    pub path: String,
+    pub body: String,
+    pub local: bool,
+}
+
 /// The methods `$httpClient` may send (design 7.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpMethod {
@@ -446,6 +455,10 @@ impl std::error::Error for NotifyError {}
 /// `rurge-engine` is the only thing behind it; `rurge-script` itself knows no
 /// engine, no HTTP stack and no policy.
 pub trait ScriptHost: Send + Sync {
+    fn http_api(&self, _request: ApiRequest) -> BoxFuture<'_, Result<String, &'static str>> {
+        Box::pin(async { Err("API unavailable") })
+    }
+
     fn network(&self) -> NetworkView;
     fn geoip(&self, ip: &str) -> GeoInfo;
     fn select_group_details(&self) -> SelectGroupDetails;

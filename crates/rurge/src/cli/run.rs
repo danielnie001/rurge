@@ -2079,41 +2079,44 @@ pub fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
         // line, so `api on` is the third startup line (the CLI tests and
         // `rurge status` users read it there).
         let api_token = CancellationToken::new();
-        let mut api_running = false;
-        if let Some(api) = http_api.clone() {
-            let ctx = ApiContext {
-                engine: engine.clone(),
-                control: control.clone(),
-                load_options: opts.clone(),
-                sources: Some(sources.clone()),
-                modules: Some(modules),
-            };
-            if http_api_tls && engine.api_tls().is_none() {
-                // Never plain HTTP in its place: a command line that expects
-                // HTTPS would be talking to nothing it could trust
-                // (`the phase 4 / M2c plan's P12`).
-                tracing::warn!("http-api-tls is on but there is no usable MITM CA: the API is not started (it never falls back to plain HTTP)");
+        let ctx = ApiContext {
+            engine: engine.clone(),
+            control: control.clone(),
+            load_options: opts.clone(),
+            sources: Some(sources.clone()),
+            modules: Some(modules),
+        };
+        // A missing TLS identity must never fall back to plaintext. Script
+        // calls are in-process and independent of either kind of listener.
+        let listener = if http_api.is_some() && http_api_tls && engine.api_tls().is_none() {
+            tracing::warn!("http-api-tls is on but there is no usable MITM CA: the API is not started (it never falls back to plain HTTP)");
+            None
+        } else {
+            http_api.as_ref()
+        };
+        let api_running = listener.is_some();
+        let _scripts_without_listener = if let Some(api) = listener {
+            let served = if http_api_tls {
+                rurge_api::serve_tls(api.addr, api.key.clone(), ctx, api_token.clone()).await
             } else {
-                let served = if http_api_tls {
-                    rurge_api::serve_tls(api.addr, api.key.clone(), ctx, api_token.clone()).await
-                } else {
-                    rurge_api::serve(api.addr, api.key.clone(), ctx, api_token.clone()).await
-                };
-                match served {
-                    Ok((addr, server)) => {
-                        engine.tracker().spawn(server);
-                        let scheme = if http_api_tls { "https" } else { "http" };
-                        println!("api on {scheme}://{addr}");
-                        tracing::info!(%addr, tls = http_api_tls, "http-api listening");
-                        api_running = true;
-                    }
-                    Err(e) => {
-                        eprintln!("error: cannot bind http-api on {}: {e}", api.addr);
-                        return Ok(ExitCode::from(1));
-                    }
+                rurge_api::serve(api.addr, api.key.clone(), ctx, api_token.clone()).await
+            };
+            match served {
+                Ok((addr, server)) => {
+                    engine.tracker().spawn(server);
+                    let scheme = if http_api_tls { "https" } else { "http" };
+                    println!("api on {scheme}://{addr}");
+                    tracing::info!(%addr, tls = http_api_tls, "http-api listening");
+                }
+                Err(e) => {
+                    eprintln!("error: cannot bind http-api on {}: {e}", api.addr);
+                    return Ok(ExitCode::from(1));
                 }
             }
-        }
+            None
+        } else {
+            Some(rurge_api::attach_script_api(ctx))
+        };
         let api_at_boot = ApiAtBoot {
             access: http_api.clone(),
             tls: http_api_tls,

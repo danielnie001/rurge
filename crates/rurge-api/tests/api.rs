@@ -1262,6 +1262,282 @@ async fn panels_resolve_module_and_profile_scripts_after_overlay_in_display_orde
 }
 
 #[tokio::test]
+async fn script_http_api_get_and_post_share_the_live_group_without_a_key() {
+    let api = api_built("", "A+B & C = select, DIRECT, HK", None, "", |_| {}).await;
+    start_api_scripts(&api);
+    let script = r#"
+        let returned = false;
+        const path = "/v1/policy_groups/select";
+        const body = {group_name:"A+B & C"};
+        $httpAPI("GET", path+"?extra=1", body, function(first) {
+            if (!returned || arguments.length !== 1 || first.policy !== "DIRECT") throw Error();
+            $httpAPI("POST", path, {...body, policy:"HK"}, updated => {
+                if (Object.keys(updated).length) throw Error();
+                $httpAPI("get", path, body, last => {
+                    if (last.policy !== "HK") throw Error();
+                    $done();
+                });
+            });
+        });
+        returned = true;
+    "#;
+    let request = json!({"script_text":script,"mock_type":"generic","timeout":3});
+    let result = post(&api, "/v1/scripting/evaluate", request).await;
+    assert_eq!(result, (200, json!({"outcome":"done"})));
+    let path = "/v1/policy_groups/select?group_name=A%2BB+%26+C";
+    assert_eq!(get(&api, path).await, (200, json!({"policy":"HK"})));
+    assert_eq!(call(api.addr, "GET", path, None, None).await.0, 401);
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn script_http_api_appends_parameters_after_the_first_query_separator() {
+    let api = api().await;
+    start_api_scripts(&api);
+    let script = r#"
+        const suffixes = ["", "?", "?extra=x&", "?extra=x", "?extra=?"];
+        function check() {
+            if (!suffixes.length) return $done();
+            const path = "/v1/policy_groups/select" + suffixes.shift();
+            $httpAPI("GET", path, {group_name:"Pick"}, result => {
+                if (result.policy !== "HK") throw Error();
+                check();
+            });
+        }
+        check();
+    "#;
+    let result = post(
+        &api,
+        "/v1/scripting/evaluate",
+        json!({"script_text":script,"timeout":3}),
+    )
+    .await;
+    assert_eq!(result, (200, json!({"outcome":"done"})));
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn script_http_api_rejects_recursion_and_private_data_with_fixed_errors() {
+    let api = api().await;
+    start_api_scripts(&api);
+    let script = r#"
+        const cycle = {};
+        cycle.loop = cycle;
+        const invalid = "invalid API request";
+        const blocked = "API route unavailable";
+        const calls = [
+            ["GET", "http://127.0.0.1:0/v1/outbound", {}, invalid],
+            ["GET", "//PRIVATE/v1/traffic", {}, invalid],
+            ["POST", "/v1/features/%73ystem_proxy", {enabled:true}, invalid],
+            ["GET", "/v1/traffic#PRIVATE", {}, invalid],
+            ["GET", "/v1/traffic", ["PRIVATE"], invalid],
+            ["GET", "/v1/traffic", cycle, invalid],
+            ["GET", "/v1/traffic", {x:{token:"PRIVATE"}}, invalid],
+            ["GET", "/v1/traffic", {q:"x".repeat(8200)}, invalid],
+            ["DELETE", "/v1/traffic", {}, invalid],
+            ["POST", "/v1/outbound", {mode:"PRIVATE"}, "API request failed"],
+            ["GET", "/v1/policies/detail", {policy_name:"DIRECT"}, blocked],
+            ["GET", "/v1/modules", {}, blocked],
+            ["GET", "/v1/requests/recent", {}, blocked],
+            ["GET", "/v1/profiles/current?sensitive=1", {}, blocked],
+            ["GET", "/v1/rurge/capture/entries/1", {}, blocked],
+            ["POST", "/v1/features/system_proxy", {enabled:true}, blocked],
+            ["POST", "/v1/features/enhanced_mode", {enabled:true}, blocked],
+            ["POST", "/v1/modules", {}, blocked],
+            ["POST", "/v1/stop", {}, blocked],
+            ["POST", "/v1/profiles/reload", {}, blocked],
+            ["POST", "/v1/scripting/evaluate", {script_text:"$done()"}, blocked],
+            ["POST", "/v1/scripting/cron/evaluate", {script_name:"PRIVATE"}, blocked],
+            ["POST", "/v1/rurge/scripting/run", {script_name:"PRIVATE"}, blocked],
+            ["POST", "/v1/panels/refresh", {panel_name:"PRIVATE"}, blocked],
+            ["GET", "/v1/panels", {}, blocked]
+        ];
+        function step() {
+            if (!calls.length) return $httpAPI("GET","/v1/outbound", result => {
+                if (result.mode !== "rule") throw Error();
+                $done();
+            });
+            const [method, path, body, expected] = calls.shift();
+            $httpAPI(method, path, body, result => {
+                if (JSON.stringify(result) !== JSON.stringify({error:expected})) throw Error();
+                step();
+            });
+        }
+        step();
+    "#;
+    let result = post(
+        &api,
+        "/v1/scripting/evaluate",
+        json!({"mock_type":"generic","script_text":script,"timeout":3}),
+    )
+    .await;
+    assert_eq!(result, (200, json!({"outcome":"done"})));
+    assert_eq!(
+        get(&api, "/v1/features/system_proxy").await.1["enabled"],
+        false
+    );
+    assert_eq!(api.control.reloads.load(Ordering::SeqCst), 0);
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn script_http_api_local_panel_can_read_state_but_cannot_refresh_itself() {
+    let config = "[Script]\nrender = type=generic,script-path=p.js,timeout=3\n[Panel]\nHome = script-name=render\n";
+    let api = api_built("", "", None, config, |dir| {
+        std::fs::write(
+            dir.join("p.js"),
+            r#"
+            const checks = [
+                ["/v1/requests/recent", {limit:1}, r => Array.isArray(r.requests)],
+                ["/v1/modules", {}, r => Array.isArray(r.modules)],
+                ["/v1/policies/detail", {policy_name:"DIRECT"}, r => r.DIRECT === "DIRECT"]
+            ];
+            function step() {
+                if (checks.length) {
+                    const [path, params, valid] = checks.shift();
+                    return $httpAPI("GET",path,params,result => {
+                        if (!valid(result)) throw Error();
+                        step();
+                    });
+                }
+                $httpAPI("GET","/v1/panels",{}, blocked => {
+                    if (blocked.error !== "API route unavailable") throw Error();
+                    $httpAPI("GET","/v1/outbound",{}, state => {
+                        $done({title: state.mode, content:$input.panelName});
+                    });
+                });
+            }
+            step();
+        "#,
+        )
+        .unwrap();
+    })
+    .await;
+    start_api_scripts(&api);
+    for mode in ["direct", "rule"] {
+        assert_eq!(
+            post(&api, "/v1/outbound", json!({"mode":mode})).await.0,
+            200
+        );
+        let refreshed = post(&api, "/v1/panels/refresh", json!({"panel_name":"Home"})).await;
+        assert_eq!(
+            refreshed,
+            (
+                200,
+                json!({"name":"Home","dynamic":true,"title":mode,"content":"Home"})
+            )
+        );
+    }
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn script_http_api_bounds_pending_callbacks_and_releases_slots_before_reentry() {
+    let api = api().await;
+    start_api_scripts(&api);
+    let script = r#"
+        let ok = 0, busy = 0;
+        function received(result) {
+            if (result.mode === "rule") ok++;
+            else if (result.error === "too many API requests") busy++;
+            else throw Error();
+            if (ok+busy === 5) {
+                if (ok !== 4 || busy !== 1) throw Error();
+                $httpAPI("get","/v1/traffic",{}, result => {
+                    if (result.error) throw Error();
+                    $done();
+                });
+            }
+        }
+        for(let i=0;i<5;i++) $httpAPI("GET","/v1/outbound",{},received);
+    "#;
+    let result = post(
+        &api,
+        "/v1/scripting/evaluate",
+        json!({"script_text":script,"timeout":3}),
+    )
+    .await;
+    assert_eq!(result, (200, json!({"outcome":"done"})));
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn script_http_api_downloaded_code_has_only_common_operations() {
+    let source = TestServer::spawn().await;
+    source.set(
+        "/remote.js",
+        r#"
+        const paths = ["/v1/requests/recent", "/v1/modules", "/v1/policies/detail?policy_name=DIRECT"];
+        function next() {
+            if (!paths.length) {
+                return $httpAPI("GET", "/v1/outbound", {}, publicState => {
+                    if (publicState.mode !== "rule") throw Error();
+                    $done();
+                });
+            }
+            $httpAPI("GET", paths.shift(), {}, restricted => {
+                if (restricted.error !== "API route unavailable") throw Error();
+                next();
+            });
+        }
+        next();
+    "#,
+    );
+    let config = format!(
+        "[Script]\nremote = type=generic,script-path={}\n",
+        source.url("/remote.js")
+    );
+    let api = api_built("", "", Some(&source), &config, |_| {}).await;
+    // URL scripts are registered after the stack's initial downloads.
+    wait_until(async || api.engine.scripts()[0].available).await;
+    start_api_scripts(&api);
+    let result = post(
+        &api,
+        "/v1/rurge/scripting/run",
+        json!({"script_name":"remote"}),
+    )
+    .await;
+    assert_eq!(result, (200, json!({"outcome":"done"})));
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn script_http_api_is_independent_of_peer_bans_and_discards_callbacks_on_done() {
+    let api = api().await;
+    start_api_scripts(&api);
+    let path = "/v1/outbound";
+    for _ in 0..rurge_api::BAN_FAILURES {
+        assert_eq!(call(api.addr, "GET", path, None, None).await.0, 401);
+    }
+    assert_eq!(get(&api, path).await.0, 403);
+    for text in [
+        r#"
+          $httpAPI("GET", "/v1/outbound", {}, () => $persistentStore.write("late", "stale-callback"));
+          $done();
+        "#,
+        r#"
+          $httpAPI("GET", "/v1/outbound", {}, result => {
+              if (result.mode !== "rule" || $persistentStore.read("stale-callback")) throw Error();
+              $done();
+          });
+        "#,
+    ] {
+        let run = api
+            .engine
+            .evaluate_script(rurge_engine::ScriptEvaluation::Mock {
+                text,
+                argument: None,
+                kind: "generic",
+                timeout: 3,
+            })
+            .await;
+        assert_eq!(run, Ok(rurge_engine::ScriptOutcome::Done));
+    }
+    assert_eq!(get(&api, path).await.0, 403);
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
 async fn scripting_evaluate_runs_every_mock_type_and_defaults_to_cron() {
     let api = api().await;
     start_api_scripts(&api);

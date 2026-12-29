@@ -237,6 +237,7 @@ pub struct Engine {
     /// engine through the enhanced mode's adapter, so a strong reference here
     /// would be a cycle. `rurge run` holds the only strong one.
     control: OnceLock<std::sync::Weak<dyn crate::control::Control>>,
+    script_api: std::sync::Mutex<Option<std::sync::Weak<dyn crate::control::ScriptApi>>>,
     pub(crate) shared: EngineShared,
     /// Held while a registry or a whole generation is published, and while
     /// every dial reads the runtime and the registry as one pair
@@ -313,6 +314,7 @@ impl Engine {
             request_count: AtomicU64::new(0),
             state: OnceLock::new(),
             control: OnceLock::new(),
+            script_api: std::sync::Mutex::new(None),
             shared,
             generation: std::sync::Mutex::new(()),
             me: me.clone(),
@@ -759,6 +761,18 @@ impl Engine {
     /// first attachment is kept.
     pub fn attach_control(&self, control: std::sync::Weak<dyn crate::control::Control>) {
         let _ = self.control.set(control);
+    }
+
+    pub fn attach_script_api(&self, api: &Arc<dyn crate::control::ScriptApi>) {
+        *self.script_api.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(api));
+    }
+
+    pub(crate) fn script_api(&self) -> Option<Arc<dyn crate::control::ScriptApi>> {
+        self.script_api
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .upgrade()
     }
 
     /// The control surface, while the run that attached it still holds it.

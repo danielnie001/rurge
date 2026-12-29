@@ -2,7 +2,6 @@
 //! D7): five failures from one source within ten minutes ban it for ten
 //! minutes; the table never grows past `MAX_TRACKED` sources.
 
-use crate::App;
 use crate::error::ApiError;
 use crate::linger::Peer;
 use axum::extract::{ConnectInfo, Request, State};
@@ -10,7 +9,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const BAN_FAILURES: usize = 5;
@@ -117,20 +116,20 @@ fn presented_key(req: &Request) -> Option<String> {
 }
 
 pub async fn require_key(
-    State(app): State<App>,
+    State(auth): State<Arc<AuthState>>,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     req: Request,
     next: Next,
 ) -> Response {
     let now = Instant::now();
     let ip = peer.ip();
-    if app.auth.is_banned(ip, now) {
+    if auth.is_banned(ip, now) {
         return ApiError::banned().into_response();
     }
     match presented_key(&req) {
-        Some(k) if app.auth.key_matches(&k) => next.run(req).await,
+        Some(k) if auth.key_matches(&k) => next.run(req).await,
         _ => {
-            if app.auth.record_failure(ip, now) {
+            if auth.record_failure(ip, now) {
                 tracing::warn!(%ip, "http-api: too many failed attempts; source banned for 10 minutes");
             }
             ApiError::unauthorized().into_response()

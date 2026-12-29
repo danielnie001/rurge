@@ -21,6 +21,8 @@ rurge（**Ru**st + Su**rge**）是一个用 Rust 编写的跨平台网络代理�
 
 ### 当前状态
 
+> **2026-12-29　阶段 6 / M3**　脚本可以通过 [`$httpAPI`](docs/api/phase6.md#script-http-api) 在进程内查询出站模式、读取流量或切换策略组，无需开启 HTTP 监听。可调用的接口取决于脚本来源。
+>
 > **2026-12-29　阶段 6 / M2**　已支持[信息面板](docs/api/phase6.md#panels)。开启 `http-api` 后，在同一地址打开 `/panels`，输入密钥即可查看静态内容、手动刷新或在打开时运行已到期的 generic 脚本。页面内置中英文。
 >
 > **2026-12-29　阶段 6 / M1**　已支持[手动执行脚本](docs/api/phase6.md)，可以模拟七类脚本，或按名运行已配置的 cron、event 和 generic 脚本。持有 HTTP API 密钥的调用者可以提交脚本文本，请妥善保管密钥。
@@ -29,7 +31,7 @@ rurge（**Ru**st + Su**rge**）是一个用 Rust 编写的跨平台网络代理�
 >
 > **2026-12-29　HTTP 脚本**　[应答尾部字段](docs/api/phase5.md#response-trailers)支持直接应答和 `requires-body=true` 的应答脚本。仅向 HTTP/2 客户端发送，开启抓包后也可以在 HTTP/1.1 详情中查看。
 >
-> **2026-12-28　阶段 5 / M5**　[本地验收记录](docs/acceptance/phase5-acceptance.md)列出七类脚本样本、模块快照和四项基准。保留核心版本 `22` 与脚本兼容版本 `5.7.0`。[第 29 次 CI](https://github.com/danielnie001/rurge/actions/runs/52457357167) 已在三平台通过，覆盖至阶段 6 / M1。[实机验收](docs/acceptance/phase5-manual.md)待完成。
+> **2026-12-28　阶段 5 / M5**　[本地验收记录](docs/acceptance/phase5-acceptance.md)列出七类脚本样本、模块快照和四项基准。保留核心版本 `22` 与脚本兼容版本 `5.7.0`。[第 30 次 CI](https://github.com/danielnie001/rurge/actions/runs/52484173953) 已在三平台通过，覆盖至阶段 6 / M2。[实机验收](docs/acceptance/phase5-manual.md)待完成。
 >
 > **2026-12-22　阶段 5 / M4b** 已在本地接入 QuickJS。脚本可用 `$httpClient` 和 `fetch` 发请求、通过 `$network` 和 `$utils` 读取信息、用 `$surge` 控制策略，并向 `notification` 事件脚本发送通知。具体接口和 WebAPI 子集见[脚本参考](docs/api/phase5.md)。
 
