@@ -2,7 +2,9 @@
 //! runner and cron driver (phase 5 M2 design 10.2, 11.5).
 
 mod manual;
+pub(crate) mod panels;
 pub use manual::{EvaluationError, ScriptEvaluation};
+pub use panels::{PanelError, PanelView};
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
@@ -537,6 +539,86 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn panel_expiry_is_checked_only_on_open_and_retries_after_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("render.js");
+        std::fs::write(&file, "throw Error('unpublished');").unwrap();
+        let profile = "[General]\nipv6 = false\n[Proxy]\n[Rule]\nFINAL,DIRECT\n\
+            [Script]\ng = type=generic,script-path=render.js,debug=true\n\
+            [Panel]\nClock = title=First,script-name=g,update-interval=60\n";
+        let engine =
+            Engine::new(build_runtime(dir.path(), profile, EngineShared::default(), None).await);
+        engine
+            .start_scripts(test_script_options(dir.path(), 1))
+            .unwrap();
+        let first = engine.panels().await.unwrap();
+        assert_eq!(first[0].display.title, "First");
+        assert_eq!(first[0].error, Some("exception"));
+        std::fs::write(&file, "$done({title:$trigger});").unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(engine.panels().await.unwrap()[0].error, Some("exception"));
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        assert_eq!(engine.scripts()[0].runs.outcomes.len(), 1);
+        let refreshed = engine.panels().await.unwrap();
+        assert_eq!(refreshed[0].display.title, "auto-interval");
+        assert_eq!(refreshed[0].error, None);
+        engine.stop_scripts().await;
+    }
+
+    #[tokio::test]
+    async fn panel_disconnect_keeps_the_admission_slot_and_updates_only_the_old_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = "[General]\nipv6 = false\n[Proxy]\n[Rule]\nFINAL,DIRECT\n\
+            [Script]\ng = type=generic,script-path=render.js,timeout=30\n\
+            [Panel]\nHome = title=Initial,script-name=g\n";
+        std::fs::write(
+            dir.path().join("render.js"),
+            r#"
+            $persistentStore.write("ready", "ready");
+            function check() {
+                if ($persistentStore.read("release")) $done({title:"Late"});
+                else setTimeout(check, 20);
+            }
+            check();
+        "#,
+        )
+        .unwrap();
+        let engine =
+            Engine::new(build_runtime(dir.path(), profile, EngineShared::default(), None).await);
+        engine
+            .start_scripts(test_script_options(dir.path(), 1))
+            .unwrap();
+        let slots = &engine.shared.scripts.get().unwrap().manual_slots;
+        let _others = slots
+            .clone()
+            .try_acquire_many_owned((manual::MAX_PENDING - 1) as u32)
+            .unwrap();
+        let store = Store::open(dir.path().join("scripts").join("store"));
+        let ready = Identity::key("ready").unwrap();
+        let caller = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.refresh_panel("Home").await }
+        });
+        assert!(wait_until(Duration::from_secs(5), || store.read(&ready).is_some()).await);
+        caller.abort();
+        assert!(matches!(caller.await, Err(e) if e.is_cancelled()));
+        assert!(matches!(
+            engine.refresh_panel("Home").await,
+            Err(PanelError::Busy)
+        ));
+        assert_eq!(slots.available_permits(), 0);
+        let next = build_runtime(dir.path(), profile, engine.shared(), None).await;
+        engine.store_runtime(next);
+        assert!(store.write(&Identity::key("release").unwrap(), Some("go")));
+        assert!(wait_until(Duration::from_secs(5), || slots.available_permits() == 1).await);
+        assert_eq!(engine.scripts()[0].runs.outcomes["done"], 1);
+        assert_eq!(engine.panels().await.unwrap()[0].display.title, "Initial");
+        engine.stop_scripts().await;
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ pub mod managed;
 pub mod mitm;
 pub mod module;
 pub mod network;
+pub mod panel;
 pub mod policy;
 pub mod reach;
 pub mod redact;

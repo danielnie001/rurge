@@ -2,6 +2,8 @@
 
 **2026-12-29 更新**　脚本全局对象、请求回调和通知载荷见「M4b　QuickJS 全局 API 与通知脚本」，HTTP 脚本的[应答尾部字段](#response-trailers)见文末。前面各节保留各自实现时的状态。
 
+阶段 5 和阶段 6 / M1 已通过[第 29 次三平台 CI](https://github.com/danielnie001/rurge/actions/runs/52457357167)。下文中提交与 CI 状态按原里程碑记录。阶段 6 / M2 的[信息面板](phase6.md#panels)已接入 `$input`、`button` 和 `auto-interval`。
+
 阶段 6 / M1 已接入[手动执行和 `$trigger`](phase6.md)。下文两条评估路径返回 404 的记录只适用于阶段 5。
 
 阶段 5 / M1（模块）、M2a（脚本里不要引擎的部分）、M3a（不要引擎的挂接）与 M4a（其余的全局 API，不要引擎的部分）的 API 参考；M2a、M3a 与 M4a 的设计、计划与它们新增和变了的写在后面「M2a」「M3a」「M4a」三节，这一段与下一段说的是 M1。M1 的设计是 `docs/superpowers/specs/2026-11-12-phase5-m1-modules-design.md`，两份计划是 `docs/superpowers/plans/2026-11-12-phase5-m1a-module-overlay-plan.md`（M1a：读与叠加）与 `docs/superpowers/plans/2026-11-13-phase5-m1b-module-management-plan.md`（M1b：管理）。M1a 读的是本地模块（`-c` 那个文件所在目录里的 `*.sgmodule`）与数据目录里装下的模块，按名字把它们叠到 Profile 上；它没有新增端点，但让 `GET /v1/external_resources` 每一项的 `fromModule` 有了值（阶段 1 起这个键恒为 `null`），并给 `rurge check` 加了 `--effective`。M1b 新增**七个端点**——`GET /v1/modules`、`GET /v1/modules/detail`、`POST /v1/modules` 与 rurge 专有的四个 `POST /v1/rurge/modules/…`——与命令行 `rurge module`，并在更新一个模块之后立刻更新只由它引用的外部资源。鉴权（`X-Key`）、错误体（`{"error":"<message>"}`）与无内容的成功响应（`{}`）沿用阶段 1 的约定，见 `docs/api/phase1.md`；本页只写阶段 5 新增与变了的。

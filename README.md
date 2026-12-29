@@ -21,13 +21,15 @@ rurge（**Ru**st + Su**rge**）是一个用 Rust 编写的跨平台网络代理�
 
 ### 当前状态
 
+> **2026-12-29　阶段 6 / M2**　已支持[信息面板](docs/api/phase6.md#panels)。开启 `http-api` 后，在同一地址打开 `/panels`，输入密钥即可查看静态内容、手动刷新或在打开时运行已到期的 generic 脚本。页面内置中英文。
+>
 > **2026-12-29　阶段 6 / M1**　已支持[手动执行脚本](docs/api/phase6.md)，可以模拟七类脚本，或按名运行已配置的 cron、event 和 generic 脚本。持有 HTTP API 密钥的调用者可以提交脚本文本，请妥善保管密钥。
 >
 > 最近和活动请求新增供 [Web 面板](docs/reports/2026-12-29-phase6-dashboard-survey.md)读取的日期、耗时、收发字节数和策略名。
 >
 > **2026-12-29　HTTP 脚本**　[应答尾部字段](docs/api/phase5.md#response-trailers)支持直接应答和 `requires-body=true` 的应答脚本。仅向 HTTP/2 客户端发送，开启抓包后也可以在 HTTP/1.1 详情中查看。
 >
-> **2026-12-28　阶段 5 / M5**　[本地验收记录](docs/acceptance/phase5-acceptance.md)列出七类脚本样本、模块快照和四项基准。`generic` 仅验证声明与独立执行，手动调用和面板在阶段 6。保留核心版本 `22` 与脚本兼容版本 `5.7.0`。三平台 CI 与[实机验收](docs/acceptance/phase5-manual.md)待完成。
+> **2026-12-28　阶段 5 / M5**　[本地验收记录](docs/acceptance/phase5-acceptance.md)列出七类脚本样本、模块快照和四项基准。保留核心版本 `22` 与脚本兼容版本 `5.7.0`。[第 29 次 CI](https://github.com/danielnie001/rurge/actions/runs/52457357167) 已在三平台通过，覆盖至阶段 6 / M1。[实机验收](docs/acceptance/phase5-manual.md)待完成。
 >
 > **2026-12-22　阶段 5 / M4b** 已在本地接入 QuickJS。脚本可用 `$httpClient` 和 `fetch` 发请求、通过 `$network` 和 `$utils` 读取信息、用 `$surge` 控制策略，并向 `notification` 事件脚本发送通知。具体接口和 WebAPI 子集见[脚本参考](docs/api/phase5.md)。
 
@@ -62,7 +64,7 @@ Surge 配置项 / 规则 / 参数 / API 的逐项兼容清单见 [docs/surge-com
 | 策略组         | select / url-test / fallback / load-balance / smart / subnet、策略引入与订阅、延迟测试（`select` 组的选择经 API 读取与切换已实现，阶段 2 / M1；策略引入与订阅、组级 `underlying-proxy` 已实现，阶段 2 / M3a；url-test / fallback / load-balance、延迟测试与临时覆盖已实现，阶段 2 / M3b；smart 已实现，阶段 2 / M3c；subnet 组按当前网络选成员、没写 default 是加载错误，已实现，阶段 3 / M1）                                                                        | 2 / 3     |
 | 增强模式       | 虚拟网卡（Wintun / tun / utun）、UDP、路由包含与排除、虚拟网卡的内核（用户态的 TCP / UDP / ICMP、fake-IP 池、DNS 应答器、预匹配在 DNS 与 SYN 两层、经监听器来的 fake 地址；在内存里的设备上做完、测完，阶段 3 / M3）、进程识别（`PROCESS-NAME` 按发起会话的进程匹配、请求记录带进程，已实现，阶段 3 / M2）、子网设置（网络环境探测与子网设置——`[SSID Setting]` 的 DNS 覆盖与接管暂停——已实现，阶段 3 / M1）、三个平台的设备与系统一侧（虚拟网卡、地址与 MTU、路由、系统 DNS 的接管与交还、Linux 的 `rp_filter`、防环、权限；有代码，阶段 3 / M4；三个平台的代码都在 CI 上编译、缺省用例通过（运行 40611702392），但设备与系统改动没有真的运行过，三个平台都没有在真机上验证）、识别与阻断（所有端口上的 QUIC 与 STUN、`block-quic` 的 `adaptive` 与 6.11 的 `auto`）、`[IP Rewrite]`（`reflect` / `reject` / `drop`）、`udp-priority` 的两条写回队列、手册 6.11 的 WireGuard 服务端写法（阶段 3 / M5；只在内存设备与单元用例里验证过，没有在真机上验证）；验收：需求逐句对照过代码（141 句，三个数与第四个数见「当前状态」）、第 14 节八条验收标准的证据与两份清单的核对（阶段 3 / M6），手工验收一项也没有做                                                                                      | 3     |
 | HTTP 处理      | MITM（HTTPS 解密）、URL / Header / Body 重写、Map Local、请求查看与抓包（明文 HTTP/1.1 引擎已实现，阶段 4 / M1a、M1b：嗅探、每个请求各自的规则与上游连接、WebSocket、504、每个请求一条记录与 `GET /v1/rurge/http` 的 `requests`；MITM 已实现，阶段 4 / M2a、M2b：`[MITM]` 的九个键、当场签叶证书并握手、解密之后的请求、`h2 = true` 时的 HTTP/2（终止、看门狗与拒绝改成重置这个流）、证书固定的提示与计数、`GET /v1/mitm/ca`；CA 的命令行工具与 `http-api-tls` 已实现，阶段 4 / M2c：`rurge mitm ca generate` / `export`、讲 HTTPS 的 API 与 `W0040`；URL Rewrite 与 Header Rewrite 已实现，阶段 4 / M3a（四种模式、换目标之后的策略不变、`W0041`、`rewrite` 开关与计数）；Body Rewrite 与 Map Local 已实现，阶段 4 / M3b（请求与应答两侧的正文改写、解压与两个上限、五种 Map Local 数据、URL 数据作为外部资源的 `data`、`W0042` 与 `W0033`）；抓包已实现，阶段 4 / M4a（`/v1/rurge/capture/…` 六个端点与 HAR 1.2 导出、内存里的存储与两个上限、命名会话与 `always-capture`、`--capture-size` / `--capture-body-size`）；请求记录的完整已实现，阶段 4 / M4b（三个新键、九种直通的原因、`remoteAddr` 的新口径、`dnsMs` 在途）；QUIC 里的 SNI 与 `auto-quic-block` 已实现，阶段 4 / M5a（第一个数据报是 Initial 时从后面的数据报里拼出 ClientHello、SNI 进会话、持住至多 300 毫秒与 16 个数据报、`quic` 四个数；没有手工验收，没有经真浏览器验过）；基准与遗留已实现，阶段 4 / M5b（十六个忽略的基准与一条守护读数的用例，读数是一台机器上 release 的一次运行、不是 CI）；M6 收尾与验收已完成（阶段 4 的需求逐句对照过代码，十张表 148 行，三个数与第四个数见「当前状态」；手工验收一项也没有做）；M1 ～ M6 已推送，CI 在三个平台上编译了、阶段 4 的用例都通过过（M1 ～ M4 是运行 41402787066；M5 与 M6 是运行 41942769682 与 42591636752 拼起来，后一次在 Linux 上失败一条阶段 4 的用例，原因在用例一侧，见「当前状态」）；Dashboard 上的抓包视图在阶段 6，jq、`br` 与 `zstd` 还没有（等总设计 Q4））                                                                                       | 4     |
-| 脚本与模块     | QuickJS-NG、[脚本 API 与 WebAPI 子集](docs/api/phase5.md)、[手动执行](docs/api/phase6.md)、模块叠加与管理。信息面板在阶段 6 | 5 / 6 |
+| 脚本与模块     | QuickJS-NG、[脚本 API 与 WebAPI 子集](docs/api/phase5.md)、[手动执行](docs/api/phase6.md)、[静态和动态信息面板](docs/api/phase6.md#panels)、模块叠加与管理 | 5 / 6 |
 | API 与工具     | Surge 兼容 HTTP API、Web Dashboard、Logbook、延迟 / 基准测试、CLI（阶段 1 端点与 `rurge reload/stop/status` 已实现，M4a；`rurge service install/uninstall`（基础版）已实现，M4b；外部资源的 `GET /v1/external_resources` 与 `POST /v1/external_resources/update` 已实现，阶段 1 补遗（M5b））                                    | 6     |
 | 高级网络       | 网关模式、DHCP 服务器、端口转发、内置 Snell / MTProto 服务器                                                                                                  | 7     |
 | 桌面 GUI       | 跨平台桌面客户端、URL Scheme                                                                                                                                  | 8     |

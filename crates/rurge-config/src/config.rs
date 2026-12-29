@@ -266,6 +266,8 @@ pub struct Config {
     /// `[Script]`: the lines that were kept, in the order of the section
     /// after the modules are laid (phase 5 M2 design 4).
     pub scripts: Vec<Script>,
+    /// Active information panels in display order.
+    pub panels: Vec<crate::panel::Panel>,
     /// The text of each local script, by the path it was read from: read once
     /// a load, after the profile is typed with its modules (the phase 5 / M2a
     /// plan's P6 ①). A URL script's text is the resource manager's.
@@ -1102,6 +1104,15 @@ pub fn from_profile(
         &mut diags,
     );
 
+    let panels = crate::panel::parse(
+        profile
+            .section("Panel")
+            .into_iter()
+            .flat_map(Section::active_entries),
+        &parsed.scripts,
+        &mut diags,
+    );
+
     // Deferred and unknown sections.
     let deferred = DeferredSections::collect(&profile);
     if !deferred.sections.is_empty() {
@@ -1180,6 +1191,7 @@ pub fn from_profile(
         ip_rewrite,
         rewrite,
         scripts: parsed.scripts,
+        panels,
         script_texts: BTreeMap::new(),
         deferred,
         managed,
@@ -2462,7 +2474,7 @@ G = select, A, S\n[Rule]\nFINAL,DIRECT\n",
     fn a_load_gives_each_diagnostic_the_hint_of_its_code() {
         let l = load_text(
             "stray line\n[General]\nmystery = 1\nvif-mode = on\ncompatibility-mode = true\n\
-[Nowhere]\nx = 1\n[Panel]\nx = 1\n\
+[Nowhere]\nx = 1\n[Testing]\nx = 1\n\
 [Proxy]\nA = nope, h.test, 1\nB = http, h.test, 80, alice, pw, bogus=1\nB = http, h.test, 81\n\
 [Rule]\nDOMAIN,a,Missing\nFOO,a,DIRECT\nFINAL,DIRECT\nFINAL,DIRECT\nDOMAIN,z,DIRECT\n",
         );
@@ -2909,7 +2921,7 @@ G = select, A, S\n[Rule]\nFINAL,DIRECT\n",
     #[test]
     fn warnings() {
         let l = load_text(
-            "[General]\nloglevel = notify\n[Weird]\nx = 1\n[MITM]\nhostname = *\n[Panel]\ns = type=generic, script-path=a.js\n[Ruleset Inline]\nDOMAIN,a.com\nBOGUS,b\nFINAL,DIRECT\nDOMAIN-SUFFIX,b.com,extended-matching\n[Rule]\nRULE-SET,Inline,DIRECT,mystery\nDOMAIN,a,CELLULAR\nDOMAIN,b,DEVICE:Home\nDOMAIN,c,HYBRID\nFINAL,DIRECT\n",
+            "[General]\nloglevel = notify\n[Weird]\nx = 1\n[MITM]\nhostname = *\n[Testing]\ns = type=generic, script-path=a.js\n[Ruleset Inline]\nDOMAIN,a.com\nBOGUS,b\nFINAL,DIRECT\nDOMAIN-SUFFIX,b.com,extended-matching\n[Rule]\nRULE-SET,Inline,DIRECT,mystery\nDOMAIN,a,CELLULAR\nDOMAIN,b,DEVICE:Home\nDOMAIN,c,HYBRID\nFINAL,DIRECT\n",
         );
         assert!(
             !l.diagnostics.has_errors(),
@@ -7036,13 +7048,54 @@ DOMAIN-SET,../{PATH_MARK}-up.list,DIRECT\nRULE-SET,https://example.com/e.list,DI
         assert!(l.config.deferred.get("MITM").is_none());
     }
 
+    #[test]
+    fn panels_validate_active_definitions_without_echoing_values() {
+        let loaded = load_text(
+            "[Script]\ng = type=generic,script-path=g.js\nc = type=cron,cronexp=0 0 * * *,script-path=c.js\n\
+             [Panel]\na = content=secret,script-name=g,update-interval=60\n\
+             a = title=duplicate\nb = script-name=c,style=secret\n\
+             d = script-name=secret,update-interval=0,mystery=secret\n\
+             [Rule]\nFINAL,DIRECT\n",
+        );
+        assert!(loaded.config.deferred.get("Panel").is_none());
+        let panels = &loaded.config.panels;
+        assert_eq!(panels.len(), 3);
+        assert_eq!(panels[0].initial.title, "a");
+        assert_eq!(panels[0].initial.content, "secret");
+        assert_eq!(panels[0].script_index, Some(0));
+        assert_eq!(panels[0].interval, Some(std::time::Duration::from_secs(60)));
+        assert!(
+            panels[1..]
+                .iter()
+                .all(|p| p.script_index.is_none() && p.interval.is_none())
+        );
+        assert!(!format!("{panels:?}").contains("secret"));
+        for d in loaded.diagnostics.iter() {
+            assert!(!d.message.contains("secret"));
+        }
+        assert!(
+            loaded
+                .diagnostics
+                .iter()
+                .any(|d| d.code == codes::W_UNKNOWN_KEY)
+        );
+        assert!(
+            loaded
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == codes::W_INVALID_VALUE)
+                .count()
+                >= 5
+        );
+    }
+
     /// `[SSID Setting]` is read: it is no longer one of the sections that
     /// are kept and do nothing, and a line a requirement turns off is not a
     /// line.
     #[test]
     fn an_ssid_setting_section_is_read_and_no_longer_inactive() {
         let l = load_text(
-            "[SSID Setting]\n#!IOS-ONLY SSID:Home suspend=true\nSSID:Office suspend=true\n[Panel]\nx = 1\n[Rule]\nFINAL,DIRECT\n",
+            "[SSID Setting]\n#!IOS-ONLY SSID:Home suspend=true\nSSID:Office suspend=true\n[Testing]\nx = 1\n[Rule]\nFINAL,DIRECT\n",
         );
         let inactive: Vec<&str> = l
             .diagnostics
@@ -7052,7 +7105,7 @@ DOMAIN-SET,../{PATH_MARK}-up.list,DIRECT\nRULE-SET,https://example.com/e.list,DI
             .collect();
         assert_eq!(
             inactive,
-            ["sections parsed but inactive in this version: [Panel]"]
+            ["sections parsed but inactive in this version: [Testing]"]
         );
         assert!(l.config.deferred.get("SSID Setting").is_none());
         let lines: Vec<u32> = l.config.ssid_settings.iter().map(|s| s.span.line).collect();

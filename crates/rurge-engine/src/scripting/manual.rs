@@ -116,7 +116,11 @@ impl ScriptRuntime {
     }
 }
 
-fn submission(script: Script, text: Option<Arc<str>>, input: Input) -> Submission<ScriptJob> {
+pub(super) fn submission(
+    script: Script,
+    text: Option<Arc<str>>,
+    input: Input,
+) -> Submission<ScriptJob> {
     Submission {
         name: Arc::from(script.name.as_str()),
         kind: script.kind.name(),

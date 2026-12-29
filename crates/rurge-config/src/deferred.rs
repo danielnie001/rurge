@@ -4,7 +4,6 @@ use crate::text::{Entry, Profile};
 use crate::value::starts_with_ci;
 
 const DEFERRED: &[&str] = &[
-    "Panel",
     "Port Forwarding",
     "Ponte",
     "Testing",
@@ -69,7 +68,8 @@ mod tests {
         assert!(!is_deferred("Map Local"));
         // typed since phase 5 M2a
         assert!(!is_deferred("Script"));
-        assert!(is_deferred("Panel"));
+        // typed since phase 6 M2
+        assert!(!is_deferred("Panel"));
         // still deferred
         assert!(is_deferred("Tailscale home"));
         assert!(is_deferred("Tailscale "));

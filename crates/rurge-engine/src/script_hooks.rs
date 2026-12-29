@@ -332,7 +332,7 @@ impl HttpScripts for ScriptHooks {
     }
 }
 
-fn take_result(report: &Report) -> Option<Result<Value, String>> {
+pub(crate) fn take_result(report: &Report) -> Option<Result<Value, String>> {
     report
         .result
         .lock()

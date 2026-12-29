@@ -10040,6 +10040,49 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
         }
 
         #[test]
+        fn daemon_panel_cache_does_not_cross_a_profile_reload() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let conf = root.join("t.conf");
+            let write_profile = |title: &str| {
+                std::fs::write(
+                    &conf,
+                    format!(
+                        "[General]\n{API_GENERAL}\n[Proxy]\n[Rule]\nFINAL,DIRECT\n\
+                     [Script]\nrender = type=generic,script-path=render.js\n\
+                     [Panel]\nHome = title={title},script-name=render\n"
+                    ),
+                )
+                .unwrap();
+            };
+            std::fs::write(root.join("render.js"), "$done({title:'Cached'});").unwrap();
+            write_profile("Original");
+            let mut daemon = spawn_daemon(&conf, &root.join("data"));
+            let api = api_port(&daemon);
+            let read = || {
+                let (code, body) = api_call(api, "GET", "/v1/panels", "k", None);
+                assert_eq!(code, 200, "{body}");
+                serde_json::from_str::<Value>(&body).unwrap()["panels"][0]["title"].clone()
+            };
+            assert_eq!(read(), "Original");
+            let (code, body) = api_call(
+                api,
+                "POST",
+                "/v1/panels/refresh",
+                "k",
+                Some(r#"{"panel_name":"Home"}"#),
+            );
+            assert_eq!(code, 200, "{body}");
+            assert_eq!(read(), "Cached");
+            write_profile("Replacement");
+            let (code, body) = api_call(api, "POST", "/v1/profiles/reload", "k", Some("{}"));
+            assert_eq!(code, 200, "{body}");
+            assert_eq!(read(), "Replacement");
+            assert_eq!(api_call(api, "POST", "/v1/stop", "k", Some("{}")).0, 200);
+            assert_eq!(wait_for_exit(&mut daemon, 5), Some(0));
+        }
+
+        #[test]
         fn daemon_manual_scripts_use_the_current_profile_after_reload() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();

@@ -96,8 +96,15 @@ async fn execute(app: &App, request: ScriptEvaluation<'_>) -> ApiResult<Json<Val
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "scripting unavailable")
             }
         })?;
-    let status = match outcome {
-        ScriptOutcome::Done => return Ok(Json(json!({"outcome": outcome.name()}))),
+    if outcome == ScriptOutcome::Done {
+        return Ok(Json(json!({"outcome": outcome.name()})));
+    }
+    Err(ApiError::new(outcome_status(outcome), outcome.name()))
+}
+
+pub(super) fn outcome_status(outcome: ScriptOutcome) -> StatusCode {
+    match outcome {
+        ScriptOutcome::Done => StatusCode::OK,
         ScriptOutcome::Skipped | ScriptOutcome::Disabled => StatusCode::CONFLICT,
         ScriptOutcome::Timeout => StatusCode::GATEWAY_TIMEOUT,
         ScriptOutcome::Missing | ScriptOutcome::Cancelled => StatusCode::SERVICE_UNAVAILABLE,
@@ -105,6 +112,5 @@ async fn execute(app: &App, request: ScriptEvaluation<'_>) -> ApiResult<Json<Val
             StatusCode::UNPROCESSABLE_ENTITY
         }
         ScriptOutcome::Failed => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    Err(ApiError::new(status, outcome.name()))
+    }
 }

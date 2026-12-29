@@ -1021,6 +1021,247 @@ fn start_api_scripts(api: &Api) {
 }
 
 #[tokio::test]
+async fn panels_show_static_content_in_profile_order_and_require_the_api_key() {
+    let api = api_with_extra(
+        "",
+        r##"[Panel]
+Z = title="Edge, west", content="Line 1\nLine 2", style=good
+Hidden = title=skip #!REQUIREMENT CORE_VERSION>=999
+A = title=Second, icon=bolt.horizontal.circle.fill, icon-color="#2880FF"
+"##,
+    )
+    .await;
+    let path = "/v1/panels";
+    assert_eq!(call(api.addr, "GET", path, None, None).await.0, 401);
+    let (code, data) = get(&api, path).await;
+    assert_eq!(code, 200, "{data}");
+    assert_eq!(
+        data,
+        json!({"panels":[
+            {"name":"Z","title":"Edge, west","content":"Line 1\nLine 2","style":"good","dynamic":false},
+            {"name":"A","title":"Second","content":"","icon":"bolt.horizontal.circle.fill","icon-color":"#2880FF","dynamic":false}
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn panels_refresh_only_the_named_panel_and_publish_display_fields() {
+    let config = r#"[Script]
+render = type=generic,script-path=p.js,argument=PRIVATE
+[Panel]
+North = content=initial,style=info,script-name=render
+South = script-name=render
+West = title=Static
+"#;
+    let api = api_built("", "", None, config, |dir| {
+        std::fs::write(dir.join("p.js"), r#"
+            if ($trigger === "http-api" && typeof $input === "undefined") $done();
+            else if ($trigger === "button" && $input.purpose === "panel"
+                     && $input.position === "policy-selection" && $script.type === "generic")
+                $done({title:$input.panelName,content:$trigger,icon:"wifi","icon-color":"0088ff",extra:$argument});
+            else throw Error($argument);
+        "#).unwrap();
+    }).await;
+    start_api_scripts(&api);
+    let path = "/v1/panels/refresh";
+    let request = json!({"panel_name":"North"});
+    assert_eq!(
+        call(api.addr, "POST", path, None, Some(request.clone()))
+            .await
+            .0,
+        401
+    );
+    for (bad, status) in [
+        (json!({"panel_name":"PRIVATE"}), 404),
+        (json!({"panel_name":"West"}), 400),
+        (json!({"panel_name":["PRIVATE"]}), 400),
+        (json!({"name":"PRIVATE"}), 400),
+    ] {
+        let (code, reply) = post(&api, path, bad).await;
+        assert_eq!(code, status, "{reply}");
+        assert!(!reply.to_string().contains("PRIVATE"));
+    }
+    let initial = get(&api, "/v1/panels").await.1;
+    assert_eq!(initial["panels"][0]["content"], "initial");
+    let (status, reply) = post(&api, path, request).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        reply,
+        json!({"name":"North","dynamic":true,"title":"North","content":"button","icon":"wifi","icon-color":"#0088ff"})
+    );
+    let data = get(&api, "/v1/panels").await.1;
+    assert_eq!(data["panels"][0], reply);
+    assert_eq!(data["panels"][1], initial["panels"][1]);
+    assert_eq!(
+        get(&api, "/v1/scripting").await.1["scripts"][0]["runs"]["done"],
+        1
+    );
+    assert_eq!(
+        post(
+            &api,
+            "/v1/rurge/scripting/run",
+            json!({"script_name":"render"})
+        )
+        .await
+        .0,
+        200
+    );
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn panels_coalesce_due_opens_and_buttons_restart_the_interval() {
+    let config = "[Script]\nrender = type=generic,script-path=p.js\n[Panel]\nClock = script-name=render,update-interval=60\n";
+    let api = api_built("", "", None, config, |dir| {
+        std::fs::write(
+            dir.join("p.js"),
+            r#"
+            if ($input.panelName !== "Clock") throw Error();
+            setTimeout(() => $done({title:$trigger,style:"good",icon:"wifi"}), 20);
+        "#,
+        )
+        .unwrap();
+    })
+    .await;
+    start_api_scripts(&api);
+    let open = || get(&api, "/v1/panels");
+    let (first, second) = tokio::join!(open(), open());
+    assert_eq!(first, second);
+    assert_eq!(
+        first.1["panels"][0],
+        json!({"name":"Clock","dynamic":true,"title":"auto-interval","content":"","style":"good"})
+    );
+    assert_eq!(
+        get(&api, "/v1/scripting").await.1["scripts"][0]["runs"]["done"],
+        1
+    );
+    assert_eq!(
+        post(&api, "/v1/panels/refresh", json!({"panel_name":"Clock"}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(open().await.1["panels"][0]["title"], "button");
+    assert_eq!(
+        get(&api, "/v1/scripting").await.1["scripts"][0]["runs"]["done"],
+        2
+    );
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn panels_retain_the_last_good_display_and_redact_failures() {
+    let config = "[Script]\nrender = type=generic,script-path=p.js,debug=true\n[Panel]\nEdge = title=Initial,script-name=render\n";
+    let api = api_built("", "", None, config, |dir| {
+        std::fs::write(dir.join("p.js"), "throw Error('PRIVATE');").unwrap();
+    })
+    .await;
+    let refresh = || post(&api, "/v1/panels/refresh", json!({"panel_name":"Edge"}));
+    assert_eq!(refresh().await.0, 503);
+    start_api_scripts(&api);
+    let read = || get(&api, "/v1/panels");
+    for enabled in [false, true] {
+        assert_eq!(
+            post(&api, "/v1/features/scripting", json!({"enabled":enabled}))
+                .await
+                .0,
+            200
+        );
+        if !enabled {
+            assert_eq!(refresh().await, (409, json!({"error":"disabled"})));
+        }
+    }
+    assert_eq!(refresh().await, (422, json!({"error":"exception"})));
+    assert_eq!(read().await.1["panels"][0]["title"], "Initial");
+    let write = |js| std::fs::write(api.dir.path().join("p.js"), js).unwrap();
+    write("$done({title:'Updated',content:'Text'});");
+    assert_eq!(refresh().await.0, 200);
+    for js in [
+        "$done('PRIVATE');",
+        "$done({content:'PRIVATE'});",
+        "$done({title:' ',content:'PRIVATE'});",
+        "$done({title:'PRIVATE',style:'invalid'});",
+        "$done({title:'PRIVATE',content:1});",
+        "$done({title:'PRIVATE',icon:'wifi','icon-color':'url(bad)'});",
+        "$done({title:'PRIVATE',content:'x'.repeat(65537)});",
+    ] {
+        write(js);
+        assert_eq!(
+            refresh().await,
+            (422, json!({"error":"invalid panel result"}))
+        );
+        let data = read().await.1;
+        assert_eq!(
+            data["panels"][0],
+            json!({"name":"Edge","dynamic":true,"title":"Updated","content":"Text","error":"invalid panel result"})
+        );
+    }
+    write("$done({title:'Recovered'});");
+    assert_eq!(refresh().await.0, 200);
+    assert_eq!(
+        read().await.1["panels"][0],
+        json!({"name":"Edge","dynamic":true,"title":"Recovered","content":""})
+    );
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn panels_page_has_no_profile_data_and_cannot_be_framed() {
+    let api = api_with_extra("", "[Panel]\nHome = title=PrivateDisplaySentinel\n").await;
+    for (path, mime) in [
+        ("/panels", "text/html"),
+        ("/panels/app.js", "text/javascript"),
+        ("/panels/style.css", "text/css"),
+    ] {
+        let (status, content_type, body) = call_raw(api.addr, "GET", path, None, None).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(content_type.starts_with(mime), "{content_type}");
+        let source = std::str::from_utf8(&body).unwrap();
+        assert!(!source.contains("PrivateDisplaySentinel"));
+        assert!(!source.contains(KEY));
+    }
+    let page = String::from_utf8(plain_get(api.addr, "/panels").await)
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(page.contains("content-security-policy: default-src 'none'"));
+    assert!(page.contains("frame-ancestors 'none'"));
+    assert!(page.contains("referrer-policy: no-referrer"));
+    assert_eq!(
+        get(&api, "/v1/panels").await.1["panels"][0]["title"],
+        "PrivateDisplaySentinel"
+    );
+    assert_eq!(call(api.addr, "GET", "/v1/panels", None, None).await.0, 401);
+}
+
+#[tokio::test]
+async fn panels_resolve_module_and_profile_scripts_after_overlay_in_display_order() {
+    let config = "[Script]\nbase = type=generic,script-path=base.js\n\
+                  [Panel]\nShared = title=Shadowed\nLocal = title=Waiting,script-name=base,update-interval=60\n";
+    let api = api_built("", "", None, config, |dir| {
+        std::fs::write(dir.join("m.sgmodule"),
+            "#!name=m\n[Script]\nmodule-script = type=generic,script-path=m.js\n\
+             [Panel]\nShared = script-name=module-script,update-interval=60\nNotice = title=Static\n").unwrap();
+        std::fs::write(dir.join(rurge_engine::modules::STATE_FILE),
+            r#"{"version":1,"modules":{"m":{"enabled":true}}}"#).unwrap();
+        std::fs::write(dir.join("m.js"), "$done({title:'Module'});").unwrap();
+        std::fs::write(dir.join("base.js"), "$done({title:'Profile'});").unwrap();
+    }).await;
+    start_api_scripts(&api);
+    assert_eq!(
+        get(&api, "/v1/panels").await,
+        (
+            200,
+            json!({"panels":[
+                {"name":"Shared","dynamic":true,"title":"Module","content":""},
+                {"name":"Notice","dynamic":false,"title":"Static","content":""},
+                {"name":"Local","dynamic":true,"title":"Profile","content":""}
+            ]})
+        )
+    );
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
 async fn scripting_evaluate_runs_every_mock_type_and_defaults_to_cron() {
     let api = api().await;
     start_api_scripts(&api);

@@ -93,7 +93,14 @@ fn install_argument(globals: &Object<'_>, script: &Script) -> rquickjs::Result<(
 
 /// Trigger input globals managed per run; all are cleared before installing the
 /// active trigger's bindings.
-const TRIGGER_GLOBALS: [&str; 5] = ["$cronexp", "$event", "$request", "$response", "$domain"];
+const TRIGGER_GLOBALS: [&str; 6] = [
+    "$cronexp",
+    "$event",
+    "$request",
+    "$response",
+    "$domain",
+    "$input",
+];
 
 fn install_input<'js>(
     ctx: &Ctx<'js>,
@@ -110,6 +117,21 @@ fn install_input<'js>(
             install_input(ctx, globals, inner, helpers)
         }
         Input::Generic => Ok(()),
+        Input::Panel { name, automatic } => {
+            let panel = Object::new(ctx.clone())?;
+            panel.set("purpose", "panel")?;
+            panel.set("position", "policy-selection")?;
+            panel.set("panelName", name.as_str())?;
+            globals.set("$input", panel)?;
+            globals.set(
+                "$trigger",
+                if *automatic {
+                    "auto-interval"
+                } else {
+                    "button"
+                },
+            )
+        }
         Input::Cron { cronexp } => globals.set("$cronexp", cronexp.as_str()),
         Input::Event { name } => {
             let event = Object::new(ctx.clone())?;

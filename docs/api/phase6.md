@@ -81,3 +81,60 @@
 | `policyName` | `policy` 数组的末项。尚无策略时为 `null`，完整路径仍在 `policy` 中 |
 
 这些字段用于[第三方面板](../reports/2026-12-29-phase6-dashboard-survey.md)显示请求。HTTP 上下行沿用原有上游字节统计，正文长度仍分别见 `requestBodyBytes` 和 `responseBodyBytes`。
+
+<a id="panels"></a>
+
+## M2　信息面板
+
+在已配置的 `http-api` 地址后加上 `/panels`，用浏览器打开，输入 API 密钥。使用本机回环地址或可信的 HTTPS 连接。页面可在中文与英文之间切换。点击“重新读取”或返回该标签页会重新读取列表，点击单个面板的“刷新”立即执行它的脚本。
+
+只有 `/panels`、`/panels/style.css`、`/panels/app.js` 三个静态资源公开访问，均内置于程序。页面用同源请求的 `X-Key` 头发送密钥，不写入网址、Cookie 或浏览器存储。断开连接会清空页面中的密钥和面板。密钥具有整个 HTTP API 的控制权限。请勿把它作为只读密码分发。
+
+### 配置示例
+
+在现有配置中加入以下条目，把 `clock.js` 放在配置旁边。
+
+```ini
+[Script]
+clock = type=generic, script-path=clock.js
+
+[Panel]
+Office = title="办公网络", content="主线路\n备用线路", style=info
+Time = title="最近一次检查", script-name=clock, update-interval=60
+```
+
+```js
+$done({
+  title: $input.panelName,
+  content: new Date().toISOString() + " · " + $trigger,
+  icon: "clock",
+  "icon-color": "#4c49cb"
+});
+```
+
+面板按模块叠加和条件过滤后的顺序显示。名称区分大小写，重名保留首条。未填标题时使用名称，静态正文中的 `\n` 换行。脚本引用必须指向 generic 声明，引用无效会给出警告并保留静态内容。间隔单位为秒，必须为正整数。省略间隔时仅手动刷新。
+
+### 读取与刷新
+
+下列两条是 rurge 扩展，沿用现有 HTTP API 鉴权和封禁规则。成功响应均为 JSON，并带 `Cache-Control: no-store`。
+
+| 方法与路径 | 请求 | 成功响应 |
+| --- | --- | --- |
+| `GET /v1/panels` | 无请求体 | `{"panels":[...]}`。无有效条目时数组为空 |
+| `POST /v1/panels/refresh` | `Content-Type: application/json`，请求体 `{"panel_name":"Time"}` | 一个更新后的面板对象 |
+
+例如，上述配置的第一项会返回以下内容。
+
+```json
+{"name":"Office","dynamic":false,"title":"办公网络","content":"主线路\n备用线路","style":"info"}
+```
+
+- `GET` 在首次打开和间隔到期时触发配置了间隔的面板，可能执行脚本并产生副作用。仅经过一段时间不会触发后台刷新。并发读取同一面板时复用正在进行的更新。每个列表请求最多并行处理四个动态面板。
+- `POST` 不检查间隔。两种触发都从脚本完成时重新计时。已提交的任务即使调用方断开仍会执行到结束。脚本开关、权限、超时与 M1 一致，面板与手动任务共用 16 个名额。
+- `$input` 包含 `purpose="panel"`、`position="policy-selection"` 和当前 `panelName`。`$trigger` 在打开时为 `auto-interval`，点击刷新时为 `button`。M1 按名手动调用仍使用 `http-api`，不设置 `$input`。
+- `$done` 须传入对象，`title` 是非空白字符串。`content`、`style`、`icon`、`icon-color` 为可选字符串。五个字段的值按 UTF-8 合计最多 64 KiB。其他字段忽略。成功时整体替换显示内容。页面仅显示纯文本。请勿将秘密写进展示字段。
+- `style` 可用 `good`、`info`、`alert`、`error`，优先于自定义图标。页面映射 `bolt.horizontal.circle.fill`、`bolt.fill`、`wifi`、`clock`、`cloud.fill`、`server.rack`、`globe`、`network` 等名称，未映射的图标省略。颜色支持 3、6 或 8 位十六进制数，响应统一带 `#`。
+- 执行失败后，`GET` 仍返回 200，在受影响的面板上附加 `error`，保留上次成功的内容或静态初值。下一次成功即清除错误。重载后从新配置开始，旧任务完成也不会修改新面板。
+- `POST` 失败统一返回 `{"error":"..."}`。请求格式错误、空名称或静态面板为 400，找不到面板为 404，脚本功能关闭为 409，脚本异常或返回值无效为 422，已有刷新进行中或名额耗尽为 429，脚本不可用为 503，超时为 504。鉴权失败和封禁沿用 401 与 403。
+
+脚本行为对照 [Surge 信息面板](https://manual.nssurge.com/tools/panel.html)与 [generic 脚本](https://manual.nssurge.com/scripting/generic.html)。完整 Dashboard 与脚本调用控制面的 `$httpAPI` 仍在后续范围内。

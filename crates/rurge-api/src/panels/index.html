@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Panels · rurge</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Cpath fill='none' stroke='%234c49cb' stroke-width='5' stroke-linecap='round' d='M4 24h6c7 0 7-12 14-12h8M4 16h4c6 0 6-10 13-10h6M9 30h6c7 0 7-11 14-11h3'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/panels/style.css">
+  <script defer src="/panels/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <div class="brand">
+        <svg viewBox="0 0 36 36" aria-hidden="true">
+          <path d="M4 24h6c7 0 7-12 14-12h8M4 16h4c6 0 6-10 13-10h6M9 30h6c7 0 7-11 14-11h3"/>
+        </svg>
+        rurge
+      </div>
+      <span id="host" dir="ltr"></span>
+      <button id="language" type="button"><span data-symbol="globe"></span><span id="other"></span></button>
+      <button id="disconnect" type="button" hidden><span data-symbol="lock"></span><span data-label="disconnect"></span></button>
+    </div>
+  </header>
+  <main>
+    <section id="entry">
+      <form id="login" autocomplete="off">
+        <svg class="routes" viewBox="0 0 420 115" fill="none" aria-hidden="true">
+          <path d="M-10 73H81C130 73 130 22 179 22H231C275 22 275 79 326 79H430"/>
+          <path d="M-10 37H83C128 37 128 92 178 92H230C278 92 278 40 326 40H430"/>
+          <path d="M-10 56H116C162 56 162 76 209 76S259 23 305 23H430"/>
+          <path d="M-10 93H61C107 93 107 42 164 42H225C266 42 266 96 327 96H430"/>
+          <path class="primary" d="M-10 82H76C125 82 125 31 176 31H230C271 31 271 88 326 88H430"/>
+          <circle cx="76" cy="82" r="5"/><circle cx="206" cy="31" r="5"/><circle cx="326" cy="88" r="5"/>
+        </svg>
+        <div class="fields">
+          <h1 data-label="title"></h1>
+          <label for="key" data-label="key"></label>
+          <div class="secret">
+            <input id="key" required type="password" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="privacy">
+            <button id="reveal" type="button"></button>
+          </div>
+          <p id="auth-error" role="alert"></p>
+          <button class="primary" id="connect" type="submit">
+            <span data-label="connect"></span><span data-symbol="arrow"></span>
+          </button>
+          <p id="privacy" data-label="privacy"></p>
+        </div>
+      </form>
+    </section>
+    <section id="dashboard" hidden>
+      <div class="heading">
+        <div>
+          <h1 id="title" tabindex="-1" data-label="title"></h1>
+          <p id="stamp"></p>
+        </div>
+        <button id="reload" type="button"><span data-symbol="refresh"></span><span data-label="reload"></span></button>
+      </div>
+      <p id="notice" role="alert"></p>
+      <div id="panels"></div>
+      <p id="empty" hidden data-label="empty"></p>
+    </section>
+    <p class="sr-only" role="status" id="status"></p>
+    <noscript>Enable JavaScript to view panels. 请启用 JavaScript 查看信息面板。</noscript>
+  </main>
+</body>
+</html>

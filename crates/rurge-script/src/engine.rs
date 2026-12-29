@@ -56,6 +56,10 @@ pub enum Input {
     /// Manual evaluation keeps the normal type-specific input.
     HttpApi(Box<Input>),
     Generic,
+    Panel {
+        name: String,
+        automatic: bool,
+    },
     Cron {
         cronexp: String,
     },
@@ -93,6 +97,7 @@ impl fmt::Debug for Input {
         match self {
             Input::HttpApi(_) => f.write_str("HttpApi"),
             Input::Generic => f.write_str("Generic"),
+            Input::Panel { .. } => f.write_str("Panel"),
             Input::Cron { cronexp } => f.debug_struct("Cron").field("cronexp", cronexp).finish(),
             Input::Event { name } => f.debug_struct("Event").field("name", name).finish(),
             Input::Notification { data } => f

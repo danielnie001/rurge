@@ -5,6 +5,7 @@ mod auth;
 mod error;
 mod har;
 mod linger;
+mod panels;
 mod routes;
 mod tls;
 
@@ -157,6 +158,8 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
         .route("/v1/scripting/cron/evaluate", post(routes::scripting::cron))
         .route("/v1/rurge/scripting/run", post(routes::scripting::run))
         .route("/v1/events", get(routes::misc::events))
+        .route("/v1/panels", get(routes::panels::list))
+        .route("/v1/panels/refresh", post(routes::panels::refresh))
         .route("/v1/stop", post(routes::misc::stop))
         .fallback(routes::misc::not_found)
         .method_not_allowed_fallback(routes::misc::method_not_allowed)
@@ -164,6 +167,9 @@ pub(crate) fn router(key: String, ctx: ApiContext) -> Router {
             app.clone(),
             auth::require_key,
         ))
+        .route("/panels", get(panels::page))
+        .route("/panels/app.js", get(panels::app))
+        .route("/panels/style.css", get(panels::style))
         .with_state(app)
 }
 

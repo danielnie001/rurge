@@ -36,6 +36,7 @@ pub struct RuntimeOptions {
 
 pub struct Runtime {
     pub config: Arc<Config>,
+    pub(crate) panels: crate::scripting::panels::PanelCache,
     pub stack: Stack,
     pub rules: RuleEngine,
     pub outbound_mode: OutboundMode,
@@ -217,6 +218,7 @@ impl Runtime {
         let http_scripts =
             build_http_scripts(&config, &opts.shared, hooks, &mut origin_roots_cache).await;
         Ok(Runtime {
+            panels: crate::scripting::panels::PanelCache::new(config.panels.len()),
             config: Arc::new(config),
             stack,
             rules,
