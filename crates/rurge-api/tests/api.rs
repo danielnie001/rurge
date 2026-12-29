@@ -3859,6 +3859,7 @@ fn capture_entry(id: u64, session: &str) -> rurge_engine::capture::Entry {
             status: StatusCode::OK,
             version: Version::HTTP_11,
             headers: response_headers,
+            trailers: None,
         }),
         response_body: Body {
             data: Bytes::from_static(b"hi"),
@@ -4021,7 +4022,9 @@ async fn entry_ids_are_numbers_of_entries_that_are_there() {
         get(&api, "/v1/rurge/capture/entries/99").await,
         (404, json!({ "error": "unknown capture entry 99" }))
     );
-    assert_eq!(get(&api, "/v1/rurge/capture/entries/7").await.0, 200);
+    let (status, detail) = get(&api, "/v1/rurge/capture/entries/7").await;
+    assert_eq!(status, 200);
+    assert!(detail["response"].get("trailers").is_none());
 }
 
 /// One entry as `phase 4 M4 design 7.5` gives it: every key, the four
@@ -4045,6 +4048,11 @@ async fn an_entry_is_shown_whole_with_four_headers_masked() {
 
     let api = api().await;
     let mut entry = capture_entry(42, "default");
+    let mut trailers = HeaderMap::new();
+    trailers.append("x-end", HeaderValue::from_static("one"));
+    trailers.append("x-end", HeaderValue::from_static("two"));
+    trailers.append(header::SET_COOKIE, HeaderValue::from_static("S3CR3T"));
+    entry.response.as_mut().unwrap().trailers = Some(Box::new(trailers));
     entry.request.headers.insert(
         header::AUTHORIZATION,
         HeaderValue::from_static("Basic dXNlcjpwYXNz"),
@@ -4107,6 +4115,10 @@ async fn an_entry_is_shown_whole_with_four_headers_masked() {
     let (status, body) = get(&api, "/v1/rurge/capture/entries/42").await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["id"], 42, "{body}");
+    let trailers = &body["response"]["trailers"];
+    assert_eq!(values_of(trailers, "x-end"), ["one", "two"]);
+    assert_eq!(values_of(trailers, "set-cookie"), ["***"]);
+    assert!(!body.to_string().contains("S3CR3T"));
     assert_eq!(body["session"], "default", "{body}");
     assert_eq!(body["startedMs"], 1761984000000u64, "{body}");
     assert_eq!(body["request"]["method"], "GET", "{body}");

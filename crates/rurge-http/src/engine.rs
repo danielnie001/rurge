@@ -24,7 +24,7 @@ use super::scripts::{
     self, HttpScripting, Reply, RequestAnswer, RequestInput, ResponseAnswer, ResponseInput,
 };
 use super::version::{Form, fit};
-use crate::capture::{Capture, CaptureSlot, Head, RequestTap};
+use crate::capture::{Capture, CaptureSlot, CaptureTap, Head};
 use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
@@ -1055,7 +1055,7 @@ impl<U: Upstreams> Requests<U> {
                     return Err(Close);
                 }
                 RequestAnswer::Respond(reply) => {
-                    return self.reply(&guard, pages, req.method(), reply, &label);
+                    return self.reply(&guard, pages, req.method(), reply, &label, slot);
                 }
                 RequestAnswer::Change {
                     url: new_url,
@@ -1540,7 +1540,7 @@ impl<U: Upstreams> Requests<U> {
                 idle,
                 progress.clone(),
                 request_meter.clone(),
-                slot.request_tap(),
+                slot.tap(),
                 handle.clone(),
             )
             .boxed(),
@@ -1840,7 +1840,7 @@ impl<U: Upstreams> Requests<U> {
                 match ahead {
                     Ahead::Whole { data, trailers } => {
                         let mut data = data;
-                        let mut trailers = trailers;
+                        let mut trailers = trailers.as_ref().and_then(headers::received_trailers);
                         let mut rewritten = false;
                         // whether the answer's rewrite changed the body: a body
                         // it changed carries no `Content-Encoding`, and one it
@@ -1910,7 +1910,9 @@ impl<U: Upstreams> Requests<U> {
                                         rules.counters().body();
                                     }
                                     data = bytes;
-                                    trailers = None;
+                                    if !reads_a_script {
+                                        trailers = None;
+                                    }
                                     rewritten = true;
                                 }
                             }
@@ -2080,6 +2082,11 @@ impl<U: Upstreams> Requests<U> {
                     .expect("a chosen script has the request's headers in hand"),
                 status: parts.status,
                 headers: handed.clone(),
+                trailers: if script_reads_body {
+                    body.trailers.clone()
+                } else {
+                    None
+                },
                 body: script_body.clone(),
             };
             let answered = tokio::select! {
@@ -2106,6 +2113,7 @@ impl<U: Upstreams> Requests<U> {
                 ResponseAnswer::Change {
                     status,
                     headers: new_headers,
+                    trailers: new_trailers,
                     body: new_body,
                 } => {
                     // a body from a script without `requires-body` is never one
@@ -2299,10 +2307,23 @@ impl<U: Upstreams> Requests<U> {
                         if script_decoded {
                             parts.headers.remove(header::CONTENT_ENCODING);
                         }
-                        body = ReadAhead::whole(bytes, None);
+                        body = ReadAhead::whole(bytes, body.trailers.take());
                         named.push("body");
                     } else if dropped {
                         body = ReadAhead::whole(Bytes::new(), None);
+                    }
+                    if let Some(given) = new_trailers {
+                        if !http.requires_body {
+                            handle.add_note(format!(
+                                "{label}: trailers ignored without requires-body"
+                            ));
+                        } else if script_reads_body && !bodyless_after {
+                            body.trailers = scripts::trailers(&given);
+                            named.push("trailers");
+                        }
+                    }
+                    if bodyless_after {
+                        body.trailers = None;
                     }
                     if !named.is_empty() {
                         handle.add_note(format!("{label} changed the {}", named.join(", ")));
@@ -2310,7 +2331,22 @@ impl<U: Upstreams> Requests<U> {
                 }
             }
         }
+        // A fixed-length HTTP/1 writer can stop polling after the last byte.
+        // Capture buffered fields before that point, including on empty bodies.
+        if let Some(fields) = &body.trailers {
+            if let Some(tap) = slot.tap() {
+                tap.response_trailers(fields);
+            }
+            if !self.shared.conn.h2 && parts.headers.contains_key(header::CONTENT_LENGTH) {
+                body.trailers = None;
+            }
+        }
         handle.set_status(parts.status.as_u16());
+        let fixed_h1 = !self.shared.conn.h2
+            && matches!(sender, Sender::H2(_))
+            && body_whole.is_none()
+            && parts.headers.contains_key(header::CONTENT_LENGTH)
+            && response_buffer(&method, parts.status);
         let outing = Outing {
             // a shared HTTP/2 connection is found under its key, not put back
             // there; an HTTP/1.1 connection keeps the key unless a send on
@@ -2325,8 +2361,22 @@ impl<U: Upstreams> Requests<U> {
             peer,
             forward,
         };
-        let tail = Tail::new(body, guard, self.shared.clone(), outing, request_meter);
-        Ok(Response::from_parts(parts, tail.boxed()))
+        let tail = Tail::new(
+            body,
+            guard,
+            self.shared.clone(),
+            outing,
+            request_meter,
+            slot.tap(),
+        );
+        let writer = if fixed_h1 {
+            let mut writer = FixedLengthH1(Some(tail));
+            writer.finish_trailers();
+            writer.boxed()
+        } else {
+            tail.boxed()
+        };
+        Ok(Response::from_parts(parts, writer))
     }
 
     /// Answers a request a `[Map Local]` rule matched, without dialling
@@ -2626,6 +2676,7 @@ impl<U: Upstreams> Requests<U> {
         method: &Method,
         reply: Reply,
         label: &str,
+        slot: &CaptureSlot,
     ) -> Result<Response<ResponseBody>, Close> {
         let status = reply.status.unwrap_or(200);
         if !(200..=999).contains(&status) {
@@ -2666,7 +2717,16 @@ impl<U: Upstreams> Requests<U> {
         let writer = if *method == Method::HEAD || bodyless {
             responses::empty()
         } else {
-            responses::full(body)
+            handle.add_response_body(body.len() as u64);
+            let trailers = reply.trailers.as_ref().and_then(scripts::trailers);
+            if let (Some(fields), Some(tap)) = (&trailers, slot.tap()) {
+                tap.response_trailers(fields);
+            }
+            if self.shared.conn.h2 && trailers.is_some() {
+                ReadAhead::<ResponseBody>::whole(body, trailers).boxed()
+            } else {
+                responses::full(body)
+            }
         };
         let mut response = Response::builder()
             .status(status)
@@ -2675,7 +2735,6 @@ impl<U: Upstreams> Requests<U> {
         *response.headers_mut() = headers;
         handle.add_note(format!("answered by {label}"));
         handle.set_status(status);
-        Self::own_body(handle, &response, self.shared.conn.h2);
         handle.finish(SessionOutcome::Completed);
         Ok(response)
     }
@@ -3843,7 +3902,7 @@ struct Idle<B> {
     body: Meter,
     /// Takes the request's body as it goes by, when the request is captured
     /// (`phase 4 M4 design 6.1`).
-    tap: Option<RequestTap>,
+    tap: Option<CaptureTap>,
     /// The session that records this request: the bytes of its body go on the
     /// handle as they are handed over, so that the record made when the
     /// session ends counts them (`phase 4 M4 design 10.1`).
@@ -3856,7 +3915,7 @@ impl<B> Idle<B> {
         idle: Duration,
         progress: Arc<Progress>,
         body: Meter,
-        tap: Option<RequestTap>,
+        tap: Option<CaptureTap>,
         handle: Arc<SessionHandle>,
     ) -> Idle<B> {
         Idle {
@@ -4025,6 +4084,7 @@ fn watch_the_client<T: Send + 'static>(
 /// connection back into the pool, and ends both when the body stalls or the
 /// request is cancelled.
 struct Tail<U: Upstreams> {
+    tap: Option<CaptureTap>,
     /// The upstream, `None` once it was let go — by `complete`, `fail`, `stop`
     /// or the watchdog (`phase 4 M2 design 10.5`, `the phase 4 / M2b plan's
     /// P14`). The lock is held for one poll at a time and never across
@@ -4063,6 +4123,7 @@ impl<U: Upstreams> Tail<U> {
         shared: Arc<Shared<U>>,
         outing: Outing<UpstreamKey<U>>,
         body: Meter,
+        tap: Option<CaptureTap>,
     ) -> Tail<U> {
         let idle = shared.conn.idle;
         let cancelled = Box::pin(guard.handle().token().clone().cancelled_owned());
@@ -4073,6 +4134,7 @@ impl<U: Upstreams> Tail<U> {
             outing: Box::new(outing),
         })));
         let mut tail = Tail {
+            tap,
             up,
             idle,
             deadline: Box::pin(tokio::time::sleep(idle)),
@@ -4467,6 +4529,54 @@ enum PolledUpstream {
     Gone,
 }
 
+/// HTTP/1 stops polling at Content-Length. An HTTP/2 origin can still owe
+/// a trailing HEADERS frame at that point, even for a zero-length answer.
+/// Keep the existing timeout, cancellation and capture machinery alive
+/// until the stream ends, without delaying or buffering any DATA.
+struct FixedLengthH1<U: Upstreams>(Option<Tail<U>>);
+
+impl<U: Upstreams> FixedLengthH1<U> {
+    fn finish_trailers(&mut self) {
+        if let Some(tail) = &self.0
+            && !tail.done
+            && tail.size_hint().exact() == Some(0)
+        {
+            let mut tail = self.0.take().expect("checked above");
+            tokio::spawn(async move { while let Some(Ok(_)) = tail.frame().await {} });
+        }
+    }
+}
+
+impl<U: Upstreams> Body for FixedLengthH1<U> {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let Some(tail) = &mut this.0 else {
+            return Poll::Ready(None);
+        };
+        let frame = Pin::new(tail).poll_frame(cx);
+        if frame.is_ready() {
+            this.finish_trailers();
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), Body::size_hint)
+    }
+}
+
 impl<U: Upstreams> Body for Tail<U> {
     type Data = Bytes;
     type Error = BoxError;
@@ -4514,6 +4624,25 @@ impl<U: Upstreams> Body for Tail<U> {
                     .as_mut()
                     .reset(tokio::time::Instant::now() + this.idle);
                 this.progress.moved();
+                if let Some(fields) = frame.trailers_ref() {
+                    // Buffered fields have already been filtered and recorded.
+                    // Streaming replies first reveal them here.
+                    let trailers = if counted {
+                        let filtered = headers::received_trailers(fields);
+                        if let (Some(fields), Some(tap)) = (&filtered, &this.tap) {
+                            tap.response_trailers(fields);
+                        }
+                        filtered
+                    } else {
+                        frame.into_trailers().ok()
+                    };
+                    this.complete();
+                    return Poll::Ready(if this.shared.conn.h2 {
+                        trailers.map(|fields| Ok(Frame::trailers(fields)))
+                    } else {
+                        None
+                    });
+                }
                 // a data frame is this request's answer; trailers are not
                 // bytes of it (`the phase 4 / M2b plan's P11`)
                 if let Some(data) = frame.data_ref()
@@ -5346,6 +5475,7 @@ mod tests {
                 response_calls: Mutex::new(Vec::new()),
                 response_answer: Mutex::new(Box::new(|_| Answered {
                     answer: ResponseAnswer::Change {
+                        trailers: None,
                         status: None,
                         headers: None,
                         body: None,
@@ -12478,7 +12608,7 @@ mod tests {
     /// A chunked answer is captured whole, and its trailers are not part of
     /// what is kept of its head (`phase 4 M4 design 6.3`).
     #[tokio::test]
-    async fn a_chunked_answer_is_captured_whole_without_its_trailers() {
+    async fn a_chunked_answer_is_captured_with_separate_trailers() {
         let addr = chunked_origin(b"chunked body".to_vec()).await;
         let mut rig = connected(Entry::Sniffed, addr).await;
         let store = capturing(&rig.fake, crate::capture::Limits::default());
@@ -12498,6 +12628,7 @@ mod tests {
         assert_eq!(entry.response_body.size, 12);
         let response = entry.response.as_ref().expect("an answer");
         assert_eq!(captured_header(&response.headers, "x-t"), None);
+        assert_eq!(response.trailers.as_ref().unwrap()["x-t"], "1");
         assert_eq!(
             captured_header(&response.headers, "x-o").as_deref(),
             Some("1"),
@@ -13756,6 +13887,7 @@ mod tests {
     #[tokio::test]
     async fn request_scripts_answer_directly() {
         let reply = || Reply {
+            trailers: Some(vec![("x-end".to_string(), b"kept".to_vec())]),
             status: Some(201),
             headers: Some(vec![
                 ("x-a".to_string(), b"1".to_vec()),
@@ -13773,6 +13905,7 @@ mod tests {
             dropped: 0,
         });
         let mut rig = connected(Entry::Sniffed, guarded.addr).await;
+        let store = capturing(&rig.fake, crate::capture::Limits::default());
         rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
         rig.client
             .send("GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
@@ -13781,12 +13914,16 @@ mod tests {
         let (head, body) = rig.client.response().await;
         assert!(head.starts_with("HTTP/1.1 201"), "{head}");
         assert_eq!(header_value(&head, "x-a").as_deref(), Some("1"));
+        assert_eq!(header_value(&head, "x-end"), None);
         assert_eq!(header_value(&head, "content-length").as_deref(), Some("2"));
         assert!(
             !head.to_ascii_lowercase().contains("connection: close"),
             "a script's hop-by-hop header does not go: {head}"
         );
         assert_eq!(body, b"ok");
+        let entry = one_entry(&store).await;
+        let captured = entry.response.as_ref().unwrap().trailers.as_ref().unwrap();
+        assert_eq!(captured["x-end"], "kept");
         assert_eq!(
             guarded.accepted.load(Ordering::Relaxed),
             0,
@@ -13825,6 +13962,7 @@ mod tests {
         let fake = FakeHttp::new();
         fake.answer(|_| Answered {
             answer: RequestAnswer::Respond(Reply {
+                trailers: None,
                 status: None,
                 headers: None,
                 body: None,
@@ -13852,6 +13990,7 @@ mod tests {
         let cases: Vec<(Reply, &str)> = vec![
             (
                 Reply {
+                    trailers: None,
                     status: Some(199),
                     headers: None,
                     body: None,
@@ -13860,6 +13999,7 @@ mod tests {
             ),
             (
                 Reply {
+                    trailers: None,
                     status: Some(1000),
                     headers: None,
                     body: None,
@@ -13868,6 +14008,7 @@ mod tests {
             ),
             (
                 Reply {
+                    trailers: None,
                     status: None,
                     headers: Some(vec![("content-length".to_string(), b"3".to_vec())]),
                     body: Some(Bytes::from_static(b"ok")),
@@ -13876,6 +14017,7 @@ mod tests {
             ),
             (
                 Reply {
+                    trailers: None,
                     status: None,
                     headers: Some(vec![("transfer-encoding".to_string(), b"chunked".to_vec())]),
                     body: None,
@@ -13884,6 +14026,7 @@ mod tests {
             ),
             (
                 Reply {
+                    trailers: None,
                     status: Some(204),
                     headers: None,
                     body: Some(Bytes::from_static(b"ok")),
@@ -14812,6 +14955,7 @@ mod tests {
         let resp_lines: Vec<String> = (1..=16).map(|n| format!("r{n}")).collect();
         fake.response_answer(move |_| Answered {
             answer: ResponseAnswer::Change {
+                trailers: None,
                 status: None,
                 headers: None,
                 body: None,
@@ -14920,6 +15064,7 @@ mod tests {
                 RequestAnswer::Abort
             } else if input.url.ends_with("/answer") {
                 RequestAnswer::Respond(Reply {
+                    trailers: None,
                     status: Some(201),
                     headers: None,
                     body: Some(Bytes::from_static(b"ok")),
@@ -15220,6 +15365,7 @@ mod tests {
         let fake = FakeHttp::new();
         fake.answer(|_| Answered {
             answer: RequestAnswer::Respond(Reply {
+                trailers: None,
                 status: None,
                 headers: None,
                 body: Some(Bytes::from_static(b"ok")),
@@ -15676,6 +15822,7 @@ mod tests {
         let fake = FakeHttp::new();
         fake.response_answer(|_| Answered {
             answer: ResponseAnswer::Change {
+                trailers: None,
                 status: None,
                 headers: None,
                 body: Some(Bytes::from_static(b"other")),
@@ -15749,6 +15896,7 @@ mod tests {
         let fake = FakeHttp::new();
         fake.response_answer(|_| Answered {
             answer: ResponseAnswer::Change {
+                trailers: None,
                 status: None,
                 headers: None,
                 body: Some(Bytes::from_static(b"zzz")),
@@ -15784,6 +15932,7 @@ mod tests {
         let fake = FakeHttp::new();
         fake.response_answer(|_| Answered {
             answer: ResponseAnswer::Change {
+                trailers: None,
                 status: None,
                 headers: None,
                 body: Some(Bytes::from_static(b"zzz")),
@@ -15817,6 +15966,7 @@ mod tests {
         let fake = FakeHttp::new();
         fake.response_answer(|_| Answered {
             answer: ResponseAnswer::Change {
+                trailers: None,
                 status: None,
                 headers: None,
                 body: Some(Bytes::from_static(b"zzz")),
@@ -15926,6 +16076,7 @@ mod tests {
 
         // a body without `requires-body` aborts the connection
         let fake = answering(ResponseAnswer::Change {
+            trailers: None,
             status: None,
             headers: None,
             body: Some(Bytes::from_static(b"zzz")),
@@ -15961,6 +16112,7 @@ mod tests {
         let addr = origin_answering(ABC_ANSWER.to_vec()).await;
         // a status of the answer's
         let fake = answering(ResponseAnswer::Change {
+            trailers: None,
             status: Some(404),
             headers: None,
             body: None,
@@ -15988,6 +16140,7 @@ mod tests {
         for status in [99u16, 600, 101, 150] {
             let addr = origin_answering(ABC_ANSWER.to_vec()).await;
             let fake = answering(ResponseAnswer::Change {
+                trailers: None,
                 status: Some(status),
                 headers: None,
                 body: None,
@@ -16024,6 +16177,7 @@ mod tests {
 
         // `204` drops the body and its frame, and the connection goes on
         let fake = answering(ResponseAnswer::Change {
+            trailers: None,
             status: Some(204),
             headers: None,
             body: None,
@@ -16058,6 +16212,7 @@ mod tests {
         // a `204` the script makes a `200`: the answer ends where it starts
         let addr = origin_answering(b"HTTP/1.1 204 No Content\r\nX-R: 1\r\n\r\n".to_vec()).await;
         let fake = answering(ResponseAnswer::Change {
+            trailers: None,
             status: Some(200),
             headers: None,
             body: None,
@@ -16085,6 +16240,7 @@ mod tests {
     async fn response_scripts_replace_the_headers() {
         let addr = origin_answering(ABC_ANSWER.to_vec()).await;
         let fake = answering(ResponseAnswer::Change {
+            trailers: None,
             status: None,
             headers: Some(vec![
                 ("x-a".to_string(), b"1".to_vec()),
@@ -16134,6 +16290,7 @@ mod tests {
                 ("x-a".to_string(), given.as_bytes().to_vec())
             };
             let fake = answering(ResponseAnswer::Change {
+                trailers: None,
                 status: None,
                 headers: Some(vec![field]),
                 body: None,
@@ -16171,6 +16328,7 @@ mod tests {
         // a body the script made longer
         let addr = origin_answering(ABC_ANSWER.to_vec()).await;
         let fake = answering(ResponseAnswer::Change {
+            trailers: None,
             status: None,
             headers: None,
             body: Some(Bytes::from_static(b"zzzz")),
@@ -16210,6 +16368,7 @@ mod tests {
         let fake = FakeHttp::new();
         fake.response_answer(|input| Answered {
             answer: ResponseAnswer::Change {
+                trailers: None,
                 status: None,
                 headers: Some(given_headers(input)),
                 body: Some(Bytes::from_static(b"plain")),
@@ -16251,6 +16410,7 @@ mod tests {
         // place
         let addr = origin_answering(ABC_ANSWER.to_vec()).await;
         let fake = answering(ResponseAnswer::Change {
+            trailers: None,
             status: None,
             headers: Some(vec![("transfer-encoding".to_string(), b"chunked".to_vec())]),
             body: Some(Bytes::from_static(b"zzzz")),
@@ -16283,6 +16443,7 @@ mod tests {
 
         // a body over the hard limit
         let fake = answering(ResponseAnswer::Change {
+            trailers: None,
             status: None,
             headers: None,
             body: Some(Bytes::from(vec![b'x'; 33_554_433])),
@@ -16322,6 +16483,7 @@ mod tests {
             headers.push(("x-a".to_string(), b"1".to_vec()));
             Answered {
                 answer: ResponseAnswer::Change {
+                    trailers: None,
                     status: None,
                     headers: Some(headers),
                     body: None,
@@ -16363,6 +16525,7 @@ mod tests {
                 }
                 Answered {
                     answer: ResponseAnswer::Change {
+                        trailers: None,
                         status: None,
                         headers: Some(headers),
                         body: None,
@@ -16454,6 +16617,209 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn streaming_h2_trailers_are_captured_after_a_fixed_length_http1_answer() {
+        let fixture = TlsFixture::new(&["target.test"]);
+        let origin = h2_origin(&fixture, OriginScript::Trailers).await;
+        let mut rig = rig_tls(origin_tls_h2(fixture.roots(), "target.test"), origin.addr).await;
+        let store = capturing(&rig.fake, crate::capture::Limits::default());
+        rig.client
+            .send("GET /one HTTP/1.1\r\nHost: target.test\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert_eq!(header_value(&head, "content-length").as_deref(), Some("4"));
+        assert_eq!(body, b"/one");
+        let entry = one_entry(&store).await;
+        let fields = entry.response.as_ref().unwrap().trailers.as_ref().unwrap();
+        assert_eq!(fields["x-t"], "1");
+        assert_eq!(entry.response_body.size, 4);
+        assert_eq!(
+            rig.fake.finished(0).await.outcome(),
+            Some(SessionOutcome::Completed)
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_chunked_response_trailers_are_edited_and_captured_on_http1() {
+        let addr = origin_answering(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x-t\r\n\r\n0\r\nx-t: 1\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let fake = answering(ResponseAnswer::Change {
+            status: None,
+            headers: None,
+            trailers: Some(vec![
+                ("x-done".to_string(), b"yes".to_vec()),
+                ("content-type".to_string(), b"forbidden".to_vec()),
+            ]),
+            body: None,
+        });
+        let mut rig = connected(Entry::Sniffed, addr).await;
+        let store = capturing(&rig.fake, crate::capture::Limits::default());
+        rig.fake.scripts(scripting(
+            "[Script]\ns = type=http-response, pattern=., script-path=http://127.0.0.1/s.js, requires-body=true",
+            &fake,
+        ));
+        rig.client
+            .send("GET /x HTTP/1.1\r\nHost: a.test\r\nTE: trailers\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = rig.client.response().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(header_value(&head, "content-length").as_deref(), Some("0"));
+        assert_eq!(header_value(&head, "x-done"), None);
+        assert!(body.is_empty());
+        let inputs = fake.response_calls();
+        assert!(inputs[0].1.body.is_none());
+        assert_eq!(inputs[0].1.trailers.as_ref().unwrap()["x-t"], "1");
+        let entry = one_entry(&store).await;
+        assert_eq!(entry.response_body.size, 0);
+        let fields = entry.response.as_ref().unwrap().trailers.as_ref().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields["x-done"], "yes");
+    }
+
+    #[tokio::test]
+    async fn h2_response_scripts_preserve_replace_and_clear_trailers() {
+        let fixture = TlsFixture::new(&["target.test"]);
+        let origin = h2_origin(&fixture, OriginScript::Trailers).await;
+        let rig = rig_tls_h2(origin_tls_h2(fixture.roots(), "target.test"), origin.addr).await;
+        let fake = FakeHttp::new();
+        fake.response_answer(|input| {
+            let pass = input.url.ends_with("/stream");
+            if pass {
+                assert!(input.body.is_none() && input.trailers.is_none());
+            } else {
+                assert_eq!(input.trailers.as_ref().unwrap()["x-t"], "1");
+            }
+            let trailers = if input.url.ends_with("/keep") {
+                None
+            } else if input.url.ends_with("/clear") {
+                Some(Vec::new())
+            } else {
+                Some(vec![
+                    ("grpc-status".to_string(), b"0".to_vec()),
+                    ("x-end".to_string(), b"a".to_vec()),
+                    ("X-End".to_string(), b"b".to_vec()),
+                    ("Set-Cookie".to_string(), b"S3CR3T".to_vec()),
+                ])
+            };
+            Answered {
+                answer: ResponseAnswer::Change {
+                    status: input.url.ends_with("/drop").then_some(204),
+                    headers: None,
+                    trailers,
+                    body: (!pass).then(|| Bytes::from_static(b"patched")),
+                },
+                log: Vec::new(),
+                dropped: 0,
+            }
+        });
+        rig.fake.scripts(scripting(
+            "[Script]\nstream = type=http-response, pattern=/stream$, script-path=http://127.0.0.1/s.js\n\
+             edit = type=http-response, pattern=/(keep|replace|clear|drop)$, script-path=http://127.0.0.1/s.js, requires-body=true",
+            &fake,
+        ));
+        let (mut sender, conn) = h2_client(rig.client.stream).await;
+        for (i, path) in ["keep", "replace", "clear", "stream", "drop"]
+            .iter()
+            .enumerate()
+        {
+            let url = format!("https://target.test/{path}");
+            let resp = sender
+                .send_request(h2_request(http::Method::GET, &url))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), if *path == "drop" { 204 } else { 200 });
+            assert!(!resp.headers().contains_key("x-end"));
+            let (data, trailers) = body_and_trailers(resp).await;
+            let handle = rig.fake.finished(i).await;
+            assert!(!handle.notes().join(" ").contains("S3CR3T"));
+            match *path {
+                "stream" => {
+                    assert_eq!(data, b"/stream");
+                    assert_eq!(trailers.unwrap()["x-t"], "1");
+                    assert!(
+                        handle
+                            .notes()
+                            .iter()
+                            .any(|s| s.contains("trailers ignored without requires-body"))
+                    );
+                }
+                "drop" => assert!(data.is_empty() && trailers.is_none()),
+                "clear" => {
+                    assert_eq!(data, b"patched");
+                    assert!(trailers.is_none());
+                }
+                "keep" => {
+                    assert_eq!(data, b"patched");
+                    assert_eq!(trailers.unwrap()["x-t"], "1");
+                }
+                _ => {
+                    assert_eq!(data, b"patched");
+                    let fields = trailers.unwrap();
+                    assert_eq!(fields.len(), 3);
+                    assert_eq!(fields["grpc-status"], "0");
+                    let values: Vec<_> = fields
+                        .get_all("x-end")
+                        .iter()
+                        .map(|v| v.as_bytes())
+                        .collect();
+                    assert_eq!(values, [b"a", b"b"]);
+                }
+            }
+        }
+        drop(sender);
+        conn.abort();
+        served_within(rig.served, Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn h2_direct_replies_send_trailers_even_without_data() {
+        let guarded = guarded_origin().await;
+        let rig = rig_h2(guarded.addr, Duration::from_secs(5), Duration::from_secs(5)).await;
+        let fake = FakeHttp::new();
+        fake.answer(|input| Answered {
+            answer: RequestAnswer::Respond(Reply {
+                status: input.url.ends_with("/empty").then_some(204),
+                headers: None,
+                trailers: Some(vec![("grpc-status".to_string(), b"0".to_vec())]),
+                body: input
+                    .url
+                    .ends_with("/body")
+                    .then(|| Bytes::from_static(b"ok")),
+            }),
+            log: Vec::new(),
+            dropped: 0,
+        });
+        rig.fake.scripts(scripting(REQUEST_SCRIPT, &fake));
+        let (mut sender, conn) = h2_client(rig.client).await;
+        for (method, path, expect_fields) in [
+            (http::Method::GET, "body", true),
+            (http::Method::GET, "trailers", true),
+            (http::Method::GET, "empty", false),
+            (http::Method::HEAD, "body", false),
+        ] {
+            let expect_data = path == "body" && method == http::Method::GET;
+            let url = format!("http://a.test/{path}");
+            let resp = sender.send_request(h2_request(method, &url)).await.unwrap();
+            assert_eq!(resp.status(), if path == "empty" { 204 } else { 200 });
+            let (data, trailers) = body_and_trailers(resp).await;
+            assert_eq!(data, if expect_data { &b"ok"[..] } else { &[] });
+            if expect_fields {
+                assert_eq!(trailers.unwrap()["grpc-status"], "0");
+            } else {
+                assert!(trailers.is_none());
+            }
+        }
+        assert_eq!(guarded.accepted.load(Ordering::Relaxed), 0);
+        drop(sender);
+        conn.abort();
+        served_within(rig.served, Duration::from_secs(5)).await;
+    }
+
     /// A response script over HTTP/2 (`phase 5 M3 design 8`, 13): an abort
     /// resets its stream alone, a body it gives goes out, and an answer that
     /// cannot have a body runs its script with none.
@@ -16467,12 +16833,14 @@ mod tests {
                 ResponseAnswer::Abort
             } else if input.url.ends_with("/body") {
                 ResponseAnswer::Change {
+                    trailers: None,
                     status: None,
                     headers: None,
                     body: Some(Bytes::from_static(b"zzzz")),
                 }
             } else {
                 ResponseAnswer::Change {
+                    trailers: None,
                     status: None,
                     headers: None,
                     body: None,
@@ -16526,6 +16894,7 @@ mod tests {
         let fake = FakeHttp::new();
         fake.response_answer(|_| Answered {
             answer: ResponseAnswer::Change {
+                trailers: None,
                 status: None,
                 headers: None,
                 body: Some(Bytes::from_static(b"zzz")),

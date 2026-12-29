@@ -18,6 +18,80 @@ const HOP_BY_HOP: [HeaderName; 9] = [
     header::PROXY_AUTHORIZATION,
 ];
 
+/// Apply the same policy to received fields and script output. A trailer
+/// cannot affect framing, routing, authentication, response controls or
+/// interpretation of the body (RFC 9110 §6.5.1). Count lines, including
+/// duplicates, before building a potentially oversized HeaderMap.
+pub(crate) fn trailers<'a, I: Iterator<Item = (&'a str, &'a [u8])>>(
+    fields: impl Fn() -> I,
+) -> Option<HeaderMap> {
+    let listed: std::collections::HashSet<_> = fields()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .filter_map(|(_, value)| std::str::from_utf8(value).ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::try_from(name.trim()).ok())
+        .collect();
+    let mut out = HeaderMap::new();
+    for (name, value) in fields() {
+        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        if HOP_BY_HOP.contains(&name)
+            || listed.contains(&name)
+            || matches!(
+                name.as_str(),
+                "host"
+                    | "content-length"
+                    | "content-type"
+                    | "content-encoding"
+                    | "content-range"
+                    | "content-location"
+                    | "content-language"
+                    | "content-disposition"
+                    | "authorization"
+                    | "www-authenticate"
+                    | "authentication-info"
+                    | "proxy-authentication-info"
+                    | "cookie"
+                    | "set-cookie"
+                    | "expect"
+                    | "max-forwards"
+                    | "range"
+                    | "if-match"
+                    | "if-none-match"
+                    | "if-modified-since"
+                    | "if-unmodified-since"
+                    | "if-range"
+                    | "age"
+                    | "cache-control"
+                    | "date"
+                    | "expires"
+                    | "location"
+                    | "retry-after"
+                    | "vary"
+                    | "warning"
+            )
+        {
+            continue;
+        }
+        if let Ok(value) = HeaderValue::from_bytes(value) {
+            out.append(name, value);
+            if out.len() == 32 {
+                break;
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub(crate) fn received_trailers(fields: &HeaderMap) -> Option<HeaderMap> {
+    trailers(|| {
+        fields
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_bytes()))
+    })
+}
+
 /// The two headers of the list a caller may have a reason to keep.
 #[derive(Clone, Copy, Debug)]
 pub struct Keep {
@@ -82,6 +156,34 @@ pub fn host_port(authority: &http::uri::Authority) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailers_filter_before_counting_the_first_32_lines() {
+        let mut fields = vec![
+            ("cOnNection", "x-hop"),
+            ("X-Hop", "gone"),
+            ("transfer-encoding", "chunked"),
+            ("Content-Length", "9"),
+            ("content-type", "text/plain"),
+            ("host", "unknown"),
+            ("authorization", "secret"),
+            ("set-cookie", "secret"),
+            ("cache-control", "no-store"),
+            ("if-match", "v1"),
+            ("bad field", "invalid"),
+            ("x-invalid", "invalid\r\nvalue"),
+        ];
+        assert!(trailers(|| fields.iter().map(|(k, v)| (*k, v.as_bytes()))).is_none());
+        fields.push(("Grpc-Status", "0"));
+        fields.extend([("x-end", "a"); 31]);
+        fields.push(("x-end", "overflow"));
+        fields.push(("x-after", "overflow"));
+        let fields = trailers(|| fields.iter().map(|(k, v)| (*k, v.as_bytes()))).unwrap();
+        assert_eq!(fields.len(), 32);
+        assert_eq!(fields["grpc-status"], "0");
+        assert_eq!(fields.get_all("x-end").iter().count(), 31);
+        assert!(fields.get_all("x-end").iter().all(|value| value == "a"));
+    }
 
     #[test]
     fn hop_by_hop_headers_and_the_ones_connection_names_go() {

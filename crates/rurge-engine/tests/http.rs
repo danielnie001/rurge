@@ -4243,3 +4243,52 @@ async fn m3b_rule_and_dns_scripts_with_cache_requires_resolve_and_reentrancy_gua
     h.engine.stop_scripts().await;
     assert_eq!(occupy_handle.await, rurge_engine::ScriptOutcome::Cancelled);
 }
+
+#[tokio::test]
+async fn response_scripts_read_chunked_trailers_on_http1() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = m3b_harness(
+        Profile {
+            hosts: "target.test = 127.0.0.1",
+            rules: "DOMAIN,target.test,DIRECT",
+            sections: "[Script]\ns = type=http-response, pattern=/trailers$, script-path=s.js, requires-body=true\n",
+            ..Profile::default()
+        },
+        &[("s.js", r#"
+            const t = $response.trailers;
+            if (!t || t["Grpc-Status"] !== "7" || "content-type" in t || $response.body !== "ok") {
+                $done({status: 599});
+            } else {
+                $done({body: "patched", trailers: {"grpc-status": "0"}});
+            }
+        "#)],
+        &[],
+        EngineShared::default(),
+        1,
+    ).await;
+    let origin = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: grpc-status\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\ngrpc-status: 7\r\nContent-Type: text/plain\r\n\r\n").await.unwrap();
+    });
+    let request = format!(
+        "GET http://target.test:{port}/trailers HTTP/1.1\r\nHost: target.test:{port}\r\nConnection: close\r\n\r\n"
+    );
+    let answer = raw_http_exchange(h.http(), request.as_bytes()).await;
+    tokio::time::timeout(Duration::from_secs(5), origin)
+        .await
+        .unwrap()
+        .unwrap();
+    h.engine.stop_scripts().await;
+    let answer = String::from_utf8(answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.ends_with("\r\n\r\npatched"), "{answer}");
+    assert!(
+        !answer.to_ascii_lowercase().contains("grpc-status"),
+        "{answer}"
+    );
+}

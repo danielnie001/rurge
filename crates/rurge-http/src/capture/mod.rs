@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 mod slot;
 mod store;
 
-pub(crate) use slot::{CaptureSlot, RequestTap};
+pub(crate) use slot::{CaptureSlot, CaptureTap};
 pub(crate) use store::Pending;
 pub use store::{CaptureStore, SessionSummary, Status};
 
@@ -190,6 +190,8 @@ pub struct ResponseHead {
     pub status: StatusCode,
     pub version: Version,
     pub headers: HeaderMap,
+    /// Final filtered fields, also retained for HTTP/1 clients.
+    pub trailers: Option<Box<HeaderMap>>,
 }
 
 /// A captured body: what was kept of it, how much was seen, and why it stops

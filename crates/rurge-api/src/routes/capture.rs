@@ -270,12 +270,16 @@ fn response_json(head: &ResponseHead, body: &Body, decode: bool, body_limit: u64
     } else {
         None
     };
-    json!({
+    let mut response = json!({
         "status": head.status.as_u16(),
         "version": format!("{:?}", head.version),
         "headers": headers_json(&head.headers),
         "body": body_json(body, decoded),
-    })
+    });
+    if let Some(trailers) = &head.trailers {
+        response["trailers"] = headers_json(trailers);
+    }
+    response
 }
 
 /// The headers of one side in the order the map keeps them, each as a name and

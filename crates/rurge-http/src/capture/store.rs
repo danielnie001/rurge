@@ -238,6 +238,9 @@ impl Pending {
         entry.request.headers = owned(&entry.request.headers);
         if let Some(response) = &mut entry.response {
             response.headers = owned(&response.headers);
+            if let Some(fields) = &mut response.trailers {
+                **fields = owned(fields);
+            }
         }
         let mut inner = lock(&self.store.inner);
         inner.insert(entry, held, self.store.limits.total)
@@ -403,6 +406,9 @@ fn cost(entry: &Entry) -> u64 {
         + entry.response_body.data.len() as u64;
     if let Some(response) = &entry.response {
         cost += head_cost(&response.headers);
+        if let Some(fields) = &response.trailers {
+            cost += head_cost(fields);
+        }
     }
     if let Some(rule) = &entry.rule {
         cost += rule.len() as u64;
@@ -485,6 +491,7 @@ mod tests {
                 status: StatusCode::OK,
                 version: Version::HTTP_11,
                 headers: response,
+                trailers: None,
             }),
             response_body: body,
             timings: Timings {
@@ -537,11 +544,17 @@ mod tests {
     #[test]
     fn an_entry_costs_its_headers_texts_bodies_and_the_overhead() {
         let capture = capture(Limits::new(1_000_000, 1_000_000));
-        assert!(capture.store.put(made(1, "a", body(12))));
+        let mut entry = made(1, "a", body(12));
+        let mut trailers = http::HeaderMap::new();
+        trailers.append("x-t", http::HeaderValue::from_static("1"));
+        trailers.append("x-t", http::HeaderValue::from_static("2"));
+        entry.response.as_mut().unwrap().trailers = Some(Box::new(trailers));
+        assert!(capture.store.put(entry));
 
         let expected = 4 + 6 + 32 // host: a.test
             + 6 + 3 + 32          // accept: */*
             + 12 + 10 + 32        // content-type: text/plain
+            + (3 + 1 + 32) * 2    // two x-t trailer lines
             + 15                  // http://a.test/x
             + 3                   // GET
             + 20                  // DOMAIN,a.test,DIRECT

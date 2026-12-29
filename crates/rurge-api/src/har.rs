@@ -340,6 +340,7 @@ mod tests {
                 status: StatusCode::OK,
                 version: Version::HTTP_11,
                 headers,
+                trailers: None,
             }),
             response_body: CapturedBody {
                 data: Bytes::from_static(b"kept"),

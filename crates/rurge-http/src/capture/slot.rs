@@ -5,7 +5,7 @@
 //! It sits here, beside the store, because the engine has to hand it the
 //! request at three moments it already has open code for: when the rules are
 //! worked out (`arm`), when the request is about to leave with the headers it
-//! really carries (`leaving`, plus `RequestTap` for its body on the way up),
+//! really carries (`leaving`, plus `CaptureTap` for its body on the way up),
 //! and when the answer comes back (`answered`, plus `CaptureBody` around the
 //! body on the way down). The engine changes nothing else (`phase 4 / M4a
 //! plan P9`).
@@ -66,6 +66,7 @@ struct Armed {
     /// When the record ended and how, once it did.
     finished: Option<(std::time::Duration, rurge_inbound::SessionOutcome)>,
     answer: Answer,
+    trailers: Option<Box<http::HeaderMap>>,
 }
 
 /// What came back for the request.
@@ -117,6 +118,7 @@ impl CaptureSlot {
             upgrading: false,
             finished: None,
             answer: Answer::Waiting,
+            trailers: None,
         }));
         if self.arm.set(state.clone()).is_err() {
             return;
@@ -152,9 +154,9 @@ impl CaptureSlot {
         armed.reused = reused;
     }
 
-    /// The request's body as it goes up, when the request is captured.
-    pub(crate) fn request_tap(&self) -> Option<RequestTap> {
-        self.arm.get().map(|state| RequestTap(state.clone()))
+    /// Record request bytes and final response trailers only when armed.
+    pub(crate) fn tap(&self) -> Option<CaptureTap> {
+        self.arm.get().map(|state| CaptureTap(state.clone()))
     }
 
     /// The answer is an upgrade or a tunnel: it is stored as it is now, and
@@ -197,6 +199,7 @@ impl CaptureSlot {
                         resp.version()
                     },
                     headers: resp.headers().clone(),
+                    trailers: None,
                 };
                 if armed.upgrading {
                     // the HTTP part is over: the 101 or the 2xx is the answer,
@@ -226,9 +229,9 @@ impl CaptureSlot {
     }
 }
 
-/// Takes the request's body as it goes up.
+/// Takes request body chunks and response trailers for one capture.
 #[derive(Clone)]
-pub(crate) struct RequestTap(Arc<Mutex<Armed>>);
+pub(crate) struct CaptureTap(Arc<Mutex<Armed>>);
 
 /// The last thing to go when the request is served without an answer.
 impl Drop for CaptureSlot {
@@ -245,7 +248,13 @@ impl Drop for CaptureSlot {
     }
 }
 
-impl RequestTap {
+impl CaptureTap {
+    /// Buffered replies can provide these before the response head is
+    /// installed. Streaming ones arrive just before the last frame.
+    pub(crate) fn response_trailers(&self, fields: &http::HeaderMap) {
+        lock(&self.0).trailers = Some(Box::new(fields.clone()));
+    }
+
     /// Take the next chunk of the request's body.
     pub(crate) fn chunk(&self, data: &[u8]) {
         let mut armed = lock(&self.0);
@@ -374,7 +383,10 @@ impl Armed {
         };
         let pending = self.pending.take().expect("checked just above");
         let response = match std::mem::replace(&mut self.answer, Answer::Nothing) {
-            Answer::Given { head, .. } => Some(head),
+            Answer::Given { mut head, .. } => {
+                head.trailers = self.trailers.take();
+                Some(head)
+            }
             _ => None,
         };
         let request = self.request.take().expect("the head `arm` made");

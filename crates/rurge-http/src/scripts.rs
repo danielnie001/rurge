@@ -54,6 +54,8 @@ pub struct ResponseInput {
     pub request_headers: HeaderMap,
     pub status: StatusCode,
     pub headers: HeaderMap,
+    /// Present only for a buffered response with visible trailing fields.
+    pub trailers: Option<HeaderMap>,
     pub body: Option<Bytes>,
 }
 
@@ -62,6 +64,7 @@ pub struct ResponseInput {
 pub struct Reply {
     pub status: Option<u16>,
     pub headers: Option<Fields>,
+    pub trailers: Option<Fields>,
     pub body: Option<Bytes>,
 }
 
@@ -89,6 +92,8 @@ pub enum ResponseAnswer {
     Change {
         status: Option<u16>,
         headers: Option<Fields>,
+        /// None preserves upstream fields, an empty list clears them.
+        trailers: Option<Fields>,
         body: Option<Bytes>,
     },
     Abort,
@@ -300,6 +305,7 @@ impl fmt::Debug for ResponseInput {
             .field("request_headers", &HeaderNames(&self.request_headers))
             .field("status", &self.status)
             .field("headers", &HeaderNames(&self.headers))
+            .field("trailer_count", &self.trailers.as_ref().map(HeaderMap::len))
             .field("body", &self.body.as_ref().map(Bytes::len))
             .finish()
     }
@@ -310,6 +316,7 @@ impl fmt::Debug for Reply {
         f.debug_struct("Reply")
             .field("status", &self.status)
             .field("headers", &self.headers.as_ref().map(FieldNames))
+            .field("trailer_count", &self.trailers.as_ref().map(Vec::len))
             .field("body", &self.body.as_ref().map(Bytes::len))
             .finish()
     }
@@ -338,11 +345,13 @@ impl fmt::Debug for ResponseAnswer {
             ResponseAnswer::Change {
                 status,
                 headers,
+                trailers,
                 body,
             } => f
                 .debug_struct("Change")
                 .field("status", status)
                 .field("headers", &headers.as_ref().map(FieldNames))
+                .field("trailer_count", &trailers.as_ref().map(Vec::len))
                 .field("body", &body.as_ref().map(Bytes::len))
                 .finish(),
             ResponseAnswer::Abort => f.write_str("Abort"),
@@ -460,6 +469,14 @@ pub(crate) const W10: &str = "the body is over 32 MiB";
 /// alone, so that `1xx` and `101` are none of a script's.
 pub(crate) const Y1: &str = "the status is not between 200 and 599";
 
+pub(crate) fn trailers(fields: &Fields) -> Option<HeaderMap> {
+    crate::headers::trailers(|| {
+        fields
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +532,7 @@ mod tests {
             method: Method::POST,
             request_headers: HeaderMap::new(),
             status: StatusCode::OK,
+            trailers: Some(response_headers.clone()),
             headers: response_headers,
             body: Some(Bytes::from_static(MARKER.as_bytes())),
         };
@@ -524,6 +542,7 @@ mod tests {
 
         let reply = Reply {
             status: Some(201),
+            trailers: Some(vec![("x-end".to_string(), MARKER.as_bytes().to_vec())]),
             headers: Some(vec![("x-a".to_string(), MARKER.as_bytes().to_vec())]),
             body: Some(Bytes::from_static(MARKER.as_bytes())),
         };
@@ -540,6 +559,7 @@ mod tests {
 
         let answer = ResponseAnswer::Change {
             status: Some(201),
+            trailers: Some(vec![("x-end".to_string(), MARKER.as_bytes().to_vec())]),
             headers: Some(vec![("x-a".to_string(), MARKER.as_bytes().to_vec())]),
             body: Some(Bytes::from_static(MARKER.as_bytes())),
         };

@@ -64,7 +64,7 @@ pub(crate) struct ReadAhead<B> {
     ahead: Option<Bytes>,
     /// The trailers read along with them, given out after the rest of the
     /// body ended.
-    trailers: Option<HeaderMap>,
+    pub(crate) trailers: Option<HeaderMap>,
     /// What is left of the body, `None` once it ended or when there was no
     /// body to begin with.
     rest: Option<B>,

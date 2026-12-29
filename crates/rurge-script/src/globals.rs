@@ -139,6 +139,7 @@ fn install_input<'js>(
             let resp = crate::convert::value_to_js(ctx, response)?;
             if let Some(resp_obj) = resp.as_object() {
                 crate::convert::wrap_headers_field(ctx, helpers, resp_obj, "headers")?;
+                crate::convert::wrap_headers_field(ctx, helpers, resp_obj, "trailers")?;
             }
             globals.set("$request", req)?;
             globals.set("$response", resp)

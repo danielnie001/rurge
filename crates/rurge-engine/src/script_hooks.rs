@@ -289,6 +289,14 @@ impl HttpScripts for ScriptHooks {
                     encode_headers(&input.headers, http.full_header_mode),
                 ),
             ];
+            if http.requires_body
+                && let Some(trailers) = &input.trailers
+            {
+                resp_entries.push((
+                    "trailers".to_string(),
+                    encode_headers(trailers, http.full_header_mode),
+                ));
+            }
             if let Some(body) = encode_body(input.body, http.binary_body_mode) {
                 resp_entries.push(("body".to_string(), body));
             }
@@ -313,7 +321,7 @@ impl HttpScripts for ScriptHooks {
             let answer = if outcome != Outcome::Done {
                 ResponseAnswer::NoEffect(outcome.name().to_string())
             } else {
-                parse_http_response_result(take_result(&report))
+                parse_http_response_result(take_result(&report), http.requires_body)
             };
             Answered {
                 answer,
@@ -630,7 +638,7 @@ fn parse_http_request_result(result: Option<Result<Value, String>>) -> RequestAn
         let Value::Object(resp_entries) = val else {
             return RequestAnswer::Invalid("response must be an object".to_string());
         };
-        return match parse_reply(resp_entries) {
+        return match parse_reply(resp_entries, true) {
             Ok(reply) => RequestAnswer::Respond(reply),
             Err(why) => RequestAnswer::Invalid(why.to_string()),
         };
@@ -660,7 +668,10 @@ fn parse_http_request_result(result: Option<Result<Value, String>>) -> RequestAn
 }
 
 /// Parses an `http-response` script result (`phase 5 M3 design 4.3, 10.4`).
-fn parse_http_response_result(result: Option<Result<Value, String>>) -> ResponseAnswer {
+fn parse_http_response_result(
+    result: Option<Result<Value, String>>,
+    requires_body: bool,
+) -> ResponseAnswer {
     let entries = match result {
         Some(Ok(Value::Object(entries))) => entries,
         Some(Ok(_)) => return ResponseAnswer::Invalid("the result is not an object".to_string()),
@@ -668,70 +679,42 @@ fn parse_http_response_result(result: Option<Result<Value, String>>) -> Response
         None => return ResponseAnswer::Invalid("no result value".to_string()),
     };
 
-    let mut abort = None;
-    let mut status = None;
-    let mut headers = None;
-    let mut body = None;
-    for (key, value) in entries {
-        let slot = match key.as_str() {
-            "abort" => &mut abort,
-            "status" => &mut status,
-            "headers" => &mut headers,
-            "body" => &mut body,
-            _ => continue,
-        };
-        *slot = if matches!(value, Value::Null) {
-            None
-        } else {
-            Some(value)
-        };
+    match entries
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "abort")
+        .map(|(_, value)| value)
+    {
+        Some(Value::Bool(true)) => return ResponseAnswer::Abort,
+        Some(Value::Bool(false) | Value::Null) | None => {}
+        _ => return ResponseAnswer::Invalid("abort must be a boolean".to_string()),
     }
-
-    if let Some(val) = abort {
-        match val {
-            Value::Bool(true) => return ResponseAnswer::Abort,
-            Value::Bool(false) => {}
-            _ => return ResponseAnswer::Invalid("abort must be a boolean".to_string()),
-        }
-    }
-
-    let status = match status {
-        None => None,
-        Some(val) => match parse_status(val) {
-            Ok(code) => Some(code),
-            Err(why) => return ResponseAnswer::Invalid(why.to_string()),
+    match parse_reply(entries, requires_body) {
+        Ok(Reply {
+            status,
+            headers,
+            trailers,
+            body,
+        }) => ResponseAnswer::Change {
+            status,
+            headers,
+            trailers,
+            body,
         },
-    };
-    let headers = match headers {
-        None => None,
-        Some(val) => match parse_headers(val) {
-            Ok(fields) => Some(fields),
-            Err(why) => return ResponseAnswer::Invalid(why.to_string()),
-        },
-    };
-    let body = match body {
-        None => None,
-        Some(val) => match parse_body(val) {
-            Ok(bytes) => Some(bytes),
-            Err(why) => return ResponseAnswer::Invalid(why.to_string()),
-        },
-    };
-
-    ResponseAnswer::Change {
-        status,
-        headers,
-        body,
+        Err(why) => ResponseAnswer::Invalid(why.to_string()),
     }
 }
 
-fn parse_reply(entries: Vec<(String, Value)>) -> Result<Reply, &'static str> {
+fn parse_reply(entries: Vec<(String, Value)>, allow_trailers: bool) -> Result<Reply, &'static str> {
     let mut status = None;
     let mut headers = None;
+    let mut trailers = None;
     let mut body = None;
     for (key, value) in entries {
         let slot = match key.as_str() {
             "status" => &mut status,
             "headers" => &mut headers,
+            "trailers" => &mut trailers,
             "body" => &mut body,
             _ => continue,
         };
@@ -743,10 +726,18 @@ fn parse_reply(entries: Vec<(String, Value)>) -> Result<Reply, &'static str> {
     }
     let status = status.map(parse_status).transpose()?;
     let headers = headers.map(parse_headers).transpose()?;
+    let trailers = match trailers {
+        None => None,
+        // Keep the write attempt for the request note, ignoring even malformed
+        // fields when the script did not opt into the body.
+        Some(_) if !allow_trailers => Some(Vec::new()),
+        Some(value) => Some(parse_headers(value).map_err(|_| "invalid trailer fields")?),
+    };
     let body = body.map(parse_body).transpose()?;
     Ok(Reply {
         status,
         headers,
+        trailers,
         body,
     })
 }
@@ -1465,7 +1456,7 @@ rule_only = type=rule, script-path=rule_only.js
                 ),
                 (
                     "respond_prio.js",
-                    "$done({ abort: false, response: { status: 201, headers: { 'X-R': 'ok' }, body: 'hi' }, url: 123 });",
+                    "$done({ abort: false, response: { status: 201, headers: { 'X-R': 'ok' }, trailers: { 'Grpc-Status': 0 }, body: 'hi' }, url: 123 });",
                 ),
                 (
                     "respond_nulls.js",
@@ -1662,9 +1653,14 @@ debug_throw = type=http-request, pattern=., script-path=debug_throw.js, debug=tr
             RequestAnswer::Respond(Reply {
                 status,
                 headers,
+                trailers,
                 body,
             }) => {
                 assert_eq!(status, Some(201));
+                assert_eq!(
+                    trailers,
+                    Some(vec![("Grpc-Status".to_string(), b"0".to_vec())])
+                );
                 assert_eq!(headers, Some(vec![("X-R".to_string(), b"ok".to_vec())]));
                 assert_eq!(body, Some(Bytes::from_static(b"hi")));
             }
@@ -1679,6 +1675,7 @@ debug_throw = type=http-request, pattern=., script-path=debug_throw.js, debug=tr
             RequestAnswer::Respond(Reply {
                 status,
                 headers,
+                trailers: None,
                 body,
             }) => {
                 assert_eq!(status, None);
@@ -1931,11 +1928,20 @@ if ($request.id !== "99"
                 ),
                 (
                     "abort_prio.js",
-                    "$done({ abort: true, status: 'bad', headers: 123, body: 456 });",
+                    "$done({ abort: true, status: 'bad', headers: 123, trailers: 456, body: 456 });",
                 ),
                 (
                     "nulls.js",
-                    "$done({ abort: false, status: null, headers: null, body: null, url: 'ignored', response: 'ignored' });",
+                    "$done({ abort: false, status: null, headers: null, trailers: null, body: null, url: 'ignored', response: 'ignored' });",
+                ),
+                (
+                    "full_trailers.js",
+                    "$done({ trailers: $response.trailers });",
+                ),
+                ("bad_trailers.js", "$done({ trailers: 'S3CR3T' });"),
+                (
+                    "ignore_trailers.js",
+                    "if ('trailers' in $response) $done({abort:true}); else $done({trailers: 123});",
                 ),
                 ("status_bound.js", "$done({ status: Number($argument) });"),
                 (
@@ -1983,6 +1989,9 @@ if ($request.id !== "99"
             r#"
 [Script]
 inspect = type=http-response, pattern=., script-path=inspect.js, requires-body=true
+full_trailers = type=http-response, pattern=., script-path=full_trailers.js, requires-body=true, full-header-mode=true
+bad_trailers = type=http-response, pattern=., script-path=bad_trailers.js, requires-body=true
+ignore_trailers = type=http-response, pattern=., script-path=ignore_trailers.js
 abort_prio = type=http-response, pattern=., script-path=abort_prio.js
 nulls = type=http-response, pattern=., script-path=nulls.js
 status_zero = type=http-response, pattern=., script-path=status_bound.js, argument=0
@@ -2029,6 +2038,7 @@ slow = type=http-response, pattern=., script-path=loop.js, timeout=1
                 request_headers: req_headers,
                 status: StatusCode::OK,
                 headers: resp_headers,
+                trailers: None,
                 body: Some(Bytes::from_static(b"hello")),
             }
         };
@@ -2041,6 +2051,7 @@ slow = type=http-response, pattern=., script-path=loop.js, timeout=1
             ResponseAnswer::Change {
                 status,
                 headers,
+                trailers: None,
                 body,
             } => {
                 assert_eq!(status, Some(206));
@@ -2067,6 +2078,7 @@ slow = type=http-response, pattern=., script-path=loop.js, timeout=1
             ResponseAnswer::Change {
                 status,
                 headers,
+                trailers: None,
                 body,
             } => {
                 assert_eq!(status, None);
@@ -2101,7 +2113,33 @@ slow = type=http-response, pattern=., script-path=loop.js, timeout=1
             other => panic!("expected binary Change, got {other:?}"),
         }
 
+        let mut fields = HeaderMap::new();
+        fields.append("x-end", HeaderValue::from_static("one"));
+        fields.append("x-end", HeaderValue::from_bytes(b"two\xff").unwrap());
+        for (name, expected) in [
+            (
+                "full_trailers",
+                vec![
+                    ("x-end".to_string(), b"one".to_vec()),
+                    ("x-end".to_string(), b"two\xff".to_vec()),
+                ],
+            ),
+            ("ignore_trailers", Vec::new()),
+        ] {
+            let input = ResponseInput {
+                trailers: Some(fields.clone()),
+                body: None,
+                ..base_input()
+            };
+            let answer = rig.hooks.response(&rig.script(name), input).await.answer;
+            assert!(
+                matches!(&answer, ResponseAnswer::Change { trailers: Some(actual), .. } if *actual == expected),
+                "{name}: {answer:?}"
+            );
+        }
+
         for bad in [
+            "bad_trailers",
             "bad_abort",
             "bad_status_str",
             "bad_status_neg",

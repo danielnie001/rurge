@@ -103,6 +103,7 @@ fn put_one(capture: &Capture, i: usize) {
             status: StatusCode::OK,
             version: Version::HTTP_11,
             headers: response_headers,
+            trailers: None,
         }),
         response_body,
         timings: Timings {
