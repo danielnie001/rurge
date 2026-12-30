@@ -21,6 +21,8 @@ rurge (**Ru**st + Su**rge**) is a cross-platform network proxy written in Rust. 
 
 ### Status
 
+> **2026-12-30 · Phase 6 / M5**　Run [`rurge watch speed -c ./profile.conf`](docs/api/phase6.md#watch-speed) to monitor downloads and uploads. Add `--count 3 --json` to read three lines of JSON. Each line reports `in` and `out` in bytes per second.
+>
 > **2026-12-30 · Phase 6 / M4**　[Prometheus scraping and speed history](docs/api/phase6.md#metrics) have been tested on Windows. `GET /v1/metrics` exposes ten metrics. `GET /v1/traffic/speed` returns up to 60 recent samples. `GET /v1/traffic` now reports bytes per interface, inferring the egress interface when socket binding information is unavailable.
 >
 > **2026-12-29 · Phase 6 / M3**　Scripts can use [`$httpAPI`](docs/api/phase6.md#script-http-api) to read the outbound mode and traffic or switch policy groups in process, even when the HTTP listener is off. Available endpoints depend on the script source.

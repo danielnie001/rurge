@@ -241,7 +241,7 @@ pub fn stop(args: ControlArgs) -> anyhow::Result<ExitCode> {
     })
 }
 
-fn fmt_bytes(n: u64) -> String {
+pub(super) fn fmt_bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if n < 1024 {
         return format!("{n} B");

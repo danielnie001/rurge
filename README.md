@@ -21,6 +21,8 @@ rurge（**Ru**st + Su**rge**）是一个用 Rust 编写的跨平台网络代理�
 
 ### 当前状态
 
+> **2026-12-30　阶段 6 / M5**　用 [`rurge watch speed -c ./profile.conf`](docs/api/phase6.md#watch-speed) 连续查看下载和上传速率。加 `--count 3 --json` 可读取三行数据，每行包含以字节每秒计的 `in` 和 `out`。
+>
 > **2026-12-30　阶段 6 / M4**　[Prometheus 抓取配置与速率历史](docs/api/phase6.md#metrics)已在 Windows 验证。`GET /v1/metrics` 提供 10 项指标，`GET /v1/traffic/speed` 返回最近最多 60 个采样点。`GET /v1/traffic` 新增按网卡统计的字节数，未获取绑定信息时会推断出口。
 >
 > **2026-12-29　阶段 6 / M3**　脚本可以通过 [`$httpAPI`](docs/api/phase6.md#script-http-api) 在进程内查询出站模式、读取流量或切换策略组，无需开启 HTTP 监听。可调用的接口取决于脚本来源。

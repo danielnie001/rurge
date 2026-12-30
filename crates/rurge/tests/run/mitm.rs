@@ -21,7 +21,7 @@ fn generated_conf(dir: &Path) -> String {
 }
 
 /// `http-api-tls` end to end: the daemon says `api on https://`, the profile
-/// names the port, and the two commands that read the profile reach the API
+/// names the port, and the commands that read the profile reach the API
 /// over HTTPS. `--remote` reads no profile, so it has no CA and no HTTPS.
 #[test]
 fn status_and_stop_reach_an_api_served_over_https() {
@@ -59,6 +59,16 @@ fn status_and_stop_reach_an_api_served_over_https() {
         Some(format!("rurge at https://127.0.0.1:{api}").as_str()),
         "{status}"
     );
+
+    rurge()
+        .args(["watch", "speed", "--count", "1", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(&data)
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .success()
+        .stdout("in 0 B/s, out 0 B/s\n");
 
     // `--remote` names no profile and gets no CA, so it keeps to plain HTTP
     rurge()

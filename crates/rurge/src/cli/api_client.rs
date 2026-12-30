@@ -205,9 +205,11 @@ impl ApiClient {
             let value = if bytes.is_empty() {
                 Value::Null
             } else {
-                serde_json::from_slice(&bytes).map_err(|e| {
-                    ClientError::BadBody(format!("{e}: {}", String::from_utf8_lossy(&bytes)))
-                })?
+                match serde_json::from_slice(&bytes) {
+                    Ok(value) => value,
+                    Err(_) if !(200..300).contains(&status) => Value::Null,
+                    Err(e) => return Err(ClientError::BadBody(e.to_string())),
+                }
             };
             Ok((status, value))
         };

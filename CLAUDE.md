@@ -10,7 +10,8 @@ rurge 是用 Rust 复刻 Surge（macOS / iOS 网络代理工具）全部功能�
 
 ## 现在在哪里
 
-- **2026-12-30　阶段 6 / M4** 本地分支 `phase6-m4`。已在 Windows 用 Prometheus 抓取 `GET /v1/metrics` 的 10 项指标。`GET /v1/traffic/speed` 提供最多 60 个采样点，`GET /v1/traffic` 增加 `interface`。出口推断和复跑步骤见 `docs/api/phase6.md`、`docs/testing.md`。M4 尚无三平台 CI，完整 Dashboard 选型仍待 Q4 决定。
+- **2026-12-30　阶段 6 / M5** 本地分支 `phase6-m5` 从 M4 的 `9f7f17e` 建立。`rurge watch speed` 支持连续输出、`--count` 和 `--json`。新接口返回 404 时改读 `/v1/traffic`。见 `docs/api/phase6.md` 和 `docs/testing.md`。第 31 次 CI 覆盖到 M3。
+- **2026-12-30　阶段 6 / M4** 本地分支 `phase6-m4` 已提交 `9f7f17e`。已在 Windows 用 Prometheus 抓取 `GET /v1/metrics` 的 10 项指标。`GET /v1/traffic/speed` 提供最多 60 个采样点，`GET /v1/traffic` 增加 `interface`。出口推断和复跑步骤见 `docs/api/phase6.md`、`docs/testing.md`。M4 尚无三平台 CI，完整 Dashboard 选型仍待 Q4 决定。
 - **2026-12-29　阶段 6 / M3** 已合并至 `main` 的 `a2f810b`。脚本可通过 `$httpAPI` 调用部分 JSON 接口，无需 HTTP 监听或密钥。按脚本来源限制路径，范围与示例见 `docs/api/phase6.md`，复跑见 `docs/testing.md`。
 - **2026-12-29　阶段 6 / M2** 已合并至 `main` 的 `f5e11ff`。`[Panel]` 已接入 `GET /v1/panels`、`POST /v1/panels/refresh` 和双语同源页面 `/panels`，见 `docs/api/phase6.md` 和 `docs/testing.md`。generic 面板使用 `$input` 与 `button`、`auto-interval`。第 30 次 CI 已覆盖。
 - **2026-12-29　阶段 6 / M1** 手动脚本执行已接入 HTTP API，见 `docs/api/phase6.md`。`/v1/scripting/evaluate` 模拟七种类型，`/v1/scripting/cron/evaluate` 按名运行 cron，`/v1/rurge/scripting/run` 按名运行 event 或 generic。最近、活动请求已补上第三方面板使用的五个字段，见 `docs/reports/2026-12-29-phase6-dashboard-survey.md`。版本决定不变。

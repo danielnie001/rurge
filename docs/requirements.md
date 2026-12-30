@@ -567,6 +567,7 @@ flowchart LR
 - **2026-12-29，M2**　FR-MOD-03 的[信息面板](api/phase6.md#panels)支持静态内容、generic 按钮刷新和打开时到期刷新。FR-SCR-04 已接入面板 `$input` 与 `$trigger`。FR-OBS-02、03 已有同源双语面板页及鉴权接口。图标只映射部分名称，完整 Dashboard 选型见 Q4。
 - **2026-12-29，M3**　FR-SCR-04 的 [`$httpAPI`](api/phase6.md#script-http-api) 复用 FR-OBS-02 的部分 JSON 接口，无需开启 HTTP 监听。按脚本来源限制可用路径，阻止再次触发脚本。
 - **2026-12-30，M4**　FR-OBS-02、05 已提供 [Prometheus 指标、网卡流量和速率历史](api/phase6.md#metrics)。Windows 本机已用 Prometheus 抓取全部 10 项指标。网卡归属优先采用首跳实际绑定，缺少绑定信息时按回环、默认网卡或未知处理。
+- **2026-12-30，M5**　FR-OBS-04、08 的 [`rurge watch speed`](api/phase6.md#watch-speed) 已支持实时上传和下载速率、逐行 JSON、指定行数及旧版流量接口。交互模式及其他诊断命令仍按清单 10.3 继续。
 
 ### 阶段 7：网关与服务端能力
 

@@ -805,3 +805,18 @@ cargo test --locked -j 4 --workspace --test pipeline -- the_traffic_sampler_does
 - 将带 `X-Key` 的 `GET /v1/metrics` 原始响应体交给 `promtool check metrics`。按[示例](api/phase6.md#metrics)配置抓取，换成实际 API 端口，间隔设为 1 秒，超时 900 毫秒。运行 `promtool check config prometheus.yml` 后，以 `--web.listen-address=127.0.0.1:0`、临时数据目录及这份配置启动 Prometheus。
 - 在日志公布的查询端口等到 `up{job="rurge"}` 为 1，查询 `{job="rurge",__name__=~"surge_.*"}`。检查十个不同的指标名、`DIRECT` 和 `loopback` 的下载计数，并对照流量接口。重载配置后重复原请求，下载计数应至少是之前的两倍。另用查询参数 `x-key` 和一次性密钥验证一次。
 - 按[面板调研](reports/2026-12-29-phase6-dashboard-survey.md)固定的提交，使用未修改的 [Kunkun 响应校验](https://github.com/kunkunsh/kunkun-ext-surge-dashboard/blob/5d879d9756294f5e23aed145748ddd1eea9c41c2/packages/contract/src/schemas.ts)和锁定的 Zod 3.25.76。将实测的 `/v1/traffic` 和 `/v1/traffic/speed` JSON 分别交给 `TrafficResponseSchema.parse` 与 `TrafficSpeedResponseSchema.parse`。这一步只检查响应结构。
+
+### 阶段 6 M5　实时速率命令
+
+从仓库根目录运行以下命令。
+
+```text
+cargo test --locked -j 4 --workspace --test cli -- watch_speed status_and_stop_reach_an_api_served_over_https control_commands_end_to_end
+```
+
+- [速率测试](../crates/rurge/tests/run/watch.rs)用 CLI 读取回环服务器的已知值，检查请求方法、鉴权、下载与上传的单位和方向。旧版响应同时提供累计字节与当前速度。读取两行时仅首次访问速率接口，后续直接读旧接口。
+- 零行参数应在请求前被拒绝。测试用 401、纯文本 403、503、缺少字段、负数及非 JSON 响应验证退出码、错误脱敏和请求次数。
+- 回环服务在返回 404 后只写一部分正文并断开，命令仍应切换到旧接口。手工复查时，分别将响应状态改为 200、403、500，确认命令没有改读旧接口，退出码依次为 1、2、1。
+- 持续输出测试启动临时守护进程，等到第一行显示空闲速率，再经代理下载 4096 字节正文。收到有效流量后关闭输出管道，检查命令正常退出。[HTTPS 测试](../crates/rurge/tests/run/mitm.rs)使用临时证书和带 `http-api-tls` 的配置文件。
+- 单独复查慢请求时，用临时回环服务器保持第一轮请求 2.25 秒，在这段时间检查没有第二个连接。第二次应答后的半秒内不应立刻收到第三次请求。依次返回三组不同的数值，用 `--count 3 --json` 核对输出顺序。
+- Windows 下复查 Ctrl+C 时，为测试进程创建独立的隐藏控制台。确认控制台只包含本次测试的进程，再分别在服务器尚未回复和第一行已经输出时发送 Ctrl+C。两次都应在请求超时前以 0 退出，且不多输出一行。

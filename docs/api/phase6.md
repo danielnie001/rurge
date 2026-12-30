@@ -251,3 +251,39 @@ scrape_configs:
 ```
 
 `in` 是下载，`out` 是上传，单位为字节每秒。两列历史从旧到新排列，末项分别等于当前值。首次采样前是两个空数组，当前值均为 0。复用现有的每秒采样，读取接口不会触发采样。休眠等原因错过的采样不补点，恢复后的首个值是距离上次采样的字节增量。
+
+<a id="watch-speed"></a>
+
+## M5　用 CLI 查看实时速率
+
+`rurge watch speed` 通过控制接口读取整个引擎的下载和上传速率。使用运行中实例的配置文件即可连接。启用 `http-api-tls` 时，客户端用该配置的 MITM CA 验证服务器证书。
+
+```text
+rurge watch speed -c ./profile.conf
+```
+
+命令立即读一次速率，之后每秒发起一轮读取。每行先显示下载，再显示上传。例如 `in 4.0 KiB/s, out 256 B/s`。请求串行执行，错过的轮次不补发。按 Ctrl+C 停止。需要固定行数时传入正整数 `--count`。
+
+使用远程实例时，先通过环境变量 `RURGE_API_KEY` 提供 API 密钥。命令也接受 `--key`。`--remote` 与 `status` 一样使用明文 HTTP，只适合可信连接。下面的命令从回环地址读取三次。
+
+```text
+rurge watch speed --remote 127.0.0.1:6171 --count 3 --json
+```
+
+`--json` 每行输出一个 JSON 对象，单位为字节每秒。示例如下。
+
+```jsonl
+{"in":0,"out":0}
+{"in":4096,"out":256}
+{"in":0,"out":0}
+```
+
+默认读取 [`GET /v1/traffic/speed`](#metrics) 的 `in`、`out`。收到 404 状态后，即使错误正文不完整，本轮及后续各轮也会改读 `GET /v1/traffic` 的 `total.inCurrentSpeed`、`total.outCurrentSpeed`。旧接口的 `total.in`、`total.out` 是累计字节数。
+
+| 退出码 | 情况 |
+| --- | --- |
+| 0 | 已输出指定行数、按下 Ctrl+C，或下游已关闭管道 |
+| 1 | 网络或其他 HTTP 错误、速率字段无效，或输出失败 |
+| 2 | 参数、连接配置或鉴权错误，包括 HTTP 401 和 403 |
+
+命令在出错时停止，错误写入标准错误流。与 [Surge CLI](https://manual.nssurge.com/tools/cli.html) 相比，rurge 通过 HTTP API 连接，使用 `--json` 输出速率字段，并提供 `--count`。

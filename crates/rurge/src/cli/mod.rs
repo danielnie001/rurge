@@ -12,6 +12,7 @@ pub mod run;
 pub mod runtime;
 pub mod service;
 pub mod sysproxy;
+pub mod watch;
 
 use rurge_config::config::Platform;
 use rurge_config::requirement::Environment;
