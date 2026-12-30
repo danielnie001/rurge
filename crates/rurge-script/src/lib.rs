@@ -22,6 +22,7 @@ pub mod host;
 #[cfg(test)]
 mod log_capture;
 pub mod logs;
+mod recent_logs;
 pub mod runner;
 pub mod schedule;
 pub mod store;

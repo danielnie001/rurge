@@ -29,6 +29,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+pub use routes::scripting::ScriptLog;
 use rurge_engine::control::ScriptApi;
 pub use script_api::attach_script_api;
 
@@ -177,6 +178,7 @@ fn router(key: String, ctx: ApiContext) -> (Router, Arc<dyn ScriptApi>) {
         .route("/v1/scripting/evaluate", post(routes::scripting::evaluate))
         .route("/v1/scripting/cron/evaluate", post(routes::scripting::cron))
         .route("/v1/rurge/scripting/run", post(routes::scripting::run))
+        .route("/v1/rurge/scripting/log", get(routes::scripting::log))
         .route("/v1/panels", get(routes::panels::list))
         .route("/v1/panels/refresh", post(routes::panels::refresh))
         .route("/v1/stop", post(routes::misc::stop))

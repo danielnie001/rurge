@@ -334,3 +334,51 @@ generic	unavailable	report
 | 2 | 参数或连接配置错误、HTTP 401 或 403 |
 
 失败信息写到标准错误。服务端的其他状态见本页 M1。
+
+<a id="script-log"></a>
+
+## M7 查看一次脚本执行的日志
+
+运行 `rurge script-log nightly -c ./profile.conf` 查看最近启动的那次 `nightly` 执行。可以在脚本运行中查询，稍后再用同一会话 ID 读取后续输出。查询不会运行脚本。
+
+```text
+rurge script-log nightly -c ./profile.conf
+rurge script-log nightly -c ./profile.conf --json
+rurge script-log nightly -c ./profile.conf --session 0ab1c2d3
+```
+
+第一行包含会话 ID 和脚本名。会话 ID 对应 `$script.sessionID` 和[脚本日志文件](phase5.md)里的前缀。例如以下两行表示脚本打印了一条消息。
+
+```text
+[0ab1c2d3] nightly
+download finished
+```
+
+未输出时显示 `No log output.`，达到单次执行的上限且有内容被截掉时显示 `[truncated]`。文本模式保留换行，其他控制字符转义。连接、密钥、HTTPS 和退出码沿用[脚本命令](#script-cli)。`--session` 接受八位十六进制数字，大小写均可。参数或鉴权错误退出 2，未找到记录、网络错误或无效响应退出 1。
+
+### HTTP 查询和 JSON 输出
+
+[Surge CLI 手册](https://manual.nssurge.com/tools/cli.html)说明可按次查看脚本日志。以下路径、选项和保留范围是 rurge 的约定。
+
+```http
+GET /v1/rurge/scripting/log?script_name=nightly&session_id=0ab1c2d3 HTTP/1.1
+Host: 127.0.0.1:6171
+X-Key: <key>
+```
+
+`script_name` 必填，区分大小写。名称中有空格、加号或其他特殊字符时，HTTP 客户端需对参数值做 URL 编码。省略 `session_id` 时选最近启动的一次。即便它没有输出，也不会退回更早的执行。HTTP 200 返回的字段与 `--json` 相同。
+
+```json
+{"name":"nightly","sessionId":"0ab1c2d3","text":"download finished\n","truncated":false}
+```
+
+每条消息末尾追加一个换行。控制台消息、脚本异常等按写入顺序保留。没有输出时 `text` 为空字符串。400 表示查询参数无效，401 或 403 表示密钥错误或来源被封禁。脚本未配置、尚无记录、记录已淘汰或会话与名称不匹配时返回 404。
+
+**日志可能包含敏感信息。** 脚本自行打印的内容和异常详情会出现在查询结果里。请妥善保管密钥，跨机读取时使用受信任的连接。成功响应设置 `Cache-Control: no-store`。脚本内的 `$httpAPI` 无法访问此接口。`script run` 及手动执行接口仍只返回执行结果。
+
+### 能查到哪些执行
+
+- 当前守护进程保留最近启动的最多 128 次具名执行。名称、会话 ID 和正文总计最多 2 MiB。达到上限时优先淘汰最早启动的执行，较早任务的迟到输出不会改变顺序。
+- 单次正文最多 512 KiB，含每条消息末尾的换行。按 UTF-8 字符边界截断，`truncated` 表示是否丢失内容。
+- 同名脚本跨重载共享近期历史。移除后不可查询，重新启用同名脚本时仍可能看到旧记录。重启清空内存历史，磁盘文件照旧轮换。命令不读取磁盘历史。
+- 匿名模拟脚本、提交时被拒绝的任务以及未进入执行阶段的任务没有可查会话。

@@ -1,6 +1,8 @@
 //! A script's log: one file a script, one record a line, turned over at 2 MiB
 //! (phase 5 M2 design 8).
 
+pub use crate::recent_logs::{RecentLogs, SessionLog};
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::{self, Write as _};
@@ -20,6 +22,7 @@ pub const CUT: &str = " [truncated]";
 
 /// Each script's log under `dir`, one file per script name (design 8).
 pub struct Logs {
+    pub recent: Arc<RecentLogs>,
     dir: PathBuf,
     /// One lock a file, so that one record of a script is not written inside
     /// another's (design 8).
@@ -32,6 +35,7 @@ pub struct Logs {
 impl Logs {
     pub fn open(dir: PathBuf) -> Logs {
         Logs {
+            recent: Arc::default(),
             dir,
             locks: Mutex::new(HashMap::new()),
             warned: Mutex::new(HashSet::new()),
@@ -47,6 +51,7 @@ impl Logs {
         // one record of this script at a time: its size is read, the file
         // turned over and the record written without another one between
         let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.recent.append(name, session, text);
         if let Err(error) = self.append(&file, session, text) {
             self.say(name, &error);
         }

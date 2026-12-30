@@ -1,14 +1,69 @@
-//! Authenticated manual script triggers. Request content, script logs and
-//! arbitrary $done values must never end up in an API error or response.
+//! Authenticated script triggers and execution logs. Only an explicit log
+//! query can return script output.
 use crate::App;
 use crate::error::{ApiError, ApiResult};
 use axum::Json;
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
-use axum::http::StatusCode;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Query, State};
+use axum::http::{StatusCode, header};
 use rurge_engine::{EvaluationError, ScriptEvaluation, ScriptOutcome};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogQuery {
+    script_name: String,
+    session_id: Option<String>,
+    #[serde(rename = "x-key")]
+    _key: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptLog {
+    pub name: String,
+    pub session_id: String,
+    pub text: String,
+    pub truncated: bool,
+}
+
+impl ScriptLog {
+    pub fn valid_session_id(id: &str) -> bool {
+        id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
+pub async fn log(
+    State(app): State<App>,
+    query: Result<Query<LogQuery>, QueryRejection>,
+) -> ApiResult<impl axum::response::IntoResponse> {
+    let Query(query) = query.map_err(|_| ApiError::bad_request("invalid script log query"))?;
+    let name = query.script_name;
+    if name.trim().is_empty() {
+        return Err(ApiError::bad_request("script_name is required"));
+    }
+    let session = query.session_id.map(|id| id.to_ascii_lowercase());
+    if session
+        .as_deref()
+        .is_some_and(|id| !ScriptLog::valid_session_id(id))
+    {
+        return Err(ApiError::bad_request("invalid session_id"));
+    }
+    let log = app
+        .engine
+        .script_log(&name, session.as_deref())
+        .ok_or_else(|| ApiError::not_found("no such script execution"))?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(ScriptLog {
+            name,
+            session_id: log.session_id.to_string(),
+            text: log.text,
+            truncated: log.truncated,
+        }),
+    ))
+}
 
 #[derive(Deserialize)]
 pub struct Mock {

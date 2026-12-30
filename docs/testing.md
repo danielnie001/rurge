@@ -835,3 +835,20 @@ cargo test --locked -j 4 --workspace --test cli -- run::script_cli:: status_and_
 - 用 `--wait-seconds 1` 请求延迟 4 秒才应答的接口，检查退出码为 1、结果未知且只有一次请求。[HTTPS 测试](../crates/rurge/tests/run/mitm.rs)在临时目录生成 CA，使用 `-c` 确认空列表为 `{"scripts":[]}`。
 - 另行检查默认等待时限时，在临时目录通过 `rurge_process()` 执行 `script run`，回环服务核对请求正文仅含原样的 `script_name`，延迟 5.5 秒再返回 `{"outcome":"done"}`。这一延迟超过普通查询的 5 秒时限，执行仍应成功。再分别返回 200、403、500，声明 18 字节的正文但仅写一个左花括号后断开，退出码应依次为 1、2、1。每轮只应有一次 POST。
 - 实例超时复查用本地 cron，配置 `timeout=12`，脚本写成 `setTimeout(() => $done(), 5500);`。等临时守护进程报告 API 地址后，用 `--wait-seconds 1` 执行。命令应提示结果未知，此时再单独运行同名脚本应收到 409。轮询列表直至 `runs.done` 为 1，再按默认等待时间运行一次，计数应变成 2。传错误密钥运行应退出 2，计数保持为 2。
+
+### 阶段 6 M7　单次脚本执行日志
+
+在仓库根目录运行下列命令。
+
+```text
+cargo test --locked -j 4 --workspace --lib -- logs:: recent_logs::
+cargo test --locked -j 4 --workspace --no-fail-fast --test api --test cli -- run::script_log:: script_log_reads_only script_http_api_rejects_recursion run::script_cli:: scripting_evaluate_named_scripts status_and_stop_reach_an_api_served_over_https
+```
+
+- [历史记录测试](../crates/rurge-script/src/recent_logs.rs)检查交错写入、空执行、ID 冲突、淘汰后仍在写入的执行与 ID 释放、匿名模拟、按启动顺序淘汰、容量与 UTF-8 截断。原有文件轮换和并发写入测试继续运行。
+- [接口测试](../crates/rurge-api/tests/api.rs)通过临时脚本写出自己的会话 ID 及带伪前缀的多行消息。接着运行静默脚本和抛出异常的脚本。核对旧记录、错误正文、401、参数校验、禁止缓存和脚本内 `$httpAPI` 访问限制。
+- [命令测试](../crates/rurge/tests/run/script_log.rs)用真实守护进程触发带中文、空格、加号和 `&` 的 cron。查询新旧会话后，运行次数仍为 2。移除脚本并重载后返回 404。回环服务另查非预期会话、错误名称、坏响应、鉴权和控制字符处理。
+- 手动复查 HTTPS 时，按[临时证书用例](../crates/rurge/tests/run/mitm.rs)在测试目录生成 CA，不安装证书。使用同样的 `rurge_process()`、文件系统代理后端、`--no-network`、独立数据目录和回环监听器。用 `-c` 运行一条先打印 `$script.sessionID`，再等 3 秒打印第二条消息并调用 `$done()` 的 cron。在运行中和结束后分别查询同一 ID，检查两次结果分别有一条和两条消息。
+- 开启本地脚本 `debug=true`，将内容换成输出 524,286 个 ASCII 字符、一个三字节汉字和另一条消息。执行后用 `--json` 检查只保留完整字符且 `truncated` 为真，文本模式有截断提示。最后运行一次仅调用 `$done()` 的脚本，检查空正文、错误密钥和总完成次数 3。
+- 另用全新数据目录运行一次打印会话 ID 的脚本。保存输出和日志文件内容。先移除脚本并重载，再恢复同名脚本并重载。两次查询应分别返回 404 和原记录。重启守护进程并复用数据目录，按名称和旧会话 ID 查询都应返回 404。检查磁盘原文仍在，新一次执行的输出单独可查且追加到原文件。
+- 验证总量时，在新进程里运行一次脚本 A，再让脚本 B 静默执行 127 次。A 的记录应在 B 第 128 次执行后才消失。随后让 A 连续 4 次打印 524,287 个 ASCII 字符。每次含一个换行，正好 512 KiB。检查没有截断且只能读到最后 3 条，名称和 ID 也占总量。

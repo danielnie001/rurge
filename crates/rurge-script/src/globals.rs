@@ -75,7 +75,7 @@ fn install_script<'js>(
     obj.set("name", state.script.name.as_str())?;
     obj.set("type", state.script.kind.name())?;
     obj.set("startTime", state.start_time_secs)?;
-    obj.set("sessionID", state.session_id.as_str())?;
+    obj.set("sessionID", state.session_id.as_ref())?;
     let binary_body_mode = match &state.script.kind {
         ScriptKind::HttpRequest(http) | ScriptKind::HttpResponse(http) => http.binary_body_mode,
         _ => false,

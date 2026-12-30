@@ -3179,6 +3179,7 @@ mod run {
     /// with no usable CA does.
     mod mitm;
     mod script_cli;
+    mod script_log;
     mod watch;
 
     struct Daemon {

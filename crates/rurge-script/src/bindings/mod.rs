@@ -42,7 +42,7 @@ impl HostFactory {
         &self,
         ctl: &RunControl,
         script: &Script,
-        session: &str,
+        session: &Arc<str>,
         done: &Arc<AtomicBool>,
     ) -> Option<Rc<Bridge>> {
         let host = (self.resolve)()?;
@@ -56,7 +56,7 @@ impl HostFactory {
                 && matches!(script.source, ScriptSource::Local { .. }),
             caller: ScriptCaller {
                 name: Arc::from(script.name.as_str()),
-                session_id: Arc::from(session),
+                session_id: Arc::clone(session),
                 reach: script.reach,
                 is_notification_event: matches!(
                     script.kind,

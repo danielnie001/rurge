@@ -22,7 +22,7 @@ use rurge_config::{EventName, Script, ScriptKind, ScriptSource};
 use rurge_net::resource::ResourceState;
 use rurge_script::engine::{Environment, Input, QuickJs, Report, ScriptJob};
 use rurge_script::host::ScriptHost;
-use rurge_script::logs::Logs;
+use rurge_script::logs::{Logs, RecentLogs, SessionLog};
 use rurge_script::runner::{Counts, Executor, RunHandle, Runner, Submission};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -38,6 +38,7 @@ pub struct ScriptOptions {
 
 /// Opaque process-level script runner and cron driver state held on `EngineShared`.
 pub struct ScriptRuntime {
+    recent: Arc<RecentLogs>,
     manual_slots: Arc<Semaphore>,
     runner: Arc<Runner<ScriptJob>>,
     cron_tx: tokio::sync::watch::Sender<Vec<(Arc<str>, CronSpec)>>,
@@ -58,6 +59,7 @@ impl ScriptRuntime {
     pub(crate) fn for_tests(runner: Arc<Runner<ScriptJob>>) -> Arc<ScriptRuntime> {
         let (cron_tx, _cron_rx) = tokio::sync::watch::channel(Vec::new());
         Arc::new(ScriptRuntime {
+            recent: Arc::default(),
             manual_slots: Arc::new(Semaphore::new(manual::MAX_PENDING)),
             runner,
             cron_tx,
@@ -225,6 +227,19 @@ impl Engine {
             .collect()
     }
 
+    pub fn script_log(&self, name: &str, session: Option<&str>) -> Option<SessionLog> {
+        let runtime = self.runtime();
+        if !runtime
+            .config
+            .scripts
+            .iter()
+            .any(|script| script.name == name)
+        {
+            return None;
+        }
+        self.shared.scripts.get()?.recent.get(name, session)
+    }
+
     /// Starts the process-level script worker pool and cron driver (idempotent).
     pub fn start_scripts(self: &Arc<Self>, opts: ScriptOptions) -> std::io::Result<()> {
         if self.shared.scripts.get().is_some() {
@@ -234,6 +249,7 @@ impl Engine {
             opts.data_dir.join("scripts").join("store"),
         ));
         let logs = Arc::new(Logs::open(opts.data_dir.join("scripts").join("logs")));
+        let recent = Arc::clone(&logs.recent);
         let weak = Arc::downgrade(self);
         let executor: Arc<dyn Executor<ScriptJob>> =
             Arc::new(
@@ -261,6 +277,7 @@ impl Engine {
             },
         ));
         let sr = Arc::new(ScriptRuntime {
+            recent,
             manual_slots: Arc::new(Semaphore::new(manual::MAX_PENDING)),
             runner,
             cron_tx,

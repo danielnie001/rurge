@@ -1343,6 +1343,7 @@ async fn script_http_api_rejects_recursion_and_private_data_with_fixed_errors() 
             ["GET", "/v1/requests/recent", {}, blocked],
             ["GET", "/v1/profiles/current?sensitive=1", {}, blocked],
             ["GET", "/v1/rurge/capture/entries/1", {}, blocked],
+            ["GET", "/v1/rurge/scripting/log", {script_name:"PRIVATE"}, blocked],
             ["POST", "/v1/features/system_proxy", {enabled:true}, blocked],
             ["POST", "/v1/features/enhanced_mode", {enabled:true}, blocked],
             ["POST", "/v1/modules", {}, blocked],
@@ -1593,6 +1594,83 @@ async fn scripting_evaluate_runs_every_mock_type_and_defaults_to_cron() {
         );
     }
     assert_eq!(get(&api, "/v1/scripting").await.1, json!({"scripts":[]}));
+    api.engine.stop_scripts().await;
+}
+
+#[tokio::test]
+async fn script_log_reads_only_the_requested_execution_and_never_caches_it() {
+    let config = "[Script]\n\
+        job = type=generic, script-path=job.js, debug=true, argument=PRIVATE\n\
+        other = type=generic, script-path=job.js\n";
+    let api = api_built("", "", None, config, |dir| {
+        std::fs::write(
+            dir.join("job.js"),
+            r#"console.log($script.sessionID); console.log("one\n[12345678] two"); $done({value:$argument});"#,
+        ).unwrap();
+    }).await;
+    start_api_scripts(&api);
+    const LOG: &str = "/v1/rurge/scripting/log?script_name=job";
+    const RUN: &str = "/v1/rurge/scripting/run";
+    assert_eq!(get(&api, LOG).await.0, 404);
+    assert_eq!(
+        post(&api, RUN, json!({"script_name":"job"})).await,
+        (200, json!({"outcome":"done"}))
+    );
+    assert_eq!(call(api.addr, "GET", LOG, None, None).await.0, 401);
+    let (status, result) = get(&api, LOG).await;
+    assert_eq!(status, 200, "{result}");
+    let id = result["sessionId"].as_str().unwrap();
+    assert_eq!(id.len(), 8);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        result,
+        json!({"name":"job", "sessionId":id, "truncated":false, "text":format!("{id}\none\n[12345678] two\n")})
+    );
+    let wire = plain_get(api.addr, &format!("{LOG}&x-key={KEY}")).await;
+    let response = String::from_utf8(wire).unwrap().to_ascii_lowercase();
+    assert!(response.starts_with("http/1.1 200 "));
+    assert!(response.contains("\r\ncache-control: no-store\r\n"));
+    std::fs::write(api.dir.path().join("job.js"), "$done()").unwrap();
+    assert_eq!(post(&api, RUN, json!({"script_name":"job"})).await.0, 200);
+    let silent = get(&api, LOG).await.1;
+    assert_eq!(silent["text"], "");
+    assert_ne!(silent["sessionId"], id);
+    std::fs::write(
+        api.dir.path().join("job.js"),
+        "throw Error('details in log')",
+    )
+    .unwrap();
+    let (status, error) = post(&api, RUN, json!({"script_name":"job"})).await;
+    assert_eq!(status, 422);
+    assert!(!error.to_string().contains("details in log"));
+    let failed = get(&api, LOG).await.1;
+    assert!(failed["text"].as_str().unwrap().contains("details in log"));
+    assert!(!failed.to_string().contains("PRIVATE"));
+    assert_eq!(
+        get(&api, &format!("{LOG}&session_id={id}")).await,
+        (200, result.clone())
+    );
+    assert_eq!(
+        get(
+            &api,
+            &format!("/v1/rurge/scripting/log?script_name=other&session_id={id}")
+        )
+        .await
+        .0,
+        404
+    );
+    for path in [
+        "/v1/rurge/scripting/log",
+        "/v1/rurge/scripting/log?script_name=+",
+        "/v1/rurge/scripting/log?script_name=job&session_id=PRIVATE",
+        "/v1/rurge/scripting/log?script_name=job&sessionId=00000000",
+        "/v1/rurge/scripting/log?script_name=job&script_name=PRIVATE",
+        "/v1/rurge/scripting/log?script_name=job&session_id=00000001&session_id=00000002",
+    ] {
+        let (status, body) = get(&api, path).await;
+        assert_eq!(status, 400, "{path}: {body}");
+        assert!(!body.to_string().contains("PRIVATE"));
+    }
     api.engine.stop_scripts().await;
 }
 

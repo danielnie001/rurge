@@ -1,6 +1,7 @@
 use super::api_client::ClientError;
 use super::control::{self, ControlArgs};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
+use rurge_api::ScriptLog;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -46,10 +47,10 @@ struct Script {
     cronexp: Option<String>,
 }
 
-fn field(text: &str) -> String {
+fn escaped(text: &str, keep_newlines: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() {
+        if c.is_control() && !(keep_newlines && c == '\n') {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -83,8 +84,8 @@ fn list(body: &Value, json: bool) -> Option<String> {
         };
         lines.push(format!(
             "{}\t{state}\t{}",
-            field(&script.kind),
-            field(&script.name)
+            escaped(&script.kind, false),
+            escaped(&script.name, false)
         ));
     }
     Some(lines.join("\n"))
@@ -96,6 +97,9 @@ fn rejected(status: u16, error: Option<&str>) -> ExitCode {
         (403, _) => "API access denied",
         (400, Some("wrong script type for this endpoint")) => "wrong script type, expected cron",
         (404, Some("no such script")) => "no such script",
+        (404, Some("no such script execution")) => {
+            "no retained execution for this script and session"
+        }
         (404, Some("no such endpoint")) => "scripting endpoint not found",
         (409, Some("skipped")) => "script skipped because it is already queued or running",
         (409, Some("disabled")) => "scripting is disabled",
@@ -125,41 +129,128 @@ fn print_output(output: &str) -> ExitCode {
     }
 }
 
+#[derive(Args)]
+pub struct LogArgs {
+    /// Exact name of a configured script
+    name: String,
+    /// Eight hexadecimal digits from $script.sessionID (default: latest start)
+    #[arg(long, value_name = "ID")]
+    session: Option<String>,
+    #[command(flatten)]
+    control: ControlArgs,
+    /// Print the session ID, log text and truncation flag as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn log(args: LogArgs) -> anyhow::Result<ExitCode> {
+    anyhow::ensure!(
+        !args.name.trim().is_empty(),
+        "script name must not be blank"
+    );
+    let mut path = format!(
+        "/v1/rurge/scripting/log?script_name={}",
+        url::form_urlencoded::byte_serialize(args.name.as_bytes()).collect::<String>()
+    );
+    let session = args.session.map(|id| id.to_ascii_lowercase());
+    if let Some(id) = &session {
+        anyhow::ensure!(
+            ScriptLog::valid_session_id(id),
+            "--session requires eight hexadecimal digits"
+        );
+        path.push_str("&session_id=");
+        path.push_str(id);
+    }
+    let client = control::client(&args.control)?;
+    let reply = control::block_on(client.get(&path))?;
+    Ok(finish(
+        reply,
+        Expected::Log {
+            name: args.name,
+            session,
+        },
+        args.json,
+    ))
+}
+
 pub fn run(cmd: ScriptCommand) -> anyhow::Result<ExitCode> {
-    let reply = match &cmd {
-        ScriptCommand::List { control, .. } => {
-            let client = control::client(control)?;
-            control::block_on(client.get("/v1/scripting"))?
+    match cmd {
+        ScriptCommand::List { control, json } => {
+            let client = control::client(&control)?;
+            let reply = control::block_on(client.get("/v1/scripting"))?;
+            Ok(finish(reply, Expected::List, json))
         }
         ScriptCommand::Run {
             control,
             name,
             wait_seconds,
-            ..
+            json,
         } => {
             anyhow::ensure!(!name.trim().is_empty(), "script name must not be blank");
-            let client = control::client(control)?;
+            let client = control::client(&control)?;
             let body = json!({ "script_name": name });
             let limit = Duration::from_secs(wait_seconds.get().into());
-            control::block_on(client.post_within("/v1/scripting/cron/evaluate", body, limit))?
+            let reply =
+                control::block_on(client.post_within("/v1/scripting/cron/evaluate", body, limit))?;
+            Ok(finish(reply, Expected::Run, json))
         }
-    };
+    }
+}
 
+enum Expected {
+    List,
+    Run,
+    Log {
+        name: String,
+        session: Option<String>,
+    },
+}
+
+impl Expected {
+    fn output(&self, body: Value, json: bool) -> Option<String> {
+        match self {
+            Self::List => list(&body, json),
+            Self::Run => {
+                let done = if json {
+                    r#"{"outcome":"done"}"#
+                } else {
+                    "done"
+                };
+                (body["outcome"] == "done").then(|| done.to_owned())
+            }
+            Self::Log { name, session } => {
+                body.as_object()?;
+                let log: ScriptLog = serde_json::from_value(body).ok()?;
+                if log.name != *name
+                    || !ScriptLog::valid_session_id(&log.session_id)
+                    || session.as_ref().is_some_and(|id| *id != log.session_id)
+                {
+                    return None;
+                }
+                if json {
+                    return serde_json::to_string(&log).ok();
+                }
+                let mut output = format!("[{}] {}\n", log.session_id, escaped(&log.name, false));
+                if log.text.is_empty() {
+                    output.push_str("No log output.");
+                } else {
+                    let text = log.text.strip_suffix('\n').unwrap_or(&log.text);
+                    output.push_str(&escaped(text, true));
+                }
+                if log.truncated {
+                    output.push_str("\n[truncated]");
+                }
+                Some(output)
+            }
+        }
+    }
+}
+
+fn finish(reply: Result<(u16, Value), ClientError>, expected: Expected, json: bool) -> ExitCode {
     match reply {
         Ok((200, body)) => {
-            let output = match cmd {
-                ScriptCommand::List { json, .. } => list(&body, json),
-                ScriptCommand::Run { json, .. } => {
-                    let done = if json {
-                        r#"{"outcome":"done"}"#
-                    } else {
-                        "done"
-                    };
-                    (body["outcome"] == "done").then(|| done.to_owned())
-                }
-            };
-            if let Some(output) = output {
-                return Ok(print_output(&output));
+            if let Some(output) = expected.output(body, json) {
+                return print_output(&output);
             }
             eprintln!("error: invalid script response (HTTP 200)");
         }
@@ -167,14 +258,14 @@ pub fn run(cmd: ScriptCommand) -> anyhow::Result<ExitCode> {
         Err(ClientError::BodyLost {
             status: status @ 200..=299,
         }) => eprintln!("error: incomplete response (HTTP {status})"),
-        Ok((status, body)) => return Ok(rejected(status, body["error"].as_str())),
-        Err(ClientError::BodyLost { status }) => return Ok(rejected(status, None)),
+        Ok((status, body)) => return rejected(status, body["error"].as_str()),
+        Err(ClientError::BodyLost { status }) => return rejected(status, None),
         Err(ClientError::BadBody(_)) => eprintln!("error: invalid JSON response"),
         Err(ClientError::Unreachable(_)) => eprintln!("error: cannot reach the rurge daemon"),
         Err(e @ ClientError::Timeout(_)) => eprintln!("error: {e}"),
     }
-    if matches!(cmd, ScriptCommand::Run { .. }) {
+    if matches!(expected, Expected::Run) {
         eprintln!("The run result is unknown. Check the script before retrying.");
     }
-    Ok(ExitCode::FAILURE)
+    ExitCode::FAILURE
 }

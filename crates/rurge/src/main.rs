@@ -39,6 +39,8 @@ enum Command {
     /// List configured scripts or run a cron script (needs http-api)
     #[command(subcommand)]
     Script(cli::script::ScriptCommand),
+    /// Read the log of one script execution (needs http-api)
+    ScriptLog(cli::script::LogArgs),
     /// Install or remove the automatic start of rurge
     Service(cli::service::ServiceArgs),
     /// Tools for the CA that MITM signs with
@@ -67,6 +69,7 @@ fn main() -> ExitCode {
         Command::Status(args) => cli::control::status(args),
         Command::Watch(command) => cli::watch::run(command),
         Command::Script(command) => cli::script::run(command),
+        Command::ScriptLog(args) => cli::script::log(args),
         Command::Service(args) => cli::service::run(args),
         Command::Mitm(args) => cli::mitm::run(args),
         Command::Module(args) => cli::module::run(args),

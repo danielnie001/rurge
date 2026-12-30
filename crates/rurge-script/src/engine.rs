@@ -331,7 +331,7 @@ pub(crate) struct RunState {
     pub(crate) report: Arc<Report>,
     pub(crate) timers: Rc<RefCell<TimerTable>>,
     pub(crate) helpers: Rc<RefCell<Option<PersistentHelpers>>>,
-    pub(crate) session_id: String,
+    pub(crate) session_id: Arc<str>,
     pub(crate) start_time_secs: f64,
     pub(crate) script: Arc<Script>,
     pub(crate) store: Arc<Store>,
@@ -481,7 +481,14 @@ impl Executor<ScriptJob> for QuickJs {
             return Outcome::Timeout;
         }
 
-        let session_id = next_session_id(&self.rng);
+        let mut bytes = [0u8; 4];
+        if self.rng.fill(&mut bytes).is_err() {
+            bytes = [0; 4];
+        }
+        let session_id = self
+            .logs
+            .recent
+            .start(&job.script.name, u32::from_be_bytes(bytes));
         let start_time_secs = current_unix_secs();
 
         let rt = match Runtime::new() {
@@ -587,17 +594,6 @@ fn resolve_script_text(job: &ScriptJob) -> Option<Arc<str>> {
             .map(|text| Arc::clone(text.as_arc()));
     }
     job.text.as_ref().map(Arc::clone)
-}
-
-fn next_session_id(rng: &SystemRandom) -> String {
-    let mut bytes = [0u8; 4];
-    if rng.fill(&mut bytes).is_err() {
-        return "00000000".to_string();
-    }
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3]
-    )
 }
 
 fn current_unix_secs() -> f64 {
