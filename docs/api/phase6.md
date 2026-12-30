@@ -287,3 +287,50 @@ rurge watch speed --remote 127.0.0.1:6171 --count 3 --json
 | 2 | 参数、连接配置或鉴权错误，包括 HTTP 401 和 403 |
 
 命令在出错时停止，错误写入标准错误流。与 [Surge CLI](https://manual.nssurge.com/tools/cli.html) 相比，rurge 通过 HTTP API 连接，使用 `--json` 输出速率字段，并提供 `--count`。
+
+<a id="script-cli"></a>
+
+## M6 脚本命令
+
+用 `script list` 查看运行中实例的脚本，用 `script run` 立即执行其中一条 cron。以下示例假设配置中的 `http-api` 指向正在运行的实例，且有一条名为 `nightly` 的 cron。
+
+```text
+rurge script list -c ./profile.conf
+rurge script list -c ./profile.conf --json
+rurge script run nightly -c ./profile.conf
+rurge script run nightly -c ./profile.conf --json --wait-seconds 90
+```
+
+`-c` 与 `--data-dir` 的用法和 `rurge status` 一样。启用 `http-api-tls` 时，用配置里的 CA 校验证书。也可以通过 `--remote 127.0.0.1:6171` 和环境变量 `RURGE_API_KEY` 连接明文 HTTP 实例。显式 `--key` 优先。只在可信连接上传输密钥。
+
+### 查看脚本
+
+`script list` 调用 [`GET /v1/scripting`](phase5.md)，按生效顺序列出所有脚本。三列用制表符分隔，分别是类型、脚本文本是否可用和名称。名称里的控制字符会被转义。没有脚本时显示 `No scripts configured.`。
+
+```text
+cron	available	nightly
+event	available	on start
+generic	unavailable	report
+```
+
+`available` 仅说明存在可用的脚本文本。脚本开关关闭时仍可查到它。加 `--json` 可以读取超时秒数、执行统计和 cron 表达式。下例中的脚本尚未执行。
+
+```json
+{"scripts":[{"name":"nightly","type":"cron","available":true,"timeout":5,"runs":{"queuedMs":0,"ranMs":0},"cronexp":"0 0 * * *"}]}
+```
+
+### 执行 cron
+
+`script run` 向 `/v1/scripting/cron/evaluate` 提交一次 `{"script_name":"nightly"}`。名称区分大小写，有空格时用引号括起。按[手册](https://manual.nssurge.com/tools/cli.html)只运行 cron。执行 event、generic 或模拟脚本可用本页 M1 的对应接口。
+
+命令收到 HTTP 200 且结果为 `done` 时打印 `done`。加 `--json` 输出 `{"outcome":"done"}`。可以再次运行 `script list --json` 查看累计的 `runs.done`。命令不输出脚本参数、正文、异常原文或传给 `$done` 的值。
+
+`--wait-seconds` 是 rurge 扩展，取正整数，默认 60。它只控制命令等待响应的时间。脚本按配置里的 `timeout` 运行，客户端断开后仍可能完成。若看到执行结果未知的提示，先核对运行次数或脚本产生的实际变化，再决定是否重试。命令不会自动重发。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 列表读取成功或脚本执行完成 |
+| 1 | 请求失败、结果无效或脚本未成功完成。常见的 400 表示类型不符，404 表示找不到名称或接口，409 表示脚本功能关闭或同名任务在途 |
+| 2 | 参数或连接配置错误、HTTP 401 或 403 |
+
+失败信息写到标准错误。服务端的其他状态见本页 M1。

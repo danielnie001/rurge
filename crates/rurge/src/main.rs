@@ -36,6 +36,9 @@ enum Command {
     /// Watch the running daemon (needs http-api)
     #[command(subcommand)]
     Watch(cli::watch::WatchCommand),
+    /// List configured scripts or run a cron script (needs http-api)
+    #[command(subcommand)]
+    Script(cli::script::ScriptCommand),
     /// Install or remove the automatic start of rurge
     Service(cli::service::ServiceArgs),
     /// Tools for the CA that MITM signs with
@@ -63,6 +66,7 @@ fn main() -> ExitCode {
         Command::Stop(args) => cli::control::stop(args),
         Command::Status(args) => cli::control::status(args),
         Command::Watch(command) => cli::watch::run(command),
+        Command::Script(command) => cli::script::run(command),
         Command::Service(args) => cli::service::run(args),
         Command::Mitm(args) => cli::mitm::run(args),
         Command::Module(args) => cli::module::run(args),

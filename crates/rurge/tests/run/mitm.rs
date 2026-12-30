@@ -70,6 +70,16 @@ fn status_and_stop_reach_an_api_served_over_https() {
         .success()
         .stdout("in 0 B/s, out 0 B/s\n");
 
+    rurge()
+        .args(["script", "list", "--json", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(&data)
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .success()
+        .stdout("{\"scripts\":[]}\n");
+
     // `--remote` names no profile and gets no CA, so it keeps to plain HTTP
     rurge()
         .args([

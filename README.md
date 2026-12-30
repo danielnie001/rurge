@@ -21,6 +21,8 @@ rurge（**Ru**st + Su**rge**）是一个用 Rust 编写的跨平台网络代理�
 
 ### 当前状态
 
+> **2026-12-30　阶段 6 / M6**　用 [`rurge script list -c ./profile.conf`](docs/api/phase6.md#script-cli) 查看运行中实例的脚本。用 `rurge script run nightly -c ./profile.conf` 立即执行名为 `nightly` 的 cron。两条命令都支持 `--json`。
+>
 > **2026-12-30　阶段 6 / M5**　用 [`rurge watch speed -c ./profile.conf`](docs/api/phase6.md#watch-speed) 连续查看下载和上传速率。加 `--count 3 --json` 可读取三行数据，每行包含以字节每秒计的 `in` 和 `out`。
 >
 > **2026-12-30　阶段 6 / M4**　[Prometheus 抓取配置与速率历史](docs/api/phase6.md#metrics)已在 Windows 验证。`GET /v1/metrics` 提供 10 项指标，`GET /v1/traffic/speed` 返回最近最多 60 个采样点。`GET /v1/traffic` 新增按网卡统计的字节数，未获取绑定信息时会推断出口。
@@ -35,7 +37,7 @@ rurge（**Ru**st + Su**rge**）是一个用 Rust 编写的跨平台网络代理�
 >
 > **2026-12-29　HTTP 脚本**　[应答尾部字段](docs/api/phase5.md#response-trailers)支持直接应答和 `requires-body=true` 的应答脚本。仅向 HTTP/2 客户端发送，开启抓包后也可以在 HTTP/1.1 详情中查看。
 >
-> **2026-12-28　阶段 5 / M5**　[本地验收记录](docs/acceptance/phase5-acceptance.md)列出七类脚本样本、模块快照和四项基准。保留核心版本 `22` 与脚本兼容版本 `5.7.0`。[第 31 次 CI](https://github.com/danielnie001/rurge/actions/runs/52499419997) 已在三平台通过，覆盖至阶段 6 / M3。[实机验收](docs/acceptance/phase5-manual.md)待完成。
+> **2026-12-28　阶段 5 / M5**　[本地验收记录](docs/acceptance/phase5-acceptance.md)列出七类脚本样本、模块快照和四项基准。保留核心版本 `22` 与脚本兼容版本 `5.7.0`。[第 32 次 CI](https://github.com/danielnie001/rurge/actions/runs/52700989098) 已在三平台通过，覆盖至阶段 6 / M5。[实机验收](docs/acceptance/phase5-manual.md)待完成。
 >
 > **2026-12-22　阶段 5 / M4b** 已在本地接入 QuickJS。脚本可用 `$httpClient` 和 `fetch` 发请求、通过 `$network` 和 `$utils` 读取信息、用 `$surge` 控制策略，并向 `notification` 事件脚本发送通知。具体接口和 WebAPI 子集见[脚本参考](docs/api/phase5.md)。
 

@@ -820,3 +820,18 @@ cargo test --locked -j 4 --workspace --test cli -- watch_speed status_and_stop_r
 - 持续输出测试启动临时守护进程，等到第一行显示空闲速率，再经代理下载 4096 字节正文。收到有效流量后关闭输出管道，检查命令正常退出。[HTTPS 测试](../crates/rurge/tests/run/mitm.rs)使用临时证书和带 `http-api-tls` 的配置文件。
 - 单独复查慢请求时，用临时回环服务器保持第一轮请求 2.25 秒，在这段时间检查没有第二个连接。第二次应答后的半秒内不应立刻收到第三次请求。依次返回三组不同的数值，用 `--count 3 --json` 核对输出顺序。
 - Windows 下复查 Ctrl+C 时，为测试进程创建独立的隐藏控制台。确认控制台只包含本次测试的进程，再分别在服务器尚未回复和第一行已经输出时发送 Ctrl+C。两次都应在请求超时前以 0 退出，且不多输出一行。
+
+### 阶段 6 M6　脚本命令
+
+在仓库根目录运行以下命令，覆盖 [`script list` 和 `script run`](api/phase6.md#script-cli) 及配置文件中的 HTTPS 连接。
+
+```text
+cargo test --locked -j 4 --workspace --test cli -- run::script_cli:: status_and_stop_reach_an_api_served_over_https
+```
+
+- [脚本命令测试](../crates/rurge/tests/run/script_cli.rs)启动临时守护进程。列出带中文和空格的脚本名，按名执行后读取脚本存储中的 `http-api` 和 cron 表达式，核对列表里的 `runs.done` 为 1。
+- 改变名称大小写、运行抛出异常的脚本、关闭脚本功能分别应收到 404、422、409。重新启用并把原来的 cron 重载为同名 event。列表应同步变化，执行应收到 400。
+- 回环 HTTP 服务检查请求次数和密钥来源。覆盖无脚本、缺少脚本文本、控制字符、引号、反斜线、非法参数、损坏的列表和执行应答。对额外字段和服务端错误原文设置标记，检查输出没有该标记。
+- 用 `--wait-seconds 1` 请求延迟 4 秒才应答的接口，检查退出码为 1、结果未知且只有一次请求。[HTTPS 测试](../crates/rurge/tests/run/mitm.rs)在临时目录生成 CA，使用 `-c` 确认空列表为 `{"scripts":[]}`。
+- 另行检查默认等待时限时，在临时目录通过 `rurge_process()` 执行 `script run`，回环服务核对请求正文仅含原样的 `script_name`，延迟 5.5 秒再返回 `{"outcome":"done"}`。这一延迟超过普通查询的 5 秒时限，执行仍应成功。再分别返回 200、403、500，声明 18 字节的正文但仅写一个左花括号后断开，退出码应依次为 1、2、1。每轮只应有一次 POST。
+- 实例超时复查用本地 cron，配置 `timeout=12`，脚本写成 `setTimeout(() => $done(), 5500);`。等临时守护进程报告 API 地址后，用 `--wait-seconds 1` 执行。命令应提示结果未知，此时再单独运行同名脚本应收到 409。轮询列表直至 `runs.done` 为 1，再按默认等待时间运行一次，计数应变成 2。传错误密钥运行应退出 2，计数保持为 2。

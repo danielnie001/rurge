@@ -568,6 +568,7 @@ flowchart LR
 - **2026-12-29，M3**　FR-SCR-04 的 [`$httpAPI`](api/phase6.md#script-http-api) 复用 FR-OBS-02 的部分 JSON 接口，无需开启 HTTP 监听。按脚本来源限制可用路径，阻止再次触发脚本。
 - **2026-12-30，M4**　FR-OBS-02、05 已提供 [Prometheus 指标、网卡流量和速率历史](api/phase6.md#metrics)。Windows 本机已用 Prometheus 抓取全部 10 项指标。网卡归属优先采用首跳实际绑定，缺少绑定信息时按回环、默认网卡或未知处理。
 - **2026-12-30，M5**　FR-OBS-04、08 的 [`rurge watch speed`](api/phase6.md#watch-speed) 已支持实时上传和下载速率、逐行 JSON、指定行数及旧版流量接口。交互模式及其他诊断命令仍按清单 10.3 继续。
+- **2026-12-30，M6**　FR-OBS-04、FR-SCR-08 的[脚本命令](api/phase6.md#script-cli)已接入运行中实例。`rurge script list` 列出当前配置的脚本，`rurge script run <名称>` 立即执行指定 cron。两条命令都支持 `--json`。
 
 ### 阶段 7：网关与服务端能力
 

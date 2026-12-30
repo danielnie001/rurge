@@ -3178,6 +3178,7 @@ mod run {
     /// `http-api-tls` end to end (M2c): the API over HTTPS, and what a start
     /// with no usable CA does.
     mod mitm;
+    mod script_cli;
     mod watch;
 
     struct Daemon {

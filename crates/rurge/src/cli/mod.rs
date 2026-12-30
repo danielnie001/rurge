@@ -10,6 +10,7 @@ pub mod pinger;
 pub mod rule;
 pub mod run;
 pub mod runtime;
+pub mod script;
 pub mod service;
 pub mod sysproxy;
 pub mod watch;
