@@ -498,18 +498,18 @@ fn open_socket(
     opts: &SocketOpts,
     hook: &dyn SocketHook,
     fallback_logged: &AtomicBool,
-) -> io::Result<socket2::Socket> {
+) -> io::Result<(socket2::Socket, Option<String>)> {
     let socket = new_socket(family, kind, opts, hook)?;
     if bind_policy_interface(&socket, family, opts, hook, fallback_logged)? {
-        return Ok(socket);
+        return Ok((socket, opts.interface.clone()));
     }
-    let Some(dst) = dst else {
-        return Ok(socket);
-    };
-    if let Some(interface) = hook.egress(dst)? {
+    if let Some(dst) = dst
+        && let Some(interface) = hook.egress(dst)?
+    {
         bind_egress(&socket, family, dst, &interface, hook)?;
+        return Ok((socket, Some(interface)));
     }
-    Ok(socket)
+    Ok((socket, None))
 }
 
 /// The unspecified address of `family`, port 0.
@@ -536,8 +536,8 @@ async fn connect_one(
     opts: &SocketOpts,
     hook: &dyn SocketHook,
     fallback_logged: &AtomicBool,
-) -> io::Result<TcpStream> {
-    let socket = open_socket(
+) -> io::Result<(TcpStream, Option<String>)> {
+    let (socket, interface) = open_socket(
         Family::of(&addr.ip()),
         Some(addr.ip()),
         socket2::Type::STREAM,
@@ -551,7 +551,7 @@ async fn connect_one(
         .await?;
     let _ = stream.set_nodelay(true);
     crate::socket::keep_alive(&stream);
-    Ok(stream)
+    Ok((stream, interface))
 }
 
 /// `host:port` the way it is dialled: an IPv6 literal goes in brackets.
@@ -615,7 +615,7 @@ impl DirectConnector {
         family: Family,
         dst: Option<IpAddr>,
     ) -> io::Result<std::net::UdpSocket> {
-        let socket = open_socket(
+        let (socket, _) = open_socket(
             family,
             dst,
             socket2::Type::DGRAM,
@@ -666,7 +666,7 @@ impl Connector for DirectConnector {
                 self.hook.clone(),
                 self.fallback_logged.clone(),
             );
-            let stream = race(with_port(primary), with_port(secondary), move |addr| {
+            let (stream, interface) = race(with_port(primary), with_port(secondary), move |addr| {
                 let (socket_opts, hook, logged) =
                     (socket_opts.clone(), hook.clone(), logged.clone());
                 async move { connect_one(addr, &socket_opts, hook.as_ref(), &logged).await }
@@ -676,6 +676,7 @@ impl Connector for DirectConnector {
             // in a task of its own, where no trail is followed
             if let Ok(peer) = stream.peer_addr() {
                 crate::trail::connected(peer);
+                crate::trail::bound(peer, interface);
             }
             Ok(Box::new(stream) as BoxedStream)
         }))
@@ -688,7 +689,7 @@ impl Connector for DirectConnector {
     ) -> BoxFuture<'a, io::Result<BoxedDatagram>> {
         Box::pin(within(target, opts.timeout, async move {
             let addr = self.udp_peer(target).await?;
-            let socket = open_socket(
+            let (socket, interface) = open_socket(
                 Family::of(&addr.ip()),
                 Some(addr.ip()),
                 socket2::Type::DGRAM,
@@ -699,6 +700,8 @@ impl Connector for DirectConnector {
             make_room(&socket);
             socket.connect(&addr.into())?;
             let socket = UdpSocket::from_std(socket.into())?;
+            // The owner of the UDP flow publishes its far end separately.
+            crate::trail::bound(addr, interface);
             Ok(Box::new(DirectDatagram {
                 socket,
                 family: Family::of(&addr.ip()),
@@ -1465,6 +1468,42 @@ mod tests {
         assert_eq!(hook.calls(), ["bind policy0 V4"]);
     }
 
+    #[tokio::test]
+    async fn metrics_use_the_successfully_bound_interface_for_tcp_and_udp() {
+        let (_listener, port) = listener().await;
+        let hook = Arc::new(EgressHook::default());
+        hook.refuse("gone0");
+        hook.answer(Egress::Interface("fallback0".into()));
+        let connector = DirectConnector::with_opts(
+            Arc::new(SystemResolve),
+            SocketOpts {
+                interface: Some("gone0".into()),
+                allow_other_interface: true,
+                ..SocketOpts::default()
+            },
+            hook.clone(),
+        );
+        let opts = ConnectOpts::default();
+        let target = Target::new(HostName::parse("127.0.0.1"), port);
+        let trail = Trail::new();
+        let _stream = trail
+            .follow(connector.connect(&target, &opts))
+            .await
+            .unwrap();
+        assert_eq!(trail.interface().as_deref(), Some("fallback0"));
+        trail.clear_peer();
+        assert!(trail.interface().is_none());
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = server.local_addr().unwrap();
+        let target = Target::new(HostName::parse("127.0.0.1"), peer.port());
+        let _flow = trail
+            .follow(connector.connect_udp(&target, &opts))
+            .await
+            .unwrap();
+        trail.set_peer(peer);
+        assert_eq!(trail.interface().as_deref(), Some("fallback0"));
+    }
+
     /// `allow-other-interface` gives up the policy's `interface` but not the
     /// binding: the socket takes the egress the hook answers. Not binding at
     /// all would send it into the virtual adapter (M4 plan P2).
@@ -1967,7 +2006,7 @@ mod tests {
     #[tokio::test]
     async fn a_direct_connection_keeps_itself_alive() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stream = connect_one(
+        let (stream, _) = connect_one(
             listener.local_addr().unwrap(),
             &SocketOpts::default(),
             &NoopSocketHook,

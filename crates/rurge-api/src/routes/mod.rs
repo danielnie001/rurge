@@ -3,6 +3,7 @@ pub mod dns;
 pub mod features;
 pub mod geoip;
 pub mod log;
+pub mod metrics;
 pub mod misc;
 pub mod mitm;
 pub mod modules;

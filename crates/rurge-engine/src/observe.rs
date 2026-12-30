@@ -6,7 +6,7 @@ use rurge_config::HostName;
 use rurge_config::rule::ProtocolKind;
 use rurge_config::session::{ListenerKind, Transport};
 use rurge_inbound::{ProcessSlot, SessionHandle, SessionOutcome};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -256,6 +256,19 @@ impl RequestLog {
             .collect()
     }
 
+    /// Take both sides of the handoff under the same lock as `record_finished`.
+    /// Do not copy full request records (including URLs) to scrape counters.
+    pub fn snapshot_traffic(&self, traffic: &TrafficStats) -> (usize, TrafficBreakdown) {
+        let active = self.prune_and_lock();
+        let mut snapshot = traffic.finished_breakdown();
+        let mut count = 0;
+        for handle in active.values().filter_map(Weak::upgrade) {
+            count += 1;
+            snapshot.add(&handle, handle.bytes());
+        }
+        (count, snapshot)
+    }
+
     /// In-flight requests (bytes are live), newest first.
     pub fn active(&self) -> Vec<RequestRecord> {
         self.prune_and_lock()
@@ -313,7 +326,43 @@ pub struct TrafficTotals {
     pub down: u64,
 }
 
-/// Cumulative up/down byte counters (global, per listener kind, per policy)
+/// Session bytes by final policy and egress interface, sorted by label.
+#[derive(Clone, Default)]
+pub struct TrafficBreakdown {
+    pub policy: BTreeMap<String, TrafficTotals>,
+    pub interface: BTreeMap<String, TrafficTotals>,
+}
+
+impl TrafficBreakdown {
+    fn add(&mut self, h: &SessionHandle, (up, down): (u64, u64)) {
+        let add = |total: &mut TrafficTotals| {
+            total.up += up;
+            total.down += down;
+        };
+        if let Some(policy) = h
+            .policy_chain()
+            .into_iter()
+            .rev()
+            .find(|p| !p.starts_with('!'))
+        {
+            add(self.policy.entry(policy).or_default());
+        }
+        let interface = h
+            .trail()
+            .interface()
+            .unwrap_or_else(|| "unknown".to_string());
+        add(self.interface.entry(interface).or_default());
+    }
+}
+
+/// One sample per tick. Missed ticks do not synthesize traffic or zeroes.
+#[derive(Default)]
+struct SpeedSamples {
+    previous: (u64, u64),
+    history: VecDeque<TrafficTotals>,
+}
+
+/// Cumulative bytes (global, per listener kind, per policy and per interface)
 /// plus a per-second rate derived from successive [`TrafficStats::sample`] calls.
 pub struct TrafficStats {
     up: AtomicU64,
@@ -324,11 +373,8 @@ pub struct TrafficStats {
     socks_down: AtomicU64,
     tun_up: AtomicU64,
     tun_down: AtomicU64,
-    per_policy: Mutex<HashMap<String, (u64, u64)>>,
-    // rate sampling: last cumulative-plus-active reading and the last delta
-    last_sample: Mutex<(u64, u64)>,
-    rate_up: AtomicU64,
-    rate_down: AtomicU64,
+    breakdown: Mutex<TrafficBreakdown>,
+    samples: Mutex<SpeedSamples>,
 }
 
 impl Default for TrafficStats {
@@ -349,10 +395,8 @@ impl TrafficStats {
             socks_down: AtomicU64::new(0),
             tun_up: AtomicU64::new(0),
             tun_down: AtomicU64::new(0),
-            per_policy: Mutex::new(HashMap::new()),
-            last_sample: Mutex::new((0, 0)),
-            rate_up: AtomicU64::new(0),
-            rate_down: AtomicU64::new(0),
+            breakdown: Mutex::new(TrafficBreakdown::default()),
+            samples: Mutex::new(SpeedSamples::default()),
         }
     }
 
@@ -376,20 +420,13 @@ impl TrafficStats {
             }
             // Not listeners: `Internal` is the DNS pipeline's own sessions,
             // `Forward` arrives later. They count towards the global and
-            // per-policy totals only, never into a listener bucket.
+            // per-policy and interface totals, never into a listener bucket.
             ListenerKind::Internal | ListenerKind::Forward => {}
         }
-        if let Some(policy) = h
-            .policy_chain()
-            .into_iter()
-            .rev()
-            .find(|p| !p.starts_with('!'))
-        {
-            let mut m = self.per_policy.lock().expect("per-policy traffic");
-            let e = m.entry(policy).or_insert((0, 0));
-            e.0 += up;
-            e.1 += down;
-        }
+        self.breakdown
+            .lock()
+            .expect("traffic breakdown")
+            .add(h, (up, down));
     }
 
     /// Cumulative bytes across all finished sessions.
@@ -422,36 +459,51 @@ impl TrafficStats {
         ]
     }
 
+    /// Finished sessions only, with both dimensions taken at the same instant.
+    pub fn finished_breakdown(&self) -> TrafficBreakdown {
+        self.breakdown.lock().expect("traffic breakdown").clone()
+    }
+
     /// Cumulative bytes broken down by policy name, sorted by name.
     pub fn by_policy(&self) -> Vec<(String, u64, u64)> {
-        let mut v: Vec<_> = self
-            .per_policy
+        self.breakdown
             .lock()
-            .expect("per-policy traffic")
+            .expect("traffic breakdown")
+            .policy
             .iter()
-            .map(|(k, (u, d))| (k.clone(), *u, *d))
-            .collect();
-        v.sort_by(|a, b| a.0.cmp(&b.0));
-        v
+            .map(|(k, bytes)| (k.clone(), bytes.up, bytes.down))
+            .collect()
     }
 
     /// Records one rate sample from a consistent total (finished + in-flight);
     /// rate is the non-negative delta since the previous sample.
     pub fn sample(&self, total: (u64, u64)) {
-        let mut last = self.last_sample.lock().expect("rate sample");
-        self.rate_up
-            .store(total.0.saturating_sub(last.0), Ordering::Relaxed);
-        self.rate_down
-            .store(total.1.saturating_sub(last.1), Ordering::Relaxed);
-        *last = total;
+        let mut samples = self.samples.lock().expect("rate samples");
+        let previous = std::mem::replace(&mut samples.previous, total);
+        if samples.history.len() == 60 {
+            samples.history.pop_front();
+        }
+        samples.history.push_back(TrafficTotals {
+            up: total.0.saturating_sub(previous.0),
+            down: total.1.saturating_sub(previous.1),
+        });
     }
 
     /// Bytes per second from the last two samples.
     pub fn rate(&self) -> (u64, u64) {
-        (
-            self.rate_up.load(Ordering::Relaxed),
-            self.rate_down.load(Ordering::Relaxed),
-        )
+        let samples = self.samples.lock().expect("rate samples");
+        samples.history.back().map_or((0, 0), |s| (s.up, s.down))
+    }
+
+    /// Last 60 samples, oldest first. Read both directions together.
+    pub fn rate_history(&self) -> Vec<TrafficTotals> {
+        self.samples
+            .lock()
+            .expect("rate samples")
+            .history
+            .iter()
+            .copied()
+            .collect()
     }
 }
 
@@ -922,6 +974,23 @@ mod tests {
     }
 
     #[test]
+    fn traffic_speed_history_keeps_only_the_latest_sixty_paired_deltas() {
+        let t = TrafficStats::new();
+        assert!(t.rate_history().is_empty());
+        let mut total = 0;
+        for i in 1..=63 {
+            total += i;
+            t.sample((total, 2 * total));
+        }
+        let history = t.rate_history();
+        assert_eq!(history.len(), 60);
+        assert_eq!(history[0], TrafficTotals { up: 4, down: 8 });
+        assert_eq!(history[59], TrafficTotals { up: 63, down: 126 });
+        assert_eq!(t.rate(), (63, 126));
+        assert_eq!(t.rate_history(), history);
+    }
+
+    #[test]
     fn rate_is_the_delta_between_samples() {
         let t = TrafficStats::new();
         // total (finished + active) = 1000 on the first sample
@@ -989,6 +1058,13 @@ mod tests {
                 let first = log.snapshot_bytes(&traffic);
                 barrier.wait();
                 assert_eq!(first, expected, "inconsistent snapshot");
+                let check_labels = || {
+                    let (_, snapshot) = log.snapshot_traffic(&traffic);
+                    for bytes in [snapshot.policy["DIRECT"], snapshot.interface["unknown"]] {
+                        assert_eq!((bytes.up, bytes.down), expected);
+                    }
+                };
+                check_labels();
                 let mut reads = 1u64;
                 while !stop.load(Ordering::Relaxed) {
                     assert_eq!(
@@ -996,6 +1072,7 @@ mod tests {
                         expected,
                         "inconsistent snapshot"
                     );
+                    check_labels();
                     reads += 1;
                 }
                 reads

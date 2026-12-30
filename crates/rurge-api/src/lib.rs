@@ -129,7 +129,15 @@ fn script_routes() -> Router<App> {
 fn router(key: String, ctx: ApiContext) -> (Router, Arc<dyn ScriptApi>) {
     let app = shared(ctx);
     let scripts = script_api::attach(app.clone());
+    let auth = Arc::new(auth::AuthState::new(key));
+    let metrics = {
+        let auth = auth.clone();
+        let engine = app.engine.clone();
+        move || routes::metrics::metrics(engine, auth.active_bans(std::time::Instant::now()))
+    };
     let network = script_routes()
+        .route("/v1/metrics", get(metrics))
+        .route("/v1/traffic/speed", get(routes::traffic::speed))
         .route("/v1/rurge/http", get(routes::rurge_http::http))
         .route("/v1/rurge/capture", get(routes::capture::status))
         .route("/v1/rurge/capture/sessions", get(routes::capture::sessions))
@@ -174,10 +182,7 @@ fn router(key: String, ctx: ApiContext) -> (Router, Arc<dyn ScriptApi>) {
         .route("/v1/stop", post(routes::misc::stop))
         .fallback(routes::misc::not_found)
         .method_not_allowed_fallback(routes::misc::method_not_allowed)
-        .layer(middleware::from_fn_with_state(
-            Arc::new(auth::AuthState::new(key)),
-            auth::require_key,
-        ))
+        .layer(middleware::from_fn_with_state(auth, auth::require_key))
         .route("/panels", get(panels::page))
         .route("/panels/app.js", get(panels::app))
         .route("/panels/style.css", get(panels::style))

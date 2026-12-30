@@ -83,6 +83,8 @@ rurge 在 `[General] http-api = <key>@<ip>:<port>` 指定的地址上提供 Surg
 
 `total` 统计所有会话，包括仍在进行中的会话与 rurge 自己的内部 DNS 拨号（与 `inCurrentSpeed` / `outCurrentSpeed` 同源，长传输期间不会出现「总量 0 但速度非 0」）；`connector` 与 `listener` 只统计已结束的会话，且 `listener` 在阶段 1 只有 `http` / `socks5` 两项。因此这三个层级不应相互对得上，不要拿它们互相校验。阶段 3 / M3b 起 `listener` 另有第三个键 `tun`（一直在，虚拟网卡的会话结束之前为 0；上面的例子和"只有 `http` / `socks5` 两项"写的是阶段 1 的样子），形状与读法见 `docs/api/phase3.md` 的「M3b　虚拟网卡的 UDP、ICMP 与引擎」一节。
 
+阶段 6 / M4 新增 `interface` 对象，按出口网卡统计已结束的会话。网卡推断方式和包含进行中会话的指标见[指标与速率历史](phase6.md#metrics)。
+
 ### Cache
 
 ```json

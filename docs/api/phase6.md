@@ -188,3 +188,66 @@ $httpAPI("GET", "/v1/outbound", {}, result => {
 | 仅本地文件 | POST | `/v1/outbound/global`、`/v1/requests/kill`、`/v1/dns/flush`、`/v1/policies/test` |
 
 未列出的入口不提供给脚本，包括配置原文、抓包内容、系统代理开关、模块安装、重载和停机。为避免等待当前脚本占用的工作线程，不能在脚本里通过该接口再次执行脚本、读取或刷新面板。
+
+<a id="metrics"></a>
+
+## M4　Prometheus 指标与速率历史
+
+`GET /v1/metrics` 和 `GET /v1/traffic/speed` 使用与其他外部 HTTP / HTTPS 接口相同的密钥和封禁规则，均未开放给脚本的 `$httpAPI`。指标请求成功时返回 [Prometheus 文本](https://prometheus.io/docs/instrumenting/exposition_formats/)（`text/plain; version=0.0.4; charset=utf-8`），鉴权错误仍返回 JSON。
+
+### 接入 Prometheus
+
+以下[抓取配置](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)已在 Prometheus 3.17.0 验证。将目标端口换成 rurge 的 HTTP API 端口，在配置文件旁创建仅供 Prometheus 读取的 `rurge.key`，内容为一行 API 密钥。使用 HTTPS 时在同一任务设置 `scheme: https` 和相应的证书信任配置。
+
+```yaml
+scrape_configs:
+  - job_name: rurge
+    metrics_path: /v1/metrics
+    http_headers:
+      X-Key:
+        files: ['rurge.key']
+    static_configs:
+      - targets: ['127.0.0.1:6171']
+```
+
+接口也接受 `?x-key=...`。查询值按原文匹配，建议仅用 URL 安全字符。请求 URL 可能进入日志，优先使用请求头。密钥还可以操作其他控制接口，访问指标的权限不能单独授予。
+
+### 指标含义
+
+名称和方向对照 [Surge HTTP API](https://manual.nssurge.com/tools/http-api.html)。下表前六项为 gauge，其余为 counter。
+
+| 指标 | rurge 的取值 |
+| --- | --- |
+| `surge_build_info{version,build,system}` | 恒为 1。前两个标签与脚本共用兼容版本 `5.7.0` 和构建号 `5007000`，系统为编译目标，如 `windows` |
+| `surge_uptime_seconds` | 引擎启动至今的秒数，按单调时钟计算 |
+| `surge_memory_bytes` | 进程驻留物理内存的字节数，读取失败返回 `NaN` |
+| `surge_active_requests` | 正在处理的会话数 |
+| `surge_dns_cache_entries` | 当前 DNS 缓存条目数 |
+| `surge_active_bans` | 当前 API 监听器上因鉴权失败仍在封禁期的来源数 |
+| `surge_interface_in_bytes_total{interface}` | 按网卡累计下载字节 |
+| `surge_interface_out_bytes_total{interface}` | 按网卡累计上传字节 |
+| `surge_policy_in_bytes_total{policy}` | 按策略累计下载字节 |
+| `surge_policy_out_bytes_total{policy}` | 按策略累计上传字节 |
+
+刚启动且没有会话时，抓取结果包含六个状态值。四个字节计数只有 `HELP` 和 `TYPE` 声明，等出现对应的策略或网卡才有样本。计数包括进行中的会话，结束时只结算一次。重载配置保留字节计数和速率历史，重启引擎后重新开始。
+
+按策略查看最近五分钟平均下载速度可查询 `rate(surge_policy_in_bytes_total[5m])`。策略和网卡是同一批流量的两个维度，不能将两者相加。
+
+- 策略取会话策略链末尾的实际策略，跳过以 `!` 开头的失败记录。尚无策略的会话不产生策略样本。
+- 网卡优先采用首跳连接成功绑定的出口，包括策略指定网卡不可用时成功绑定的备用出口。未取得绑定信息时，回环连接记为 `loopback`，其他连接按首跳的地址族查询会话开始时的默认网卡，再取主网卡。无法判断时记为 `unknown`。复用连接、策略路由或网络切换时推断可能有偏差。字节来自引擎会话，范围不含其他进程或额外的协议封装开销。
+- `GET /v1/traffic` 增加 `interface` 对象，如 `{"loopback":{"in":4193,"out":82}}`。它与 `connector`、`listener` 一样只汇总已结束的会话。`total` 仍含进行中的会话。
+
+### 读取速率
+
+`GET /v1/traffic/speed` 是项目手册基线之后新增的接口（Surge Mac 6.13.0、iOS 6.1.0 起）。一次请求即可读取整个引擎的当前速度和最近最多 60 个采样点。
+
+```json
+{
+  "in": 4193,
+  "out": 82,
+  "downloadSpeedHistory": [0, 4193],
+  "uploadSpeedHistory": [0, 82]
+}
+```
+
+`in` 是下载，`out` 是上传，单位为字节每秒。两列历史从旧到新排列，末项分别等于当前值。首次采样前是两个空数组，当前值均为 0。复用现有的每秒采样，读取接口不会触发采样。休眠等原因错过的采样不补点，恢复后的首个值是距离上次采样的字节增量。

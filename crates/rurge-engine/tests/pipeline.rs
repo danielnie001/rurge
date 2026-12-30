@@ -1028,6 +1028,7 @@ async fn the_traffic_sampler_does_not_make_up_for_missed_seconds() {
     tokio::time::advance(Duration::from_secs(30)).await;
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(engine.traffic().rate(), (1000, 0));
+    assert_eq!(engine.traffic().rate_history().len(), 2);
 }
 
 /// A policy naming a protocol rurge does not implement rejects, and says so

@@ -644,6 +644,11 @@ impl Resolver {
         self.cache.snapshot()
     }
 
+    /// Count the same entries as the API cache view without copying names or addresses.
+    pub fn cache_entries(&self) -> usize {
+        self.cache.len()
+    }
+
     pub fn flush(&self) {
         self.cache.flush();
         // rebuilt from the servers of the moment by the next lookup

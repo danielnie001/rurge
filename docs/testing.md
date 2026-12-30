@@ -788,3 +788,20 @@ cargo test --locked -j 4 --workspace --test api --test cli -- script_http_api
 - 浏览器复查使用[面板脚本示例](api/phase6.md#script-http-api)、一次性密钥和回环监听器。连接 `/panels`，在外部用鉴权的 `POST /v1/outbound` 将模式从 `rule` 切换到 `direct` 再切回。每次点击刷新，核对面板内容与当前模式一致。浏览器只访问临时守护进程。
 
 复查大小限制时，用 ASCII 字符填充 `GET /v1/outbound` 的查询参数和 `POST /v1/outbound` 对象的额外字段。按完整 URI 和序列化后 JSON 的字节数计算，分别在 8192 和 1048576 字节处验证成功，再各增加一个字节验证失败。另在临时配置的 `FINAL` 之前加入 18000 条不同的回环地址 `IP-CIDR` 拒绝规则。外部鉴权读取 `/v1/rules` 的响应超过 1 MiB 时，本地脚本应收到 `API response too large`，随后仍能查询流量。
+
+### 阶段 6 / M4　Prometheus 与速率历史
+
+从仓库根目录运行以下用例。Prometheus 和第三方面板只用于后面的手工验证。
+
+```text
+cargo test --locked -j 4 --workspace --test api -- metrics_ traffic_ script_http_api_rejects
+cargo test --locked -j 4 --workspace --lib -- policy_names_are_escaped metrics_use_ traffic_speed_history snapshot_bytes
+cargo test --locked -j 4 --workspace --test pipeline -- the_traffic_sampler_does_not_make_up_for_missed_seconds
+```
+
+- 接口测试用回环 DNS、源站和 API 验证密钥、封禁、缓存变化和驻留内存。用未发完的 HTTP 请求保持隧道活跃，断开后再次抓取，检查同一段上传仅计一次。另用 4096 字节响应体核对下载方向及 `/v1/traffic` 的网卡统计。
+- 网卡测试分别检查 TCP 和 UDP 的绑定回退及按首跳地址族选取默认网卡。采样测试输入 63 对累计值，仅保留第 4 至 63 个增量。暂停时钟跳过 30 秒，历史只增加一个点。并发测试在会话结算时反复读取总量和两种分组计数。
+- 实际抓取使用 [Prometheus 和 promtool](https://prometheus.io/download/) 3.17.0。在临时目录通过 CLI 测试的 `rurge_process()` 和 `rurge_run()` 启动守护进程，使用一次性 API 密钥、基于文件的系统代理后端、`--no-network` 及 `FINAL,DIRECT`。所有服务监听 `127.0.0.1:0`。等启动日志报告就绪，先验证空闲引擎返回 6 个状态样本和 10 个类型声明，再经 HTTP 代理请求回环源站上的 4096 字节响应体。
+- 将带 `X-Key` 的 `GET /v1/metrics` 原始响应体交给 `promtool check metrics`。按[示例](api/phase6.md#metrics)配置抓取，换成实际 API 端口，间隔设为 1 秒，超时 900 毫秒。运行 `promtool check config prometheus.yml` 后，以 `--web.listen-address=127.0.0.1:0`、临时数据目录及这份配置启动 Prometheus。
+- 在日志公布的查询端口等到 `up{job="rurge"}` 为 1，查询 `{job="rurge",__name__=~"surge_.*"}`。检查十个不同的指标名、`DIRECT` 和 `loopback` 的下载计数，并对照流量接口。重载配置后重复原请求，下载计数应至少是之前的两倍。另用查询参数 `x-key` 和一次性密钥验证一次。
+- 按[面板调研](reports/2026-12-29-phase6-dashboard-survey.md)固定的提交，使用未修改的 [Kunkun 响应校验](https://github.com/kunkunsh/kunkun-ext-surge-dashboard/blob/5d879d9756294f5e23aed145748ddd1eea9c41c2/packages/contract/src/schemas.ts)和锁定的 Zod 3.25.76。将实测的 `/v1/traffic` 和 `/v1/traffic/speed` JSON 分别交给 `TrafficResponseSchema.parse` 与 `TrafficSpeedResponseSchema.parse`。这一步只检查响应结构。

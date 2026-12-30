@@ -1338,6 +1338,8 @@ async fn script_http_api_rejects_recursion_and_private_data_with_fixed_errors() 
             ["POST", "/v1/outbound", {mode:"PRIVATE"}, "API request failed"],
             ["GET", "/v1/policies/detail", {policy_name:"DIRECT"}, blocked],
             ["GET", "/v1/modules", {}, blocked],
+            ["GET", "/v1/metrics", {}, blocked],
+            ["GET", "/v1/traffic/speed", {}, blocked],
             ["GET", "/v1/requests/recent", {}, blocked],
             ["GET", "/v1/profiles/current?sensitive=1", {}, blocked],
             ["GET", "/v1/rurge/capture/entries/1", {}, blocked],
@@ -2431,6 +2433,129 @@ async fn the_request_records_carry_the_three_new_keys() {
 }
 
 #[tokio::test]
+async fn metrics_are_authenticated_prometheus_text_and_share_the_api_ban() {
+    let api = api().await;
+    let path = "/v1/metrics";
+    let query = format!("{path}?x-key={KEY}");
+    for (uri, key) in [(path, Some(KEY)), (query.as_str(), None)] {
+        let (status, content_type, bytes) = call_raw(api.addr, "GET", uri, key, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(content_type, "text/plain; version=0.0.4; charset=utf-8");
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(body.ends_with('\n') && !body.contains('\r') && !body.contains(KEY));
+        assert!(body.lines().any(|s| s == "# TYPE surge_build_info gauge"));
+        assert!(body.contains(&format!(
+            "surge_build_info{{version=\"5.7.0\",build=\"5007000\",system=\"{}\"}} 1\n",
+            std::env::consts::OS,
+        )));
+    }
+    assert_eq!(post(&api, path, json!({})).await.0, 405);
+    for _ in 0..BAN_FAILURES {
+        let (status, content_type, _) = call_raw(api.addr, "GET", path, None, None).await;
+        assert_eq!(status, 401);
+        assert_eq!(content_type, "application/json");
+    }
+    assert_eq!(get(&api, path).await.0, 403);
+    assert_eq!(get(&api, "/v1/traffic").await.0, 403);
+}
+
+#[tokio::test]
+async fn metrics_report_the_running_engine_and_the_live_dns_cache() {
+    let api = api().await;
+    let initial = scrape(&api).await;
+    assert!(initial.contains("surge_active_requests 0\n"));
+    assert!(initial.contains("surge_active_bans 0\n"));
+    assert!(initial.contains("surge_dns_cache_entries 0\n"));
+    let value = |text: &str, prefix: &str| {
+        text.lines()
+            .find_map(|s| s.strip_prefix(prefix))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    let uptime = value(&initial, "surge_uptime_seconds ");
+    assert!(uptime >= 0.0 && uptime.is_finite());
+    assert!(value(&initial, "surge_memory_bytes ") > 0.0);
+    api.engine
+        .resolver()
+        .lookup("cached.test", rurge_dns::LookupOpts::default())
+        .await
+        .unwrap();
+    let current = scrape(&api).await;
+    assert!(current.contains("surge_dns_cache_entries 1\n"));
+    assert!(value(&current, "surge_uptime_seconds ") >= uptime);
+    assert_eq!(post(&api, "/v1/dns/flush", json!({})).await.0, 200);
+    assert!(scrape(&api).await.contains("surge_dns_cache_entries 0\n"));
+}
+
+async fn scrape(api: &Api) -> String {
+    let (status, _, bytes) = call_raw(api.addr, "GET", "/v1/metrics", Some(KEY), None).await;
+    assert_eq!(status, 200);
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn metrics_count_live_and_finished_bytes_once_by_policy_and_interface() {
+    let api = api().await;
+    let host = format!("127.0.0.1:{}", api.target_port());
+    let mut stream = TcpStream::connect(api.http()).await.unwrap();
+    stream
+        .write_all(format!("CONNECT {host} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf = [0; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+    // A partial request keeps the tunnel open. The target sends nothing yet.
+    let data = b"GET /big HTTP/1.1\r\nHost: localhost\r\n";
+    stream.write_all(data).await.unwrap();
+    wait_until(async || {
+        get(&api, "/v1/traffic").await.1["total"]["out"]
+            .as_u64()
+            .unwrap()
+            > 0
+    })
+    .await;
+    let during = scrape(&api).await;
+    assert!(during.contains("surge_active_requests 1\n"), "{during}");
+    let expect = |text: &str, up: u64, down: u64| {
+        for (kind, label) in [("policy", "DIRECT"), ("interface", "loopback")] {
+            for (direction, count) in [("in", down), ("out", up)] {
+                let name = format!("surge_{kind}_{direction}_bytes_total");
+                let line = format!("{name}{{{kind}=\"{label}\"}} {count}");
+                assert!(text.contains(&format!("# TYPE {name} counter\n")), "{text}");
+                assert_eq!(text.lines().filter(|s| *s == line).count(), 1, "{text}");
+            }
+        }
+    };
+    expect(&during, data.len() as u64, 0);
+    drop(stream);
+    wait_until(async || get(&api, "/v1/requests/active").await.1["requests"] == json!([])).await;
+    let after = scrape(&api).await;
+    assert!(after.contains("surge_active_requests 0\n"));
+    expect(&after, data.len() as u64, 0);
+    let (_, bytes) = get_via_proxy(api.http(), &api.big_url()).await;
+    assert_eq!(bytes.len(), 4096);
+    wait_until(async || {
+        get(&api, "/v1/traffic").await.1["connector"]["DIRECT"]["in"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 4096
+    })
+    .await;
+    let stats = get(&api, "/v1/traffic").await.1;
+    let direct = &stats["connector"]["DIRECT"];
+    expect(
+        &scrape(&api).await,
+        direct["out"].as_u64().unwrap(),
+        direct["in"].as_u64().unwrap(),
+    );
+}
+
+#[tokio::test]
 async fn traffic_reports_totals_by_policy_and_listener() {
     let api = api().await;
     let (head, resp_body) = get_via_proxy(api.http(), &api.big_url()).await;
@@ -2439,7 +2564,7 @@ async fn traffic_reports_totals_by_policy_and_listener() {
     let mut body = Value::Null;
     wait_until(async || {
         body = get(&api, "/v1/traffic").await.1;
-        body["total"]["in"].as_u64().unwrap_or(0) >= 4096
+        body["connector"]["DIRECT"]["in"].as_u64().unwrap_or(0) >= 4096
     })
     .await;
     assert!(body["startTime"].as_f64().unwrap() > 1.0e9);
@@ -2453,6 +2578,7 @@ async fn traffic_reports_totals_by_policy_and_listener() {
     let direct_in = body["connector"]["DIRECT"]["in"].as_u64().unwrap();
     let direct_out = body["connector"]["DIRECT"]["out"].as_u64().unwrap();
     assert!(direct_in >= 4096 && direct_in > direct_out, "{body}");
+    assert_eq!(body["interface"]["loopback"], body["connector"]["DIRECT"]);
     let http_in = body["listener"]["http"]["in"].as_u64().unwrap();
     let http_out = body["listener"]["http"]["out"].as_u64().unwrap();
     assert!(http_in >= 4096 && http_in > http_out, "{body}");
@@ -2506,6 +2632,44 @@ async fn traffic_total_includes_in_flight_bytes() {
         "the tunnel must still be in flight: {active}"
     );
     drop(s);
+}
+
+#[tokio::test]
+async fn traffic_speed_history_tracks_real_uploads_and_downloads_newest_last() {
+    let api = api().await;
+    let path = "/v1/traffic/speed";
+    assert_eq!(call(api.addr, "GET", path, None, None).await.0, 401);
+    let (status, initial) = get(&api, path).await;
+    assert_eq!(status, 200);
+    assert_eq!(initial["in"], 0);
+    assert_eq!(initial["out"], 0);
+    let (_, bytes) = get_via_proxy(api.http(), &api.big_url()).await;
+    assert_eq!(bytes.len(), 4096);
+    let totals = get(&api, "/v1/traffic").await.1["total"].clone();
+    let sum = |xs: &Value| {
+        xs.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap())
+            .sum::<u64>()
+    };
+    let mut speed = Value::Null;
+    wait_until(async || {
+        speed = get(&api, path).await.1;
+        sum(&speed["downloadSpeedHistory"]) >= 4096
+    })
+    .await;
+    let downloads = &speed["downloadSpeedHistory"];
+    let uploads = &speed["uploadSpeedHistory"];
+    assert_eq!(
+        downloads.as_array().unwrap().len(),
+        uploads.as_array().unwrap().len()
+    );
+    assert_eq!(downloads.as_array().unwrap().last(), Some(&speed["in"]));
+    assert_eq!(uploads.as_array().unwrap().last(), Some(&speed["out"]));
+    assert_eq!(totals["in"], sum(downloads));
+    assert_eq!(totals["out"], sum(uploads));
+    assert!(sum(downloads) > sum(uploads) && sum(uploads) > 0);
 }
 
 /// The current speeds are the bytes that moved since the last sample, each way

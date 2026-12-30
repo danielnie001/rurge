@@ -25,6 +25,8 @@ pub struct Trail(Arc<Mutex<Left>>);
 #[derive(Default)]
 struct Left {
     peer: Option<SocketAddr>,
+    binding: Option<(SocketAddr, String)>,
+    network: Option<Arc<rurge_config::NetworkFacts>>,
     /// `None` until a lookup ended: no lookup is not a lookup that took no
     /// time.
     dns: Option<Duration>,
@@ -52,9 +54,41 @@ impl Trail {
         self.left().peer
     }
 
+    /// Pin the default routes at the start of the session. A later network
+    /// change must not reassign bytes that were already counted.
+    pub fn set_network(&self, network: Arc<rurge_config::NetworkFacts>) {
+        self.left().network = Some(network);
+    }
+
+    /// Prefer the binding of the actual peer, including a successful fallback
+    /// when the configured interface failed. For an unbound or pooled socket
+    /// only the route of the first hop's address family is known.
+    pub fn interface(&self) -> Option<String> {
+        let left = self.left();
+        let peer = left.peer?;
+        if let Some((addr, name)) = &left.binding
+            && *addr == peer
+        {
+            return Some(name.clone());
+        }
+        if peer.ip().is_loopback() {
+            return Some("loopback".into());
+        }
+        let network = left.network.as_ref()?;
+        let interface = match peer.ip() {
+            IpAddr::V4(_) => network.v4.as_ref().map(|v| &v.interface),
+            IpAddr::V6(_) => network.v6.as_ref().map(|v| &v.interface),
+        };
+        interface
+            .or_else(|| network.primary.as_ref().map(|p| &p.interface))
+            .cloned()
+    }
+
     /// Forgets the address: what is noted next belongs to another attempt.
     pub fn clear_peer(&self) {
-        self.left().peer = None;
+        let mut left = self.left();
+        left.peer = None;
+        left.binding = None;
     }
 
     /// Notes `addr` as the address this trail's connection went to, without a
@@ -96,6 +130,14 @@ impl Trail {
 pub fn connected(addr: SocketAddr) {
     let addr = canonical(addr);
     let _ = CURRENT.try_with(|trail| trail.left().peer = Some(addr));
+}
+
+/// Retain the selected interface after a successful dial. UDP publishes its
+/// peer later, when its carrier is known. Never overwrite that peer here.
+pub(crate) fn bound(addr: SocketAddr, interface: Option<String>) {
+    let _ = CURRENT.try_with(|trail| {
+        trail.left().binding = interface.map(|name| (canonical(addr), name));
+    });
 }
 
 /// The address as this project notes one: an IPv4-mapped address
@@ -180,6 +222,33 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn metrics_use_the_starting_network_for_the_first_hop_address_family() {
+        use rurge_config::{Ipv4Facts, Ipv6Facts, NetworkCell, NetworkFacts};
+        let cell = NetworkCell::new(NetworkFacts {
+            v4: Some(Ipv4Facts {
+                interface: "v4-uplink".into(),
+                address: None,
+                router: None,
+            }),
+            v6: Some(Ipv6Facts {
+                interface: "v6-uplink".into(),
+                address: None,
+            }),
+            ..NetworkFacts::default()
+        });
+        let trail = Trail::new();
+        trail.set_network(cell.load());
+        cell.store(NetworkFacts::default());
+        assert!(trail.interface().is_none());
+        trail.set_peer(addr("[::ffff:192.0.2.1]:80"));
+        assert_eq!(trail.interface().as_deref(), Some("v4-uplink"));
+        trail.set_peer(addr("[2001:db8::1]:443"));
+        assert_eq!(trail.interface().as_deref(), Some("v6-uplink"));
+        trail.set_peer(addr("[::1]:12345"));
+        assert_eq!(trail.interface().as_deref(), Some("loopback"));
     }
 
     /// What is noted inside a `follow` lands on its trail; before it and after

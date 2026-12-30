@@ -17,30 +17,7 @@ use rurge_config::config::Capabilities;
 use rurge_config::policy::{GroupKind, PolicyKind};
 use std::collections::HashSet;
 
-/// Reported as `CORE_VERSION` to requirement expressions (see FR-CFG-08).
-/// The manual ties 22 to the `smart` group, which rurge has. It ties 20 to
-/// Body Rewrite and inline Map Local, which rurge has from phase 4 M3b (the
-/// jq form of Body Rewrite aside, `W0042`).
-pub const CORE_VERSION: u64 = 22;
-
-/// Surge version and build number corresponding to a `CORE_VERSION`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SurgeVersion {
-    pub version: &'static str,
-    pub build: &'static str,
-}
-
-/// Maps `CORE_VERSION` to the corresponding Surge Mac version and build string
-/// exposed via `$environment["surge-version"]` and `$environment["surge-build"]`.
-pub fn surge_version_for(core_version: u64) -> Option<SurgeVersion> {
-    match core_version {
-        22 => Some(SurgeVersion {
-            version: "5.7.0",
-            build: "5007000",
-        }),
-        _ => None,
-    }
-}
+pub use rurge_engine::compatibility::{CORE_VERSION, surge_version_for};
 
 const INACTIVE_RULE_TYPES: [&str; 4] = [
     "DEVICE-NAME",
@@ -95,6 +72,7 @@ pub fn current() -> Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rurge_engine::compatibility::SurgeVersion;
 
     #[test]
     fn current_core_version_is_in_surge_version_table() {

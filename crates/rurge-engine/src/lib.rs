@@ -3,6 +3,7 @@
 //! listeners, and the session log.
 
 mod auto;
+pub mod compatibility;
 pub mod control;
 pub mod dns_pipeline;
 pub mod engine;

@@ -40,6 +40,16 @@ impl AuthState {
         ct_eq(presented.as_bytes(), self.key.as_bytes())
     }
 
+    /// Expiry is lazy. A banned peer need never make another request.
+    pub fn active_bans(&self, now: Instant) -> usize {
+        self.table
+            .lock()
+            .expect("ban table")
+            .values()
+            .filter(|e| e.banned_until.is_some_and(|until| now < until))
+            .count()
+    }
+
     pub fn is_banned(&self, ip: IpAddr, now: Instant) -> bool {
         let mut table = self.table.lock().expect("ban table");
         let Some(entry) = table.get_mut(&ip) else {
@@ -158,6 +168,11 @@ mod tests {
             "fifth failure bans"
         );
         assert!(auth.is_banned(ip(1), t0 + Duration::from_secs(5)));
+        assert_eq!(auth.active_bans(t0 + Duration::from_secs(5)), 1);
+        assert_eq!(
+            auth.active_bans(t0 + BAN_DURATION + Duration::from_secs(4)),
+            0
+        );
         // banned from t0+4s for BAN_DURATION: still banned one second before it ends
         assert!(auth.is_banned(ip(1), t0 + BAN_DURATION + Duration::from_secs(3)));
         assert!(

@@ -21,6 +21,8 @@ rurge (**Ru**st + Su**rge**) is a cross-platform network proxy written in Rust. 
 
 ### Status
 
+> **2026-12-30 · Phase 6 / M4**　[Prometheus scraping and speed history](docs/api/phase6.md#metrics) have been tested on Windows. `GET /v1/metrics` exposes ten metrics. `GET /v1/traffic/speed` returns up to 60 recent samples. `GET /v1/traffic` now reports bytes per interface, inferring the egress interface when socket binding information is unavailable.
+>
 > **2026-12-29 · Phase 6 / M3**　Scripts can use [`$httpAPI`](docs/api/phase6.md#script-http-api) to read the outbound mode and traffic or switch policy groups in process, even when the HTTP listener is off. Available endpoints depend on the script source.
 >
 > **2026-12-29 · Phase 6 / M2**　[Information panels](docs/api/phase6.md#panels) are available in English and Chinese. Enable `http-api`, open `/panels` on the same origin and enter the API key. View static content or refresh dynamic panels manually. Panels with an interval run their generic script when opened if due.
@@ -31,7 +33,7 @@ rurge (**Ru**st + Su**rge**) is a cross-platform network proxy written in Rust. 
 >
 > **2026-12-29 · HTTP scripts**　[Response trailers](docs/api/phase5.md#response-trailers) are available in direct replies and response scripts with `requires-body=true`. Only HTTP/2 clients receive them. Capture details also show the final fields for HTTP/1.1 clients.
 >
-> **2026-12-28 · Phase 5 / M5**　The [local acceptance report](docs/acceptance/phase5-acceptance.md) covers seven script types, module snapshots and four benchmarks. The core version stays at `22` and scripts report `5.7.0`. [CI run 30](https://github.com/danielnie001/rurge/actions/runs/52484173953) passed on all three platforms through Phase 6 / M2. [Device checks](docs/acceptance/phase5-manual.md) remain pending.
+> **2026-12-28 · Phase 5 / M5**　The [local acceptance report](docs/acceptance/phase5-acceptance.md) covers seven script types, module snapshots and four benchmarks. The core version stays at `22` and scripts report `5.7.0`. [CI run 31](https://github.com/danielnie001/rurge/actions/runs/52499419997) passed on all three platforms through Phase 6 / M3. [Device checks](docs/acceptance/phase5-manual.md) remain pending.
 >
 > **2026-12-22 · Phase 5 / M4b** is implemented locally. QuickJS scripts can issue requests through `$httpClient` and `fetch`, read network information through `$network` and `$utils`, control policies through `$surge`, and post notifications to `notification` event scripts. See the [script reference](docs/api/phase5.md) for API coverage and the WebAPI subset.
 

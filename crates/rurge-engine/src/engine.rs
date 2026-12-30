@@ -176,6 +176,7 @@ fn prune(times: &mut VecDeque<Instant>, now: Instant) {
 }
 
 pub struct Engine {
+    started: Instant,
     runtime: ArcSwap<Runtime>,
     next_session: AtomicU64,
     sessions_root: CancellationToken,
@@ -293,6 +294,7 @@ impl Engine {
         }
         let receivers = runtime.subscriptions.take_receivers();
         let engine = Arc::new_cyclic(|me| Engine {
+            started: Instant::now(),
             runtime: ArcSwap::from_pointee(runtime),
             next_session: AtomicU64::new(0),
             sessions_root: CancellationToken::new(),
@@ -593,6 +595,7 @@ impl Engine {
     /// (`new_handle_under`), and a carrier connection when it ends with no
     /// request routed (`serve_http`, design 10.2).
     pub(crate) fn attach_observers(&self, handle: &Arc<SessionHandle>) {
+        handle.trail().set_network(self.network());
         // Weak: the active index holds the handle and the handle holds this
         // hook, so a strong `Arc<Observe>` here would be a reference cycle.
         let observe = Arc::downgrade(&self.observe);
@@ -1652,6 +1655,11 @@ impl Engine {
 }
 
 impl Engine {
+    /// Elapsed time since this engine was created, across profile reloads.
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+
     /// Finished and in-flight requests (M4 `GET /v1/requests`, `GET /v1/active`).
     pub fn request_log(&self) -> &RequestLog {
         &self.observe.log
