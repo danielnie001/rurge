@@ -1713,7 +1713,7 @@ HTTP-REQUEST-JQ ^a .
 ^a data=y header=\"X-Token: s3cr3t-h\"\n\
 ^a data=\"https://a.test/p?tok=q1\""
         );
-        let (rules, diags) = read_map_local(&text);
+        let (rules, diags) = read_map_local_from(&text, Path::new("profile"), Origin::Main);
         assert!(diags.is_empty(), "{:?}", said(&diags));
         assert_eq!(rules.len(), 4);
         let shown = format!("{rules:?}");
