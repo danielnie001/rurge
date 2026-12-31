@@ -8,6 +8,7 @@ use rurge_config::config::{LoadOptions, Platform, load};
 use rurge_engine::modules::disk_modules;
 use rurge_engine::profile::disk_remote;
 use serde_json::{Value, json};
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -150,6 +151,68 @@ pub(crate) fn client(args: &ControlArgs) -> anyhow::Result<ApiClient> {
         Some(ca) => ApiClient::with_tls(endpoint.addr, endpoint.key, ca),
         None => Ok(ApiClient::new(endpoint.addr, endpoint.key)),
     }
+}
+
+pub(super) fn escaped(text: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && !(keep_newlines && c == '\n') {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn print_output(kind: &str, output: &str) -> ExitCode {
+    match writeln!(io::stdout().lock(), "{output}") {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: cannot write {kind} output: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub(super) fn finish_request(
+    reply: Result<(u16, Value), ClientError>,
+    kind: &str,
+    unknown: Option<&str>,
+    output: impl FnOnce(Value) -> Option<String>,
+    rejection: impl FnOnce(u16, Option<&str>) -> &'static str,
+) -> ExitCode {
+    let rejected = |status, error| {
+        let reason = match status {
+            401 => "authentication failed. Check the API key",
+            403 => "API access denied",
+            _ => rejection(status, error),
+        };
+        eprintln!("error: {reason} (HTTP {status})");
+        ExitCode::from(if matches!(status, 401 | 403) { 2 } else { 1 })
+    };
+    match reply {
+        Ok((200, body)) => {
+            if let Some(text) = output(body) {
+                return print_output(kind, &text);
+            }
+            eprintln!("error: invalid {kind} response (HTTP 200)");
+        }
+        Ok((status @ 201..=299, _)) => eprintln!("error: unexpected HTTP {status}"),
+        Err(ClientError::BodyLost {
+            status: status @ 200..=299,
+        }) => eprintln!("error: incomplete response (HTTP {status})"),
+        Ok((status, body)) => return rejected(status, body["error"].as_str()),
+        Err(ClientError::BodyLost { status }) => return rejected(status, None),
+        Err(ClientError::BadBody(_)) => eprintln!("error: invalid JSON response"),
+        Err(ClientError::Unreachable(_)) => eprintln!("error: cannot reach the rurge daemon"),
+        Err(e @ ClientError::Timeout(_)) => eprintln!("error: {e}"),
+    }
+    if let Some(message) = unknown {
+        eprintln!("{message}");
+    }
+    ExitCode::FAILURE
 }
 
 /// Maps transport failures and non-2xx answers to the exit codes of §7;

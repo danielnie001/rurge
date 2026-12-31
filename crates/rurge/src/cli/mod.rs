@@ -7,6 +7,7 @@ pub mod mitm;
 pub mod module;
 pub mod network;
 pub mod pinger;
+pub mod routing;
 pub mod rule;
 pub mod run;
 pub mod runtime;

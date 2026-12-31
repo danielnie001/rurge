@@ -382,3 +382,45 @@ X-Key: <key>
 - 单次正文最多 512 KiB，含每条消息末尾的换行。按 UTF-8 字符边界截断，`truncated` 表示是否丢失内容。
 - 同名脚本跨重载共享近期历史。移除后不可查询，重新启用同名脚本时仍可能看到旧记录。重启清空内存历史，磁盘文件照旧轮换。命令不读取磁盘历史。
 - 匿名模拟脚本、提交时被拒绝的任务以及未进入执行阶段的任务没有可查会话。
+
+<a id="routing-cli"></a>
+
+## M8 出站模式与策略选择
+
+以下命令操作正在运行的实例。假设配置启用了 `http-api`，手选组 `Office` 包含成员 `HK`，自动组名为 `Auto`。先列出组和成员，确认名称，再选择成员并启用全局代理。
+
+```text
+rurge policy-group list -c ./profile.conf
+rurge policy-group get Office -c ./profile.conf
+rurge policy-group select Office HK -c ./profile.conf
+rurge global-policy Office -c ./profile.conf
+rurge mode proxy -c ./profile.conf
+rurge mode -c ./profile.conf --json
+```
+
+切回规则模式后，可以清除全局策略。清除自动组的临时覆盖是单独的操作。
+
+```text
+rurge mode rule -c ./profile.conf
+rurge global-policy --clear -c ./profile.conf
+rurge policy-group clear Auto -c ./profile.conf
+```
+
+[Surge CLI 手册](https://manual.nssurge.com/tools/cli.html)列出这三条命令的用途。下表给出 rurge 的参数、请求和示例输出。省略模式或全局策略名称时执行查询。每次调用只发送一次请求。
+
+| 命令 | HTTP 请求 | `--json` 示例 |
+| --- | --- | --- |
+| `mode` | `GET /v1/outbound` | `{"mode":"rule"}` |
+| `mode direct` | `POST /v1/outbound` | `{"ok":true}` |
+| `global-policy` | `GET /v1/outbound/global` | `{"policy":null}` |
+| `global-policy Office` 或 `global-policy --clear` | `POST /v1/outbound/global` | `{"ok":true}` |
+| `policy-group list` | `GET /v1/policy_groups` | `{"groups":[{"name":"Office","members":["HK","DIRECT"]}]}` |
+| `policy-group get Office` | `GET /v1/policy_groups/select?group_name=Office` | `{"policy":"HK"}` |
+| `policy-group select Office HK` 或 `policy-group clear Auto` | `POST /v1/policy_groups/select` | `{"ok":true}` |
+
+- `rule` 按规则匹配，`direct` 直连，`proxy` 使用全局策略。未设置全局策略时，切换到 `proxy` 会失败。处于 `proxy` 模式时不能清除全局策略。单独设置全局策略不会改变模式。
+- 含空格的名称用引号包住，例如 `rurge policy-group get "A+B & C" -c ./profile.conf`。空白名称无效。`global-policy clear` 设置名为 `clear` 的策略。清除必须使用 `--clear`。
+- `list` 按组名排序，保留组内成员顺序。文本模式每组一行，组名与成员名用制表符分隔，名称内的控制字符转义。没有组时显示 `No policy groups.`。查询未设的全局策略或空组时，文本均显示 `(none)`，JSON 中的 `policy` 分别为 `null` 与 `""`。
+- 手选组的选择按配置持久化，`clear` 对手选组无效。自动组和 `subnet` 组的选择属于临时覆盖，清除后由组重新决定。模式、全局策略和手选组选择沿用守护进程的状态文件，原配置文件保持不变。
+- 连接参数和密钥来源沿用[脚本命令](#script-cli)。使用 `http-api-tls` 时用 `-c` 读取配置中的 CA。`--remote` 直接连接指定地址，使用明文 HTTP。
+- 修改成功显示 `ok`。参数、连接配置或鉴权错误退出 2，其他请求错误退出 1。命令不会自动重试。如果写入结果未知，用对应的查询命令核对实际状态后再决定是否重试。

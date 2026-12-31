@@ -21,6 +21,8 @@ rurge (**Ru**st + Su**rge**) is a cross-platform network proxy written in Rust. 
 
 ### Status
 
+> **2026-12-31 · Phase 6 / M8**　Use [`rurge mode -c ./profile.conf`](docs/api/phase6.md#routing-cli) to check the outbound mode. Set a global policy with `global-policy`. Use `policy-group` to list groups, select a member or clear an override. All three commands support `--json`.
+>
 > **2026-12-30 · Phase 6 / M7**　Run [`rurge script-log nightly -c ./profile.conf`](docs/api/phase6.md#script-log) to read output from the latest run of `nightly`. Use `--session <ID>` to select a run or `--json` to get the session ID, log text and truncation flag.
 >
 > **2026-12-30 · Phase 6 / M6**　Run [`rurge script list -c ./profile.conf`](docs/api/phase6.md#script-cli) to list the running daemon’s scripts. Run `rurge script run nightly -c ./profile.conf` to trigger the cron script named `nightly` immediately. Both commands support `--json`.
@@ -39,7 +41,7 @@ rurge (**Ru**st + Su**rge**) is a cross-platform network proxy written in Rust. 
 >
 > **2026-12-29 · HTTP scripts**　[Response trailers](docs/api/phase5.md#response-trailers) are available in direct replies and response scripts with `requires-body=true`. Only HTTP/2 clients receive them. Capture details also show the final fields for HTTP/1.1 clients.
 >
-> **2026-12-28 · Phase 5 / M5**　The [local acceptance report](docs/acceptance/phase5-acceptance.md) covers seven script types, module snapshots and four benchmarks. The core version stays at `22` and scripts report `5.7.0`. [CI run 33](https://github.com/danielnie001/rurge/actions/runs/52725685881) passed on all three platforms through Phase 6 / M6. [Device checks](docs/acceptance/phase5-manual.md) remain pending.
+> **2026-12-28 · Phase 5 / M5**　The [local acceptance report](docs/acceptance/phase5-acceptance.md) covers seven script types, module snapshots and four benchmarks. The core version stays at `22` and scripts report `5.7.0`. [CI run 34](https://github.com/danielnie001/rurge/actions/runs/52733412404) passed on all three platforms through Phase 6 / M7. [Device checks](docs/acceptance/phase5-manual.md) remain pending.
 >
 > **2026-12-22 · Phase 5 / M4b** is implemented locally. QuickJS scripts can issue requests through `$httpClient` and `fetch`, read network information through `$network` and `$utils`, control policies through `$surge`, and post notifications to `notification` event scripts. See the [script reference](docs/api/phase5.md) for API coverage and the WebAPI subset.
 

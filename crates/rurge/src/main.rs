@@ -33,6 +33,13 @@ enum Command {
     Stop(cli::control::ControlArgs),
     /// Show the running daemon's mode, counts and traffic (needs http-api)
     Status(cli::control::StatusArgs),
+    /// Show or change the outbound mode (needs http-api)
+    Mode(cli::routing::ModeArgs),
+    /// Show, set or clear the global proxy policy (needs http-api)
+    GlobalPolicy(cli::routing::GlobalArgs),
+    /// Inspect policy groups and change selections (needs http-api)
+    #[command(subcommand)]
+    PolicyGroup(cli::routing::GroupCommand),
     /// Watch the running daemon (needs http-api)
     #[command(subcommand)]
     Watch(cli::watch::WatchCommand),
@@ -67,6 +74,9 @@ fn main() -> ExitCode {
         Command::Reload(args) => cli::control::reload(args),
         Command::Stop(args) => cli::control::stop(args),
         Command::Status(args) => cli::control::status(args),
+        Command::Mode(args) => cli::routing::mode(args),
+        Command::GlobalPolicy(args) => cli::routing::global(args),
+        Command::PolicyGroup(command) => cli::routing::group(command),
         Command::Watch(command) => cli::watch::run(command),
         Command::Script(command) => cli::script::run(command),
         Command::ScriptLog(args) => cli::script::log(args),

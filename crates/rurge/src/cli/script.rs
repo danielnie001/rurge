@@ -1,11 +1,10 @@
 use super::api_client::ClientError;
-use super::control::{self, ControlArgs};
+use super::control::{self, ControlArgs, escaped};
 use clap::{Args, Subcommand};
 use rurge_api::ScriptLog;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -47,18 +46,6 @@ struct Script {
     cronexp: Option<String>,
 }
 
-fn escaped(text: &str, keep_newlines: bool) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() && !(keep_newlines && c == '\n') {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn list(body: &Value, json: bool) -> Option<String> {
     let rows = body["scripts"].as_array()?;
     let mut scripts = Vec::with_capacity(rows.len());
@@ -91,10 +78,8 @@ fn list(body: &Value, json: bool) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-fn rejected(status: u16, error: Option<&str>) -> ExitCode {
-    let reason = match (status, error) {
-        (401, _) => "authentication failed. Check the API key",
-        (403, _) => "API access denied",
+fn rejection(status: u16, error: Option<&str>) -> &'static str {
+    match (status, error) {
         (400, Some("wrong script type for this endpoint")) => "wrong script type, expected cron",
         (404, Some("no such script")) => "no such script",
         (404, Some("no such script execution")) => {
@@ -113,19 +98,6 @@ fn rejected(status: u16, error: Option<&str>) -> ExitCode {
         (503, Some("scripting unavailable")) => "scripting is unavailable",
         (504, Some("timeout")) => "script timed out",
         _ => "script request failed",
-    };
-    eprintln!("error: {reason} (HTTP {status})");
-    ExitCode::from(if matches!(status, 401 | 403) { 2 } else { 1 })
-}
-
-fn print_output(output: &str) -> ExitCode {
-    match writeln!(io::stdout().lock(), "{output}") {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: cannot write script output: {e}");
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -247,25 +219,13 @@ impl Expected {
 }
 
 fn finish(reply: Result<(u16, Value), ClientError>, expected: Expected, json: bool) -> ExitCode {
-    match reply {
-        Ok((200, body)) => {
-            if let Some(output) = expected.output(body, json) {
-                return print_output(&output);
-            }
-            eprintln!("error: invalid script response (HTTP 200)");
-        }
-        Ok((status @ 201..=299, _)) => eprintln!("error: unexpected HTTP {status}"),
-        Err(ClientError::BodyLost {
-            status: status @ 200..=299,
-        }) => eprintln!("error: incomplete response (HTTP {status})"),
-        Ok((status, body)) => return rejected(status, body["error"].as_str()),
-        Err(ClientError::BodyLost { status }) => return rejected(status, None),
-        Err(ClientError::BadBody(_)) => eprintln!("error: invalid JSON response"),
-        Err(ClientError::Unreachable(_)) => eprintln!("error: cannot reach the rurge daemon"),
-        Err(e @ ClientError::Timeout(_)) => eprintln!("error: {e}"),
-    }
-    if matches!(expected, Expected::Run) {
-        eprintln!("The run result is unknown. Check the script before retrying.");
-    }
-    ExitCode::FAILURE
+    let unknown = matches!(expected, Expected::Run)
+        .then_some("The run result is unknown. Check the script before retrying.");
+    control::finish_request(
+        reply,
+        "script",
+        unknown,
+        |body| expected.output(body, json),
+        rejection,
+    )
 }
