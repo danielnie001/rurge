@@ -264,7 +264,7 @@ rurge watch speed -c ./profile.conf
 
 命令立即读一次速率，之后每秒发起一轮读取。每行先显示下载，再显示上传。例如 `in 4.0 KiB/s, out 256 B/s`。请求串行执行，错过的轮次不补发。按 Ctrl+C 停止。需要固定行数时传入正整数 `--count`。
 
-使用远程实例时，先通过环境变量 `RURGE_API_KEY` 提供 API 密钥。命令也接受 `--key`。`--remote` 与 `status` 一样使用明文 HTTP，只适合可信连接。下面的命令从回环地址读取三次。
+远程实例支持[多种密钥来源](#control-password)。下面的命令从回环地址读取三次，运行前可先设置 `RURGE_CLI_PASSWORD`。`--remote` 使用明文 HTTP，只适合可信连接。
 
 ```text
 rurge watch speed --remote 127.0.0.1:6171 --count 3 --json
@@ -301,7 +301,7 @@ rurge script run nightly -c ./profile.conf
 rurge script run nightly -c ./profile.conf --json --wait-seconds 90
 ```
 
-`-c` 与 `--data-dir` 的用法和 `rurge status` 一样。启用 `http-api-tls` 时，用配置里的 CA 校验证书。也可以通过 `--remote 127.0.0.1:6171` 和环境变量 `RURGE_API_KEY` 连接明文 HTTP 实例。显式 `--key` 优先。只在可信连接上传输密钥。
+`-c` 与 `--data-dir` 的用法和 `rurge status` 一样。启用 `http-api-tls` 时，用配置里的 CA 校验证书。可以通过 `--remote 127.0.0.1:6171` 连接明文 HTTP 实例。使用管道或环境变量提供密钥时，参见[控制命令的密码输入](#control-password)。
 
 ### 查看脚本
 
@@ -422,5 +422,47 @@ rurge policy-group clear Auto -c ./profile.conf
 - 含空格的名称用引号包住，例如 `rurge policy-group get "A+B & C" -c ./profile.conf`。空白名称无效。`global-policy clear` 设置名为 `clear` 的策略。清除必须使用 `--clear`。
 - `list` 按组名排序，保留组内成员顺序。文本模式每组一行，组名与成员名用制表符分隔，名称内的控制字符转义。没有组时显示 `No policy groups.`。查询未设的全局策略或空组时，文本均显示 `(none)`，JSON 中的 `policy` 分别为 `null` 与 `""`。
 - 手选组的选择按配置持久化，`clear` 对手选组无效。自动组和 `subnet` 组的选择属于临时覆盖，清除后由组重新决定。模式、全局策略和手选组选择沿用守护进程的状态文件，原配置文件保持不变。
-- 连接参数和密钥来源沿用[脚本命令](#script-cli)。使用 `http-api-tls` 时用 `-c` 读取配置中的 CA。`--remote` 直接连接指定地址，使用明文 HTTP。
+- 连接参数和[密钥来源](#control-password)与其他控制命令相同。使用 `http-api-tls` 时用 `-c` 读取配置中的 CA。`--remote` 直接连接指定地址，使用明文 HTTP。
 - 修改成功显示 `ok`。参数、连接配置或鉴权错误退出 2，其他请求错误退出 1。命令不会自动重试。如果写入结果未知，用对应的查询命令核对实际状态后再决定是否重试。
+
+<a id="control-password"></a>
+
+## M9 控制命令的密码输入
+
+`status`、`reload`、`stop`、`module`、`watch speed`、`script`、`script-log`、`mode`、`global-policy` 和 `policy-group` 都支持相同的连接选项。密码指守护进程的 HTTP API 密钥。控制命令通过 `X-Key` 请求头发送它。
+
+### 从脚本调用
+
+让密钥管理工具把密码写到管道里。下面的示例假设脚本已从可信来源取得密钥。避免启用会打印变量值的命令跟踪。
+
+在 Windows PowerShell 或 PowerShell 7 中，可直接将字符串变量传给命令。
+
+```powershell
+$apiKey | rurge status -c .\profile.conf --password-stdin
+$apiKey | rurge mode -r 127.0.0.1:6171 --password-stdin
+```
+
+在 Bash 中，用 `printf` 输出一行。
+
+```bash
+printf '%s\n' "$api_key" | rurge status -c ./profile.conf --password-stdin
+printf '%s\n' "$api_key" | rurge mode -r 127.0.0.1:6171 --password-stdin
+```
+
+也可以由运行环境提供 `RURGE_CLI_PASSWORD`，此时直接执行 `rurge status -c ./profile.conf`。只给需要它的进程设置变量。`--key` 仍然可用，值可能出现在命令历史和进程列表里。
+
+### 目标和密钥的选择
+
+- 用 `-c` 读取配置中的 `http-api` 地址。启用 `http-api-tls` 时，用配置中的 CA 验证 HTTPS，即使覆盖了密钥也一样。
+- `-r` 是 `--remote` 的简写。传入 IP 和端口，例如 `127.0.0.1:6171` 或 `[::1]:6171`。显式地址会忽略 `-c`，不使用其中的密钥和 CA。**此时走明文 HTTP**，只在可信连接上使用。
+
+| 优先级 | 密钥来源 |
+| --- | --- |
+| 1 | `--key <KEY>` 或 `--password-stdin`，两者互斥 |
+| 2 | `RURGE_CLI_PASSWORD` |
+| 3 | `RURGE_API_KEY` |
+| 4 | 仅通过 `-c` 连接时，配置里 `http-api` 的密钥 |
+
+`--password-stdin` 只取首行，读取 LF 或 CRLF 后立即使用，也接受末尾没有换行的非空输入。密码最多 8192 字节，不计行尾。超长时直接报错，无需等待管道关闭。即使一个命令发出多个请求，也只读一次。它适合管道输入，不提供隐藏回显的终端提示。
+
+标准输入和 `RURGE_CLI_PASSWORD` 必须是非空的可打印 ASCII，可以包含内部空格，不能有首尾空格。选中的来源为空或无效时退出 2，不再尝试下一项。显式地址缺少密钥、两种显式选项冲突或读取密码失败时也退出 2。这些错误都在发出请求之前报告。鉴权被拒绝时不会用其他密钥重试。

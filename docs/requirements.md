@@ -571,6 +571,7 @@ flowchart LR
 - **2026-12-30，M6**　FR-OBS-04、FR-SCR-08 的[脚本命令](api/phase6.md#script-cli)已接入运行中实例。`rurge script list` 列出当前配置的脚本，`rurge script run <名称>` 立即执行指定 cron。两条命令都支持 `--json`。
 - **2026-12-30，M7**　FR-OBS-04、FR-SCR-06 的 [`rurge script-log`](api/phase6.md#script-log) 支持按脚本名和可选的会话 ID 查询单次执行的日志。通过受鉴权的 HTTP API 读取近期快照，支持 `--json`。
 - **2026-12-31，M8**　FR-OBS-04、FR-RULE-09、FR-GRP-06 的[出站命令](api/phase6.md#routing-cli)已支持查询和切换模式、设置或清除全局策略、列举组及成员、手选成员和清除临时覆盖。
+- **2026-12-31，M9**　FR-OBS-04 的[控制命令](api/phase6.md#control-password)可用 `-r` 指定 IP 和端口，通过 `--password-stdin` 读取首行密码或设置 `RURGE_CLI_PASSWORD`。保留原有 `--key`、`RURGE_API_KEY` 和配置密钥。
 
 ### 阶段 7：网关与服务端能力
 

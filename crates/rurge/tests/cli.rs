@@ -65,6 +65,8 @@ fn rurge_command() -> Command {
         .env("RURGE_ENHANCED_BACKEND", "off")
         .env_remove("RURGE_DATA_DIR")
         .env_remove("RURGE_LOG_FILE")
+        .env_remove("RURGE_CLI_PASSWORD")
+        .env_remove("RURGE_API_KEY")
         .env_remove("RURGE_WINTUN_DLL")
         .env_remove("RURGE_SCRIPT_CONCURRENCY")
         .env_remove("RURGE_SCRIPT_MEMORY_LIMIT");
@@ -82,6 +84,8 @@ fn rurge_process() -> std::process::Command {
         .env("RURGE_ENHANCED_BACKEND", "off")
         .env_remove("RURGE_DATA_DIR")
         .env_remove("RURGE_LOG_FILE")
+        .env_remove("RURGE_CLI_PASSWORD")
+        .env_remove("RURGE_API_KEY")
         .env_remove("RURGE_WINTUN_DLL")
         .env_remove("RURGE_SCRIPT_CONCURRENCY")
         .env_remove("RURGE_SCRIPT_MEMORY_LIMIT");
@@ -106,6 +110,7 @@ fn help_names_a_credential_variable_and_leaves_its_value_out() {
     let mut printed = Vec::new();
     for (command, variable, value) in [
         ("status", "RURGE_API_KEY", "S3CR3T-key"),
+        ("status", "RURGE_CLI_PASSWORD", "S3CR3T-password"),
         ("run", "RURGE_LISTEN_HTTP", "S3CR3T-http@127.0.0.1:6152"),
         ("run", "RURGE_LISTEN_SOCKS5", "S3CR3T-socks@127.0.0.1:6153"),
         (
@@ -3162,6 +3167,7 @@ encrypted-dns-skip-cert-verification = true",
 }
 
 mod run {
+    use super::rurge_command as rurge;
     use super::{rurge_command, rurge_process};
     use predicates::prelude::*;
     use rurge_net::testing::TestServer;
@@ -3172,6 +3178,7 @@ mod run {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    mod control_password;
     /// The enhanced mode's start-up and recovery, end to end (M4a task 7):
     /// everything there is to see of it before it can be turned on.
     mod enhanced_mode;
@@ -5330,12 +5337,6 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
         );
         let mut daemon = spawn_daemon(&conf, &dir.path().join("data"));
         assert_eq!(wait_for_exit(&mut daemon, 10), Some(1));
-    }
-
-    fn rurge() -> assert_cmd::Command {
-        let mut cmd = rurge_command();
-        cmd.env_remove("RURGE_API_KEY");
-        cmd
     }
 
     #[test]

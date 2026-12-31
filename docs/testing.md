@@ -866,3 +866,17 @@ cargo test --locked -j 4 --workspace --test cli -- run::routing:: run::script_lo
 - 回环服务返回空组、控制字符、非预期字段、无效响应和鉴权错误。核对退出码、请求次数、敏感内容与终端显示。组列表中任意一个成员畸形时，不输出部分列表。
 - 手动验证 HTTPS 时，按[临时 CA 用例](../crates/rurge/tests/run/mitm.rs)生成证书且不安装。使用 `rurge_process()`、独立数据目录、文件系统代理后端、`--no-network` 和回环监听。用 `-c` 检查密钥错误不会改变模式，验证 `url-test` 组先覆盖再清除、代理模式下无法清除全局策略，切到直连后可清除。
 - 要核对写入中断的提示，用回环 HTTP 服务读取完整请求，发送声明的 `Content-Length` 大于实际正文的响应并关闭连接。`mode rule` 收到不完整的 200 时退出 1、提示结果未知，收到 403 时退出 2，收到 500 时退出 1。用 `global-policy` 查询收到不完整的 200 时退出 1。四次都只发一条请求，均不打印响应正文。
+
+### 阶段 6 M9　控制命令的密码输入
+
+在仓库根目录执行[密码输入用例](../crates/rurge/tests/run/control_password.rs)和共享连接选项的回归测试。
+
+```text
+cargo test --locked -j 4 --workspace --test cli -- run::control_password:: help_names_a_credential_variable run::routing:: run::watch:: run::script_log:: run::script_cli:: run::control_commands_end_to_end status_and_stop_reach_an_api_served_over_https
+```
+
+- 用 `rurge_command()` 和 `rurge_process()` 隔离开发机的 `RURGE_CLI_PASSWORD` 与 `RURGE_API_KEY`。需要环境变量的用例只在子进程上设测试值。回环守护进程通过 `-r` 和标准输入接受多请求的 `status`，再通过环境变量接受 `stop`。
+- 回环服务核对 `X-Key` 和请求路径，验证显式选项、两种环境变量及配置密钥的优先级。显式地址不带走配置密钥。测试 8192 字节后跟 LF、CRLF 或 EOF，以及空输入、首尾空格、控制字符、无效编码、超长输入和参数冲突。无效输入时无请求，退出 2，输出中没有测试密钥。
+- 保持写端打开，向 `--password-stdin` 送入 8193 个普通字符。先收到超长提示再关闭写端，确保程序不再等换行或 EOF。密码恰好 8192 字节时可分两次写入 CR 和 LF，命令应发送完整的 `X-Key`。
+- [HTTPS 用例](../crates/rurge/tests/run/mitm.rs)使用临时 CA，不安装证书。另做管道检查时，让守护进程与客户端配置使用同一套临时证书和不同的测试密钥。用 `rurge_process()` 配合 `--no-network`、文件代理后端、独立数据目录和回环监听启动，等到 `api on https://` 后再调用。
+- 给 `status -c <客户端配置> --password-stdin` 的标准输入写入正确密钥和换行，刷新后保持写端打开，命令应在关闭写端前成功退出。把 `mode direct` 的输入改为错误密钥，环境变量改成正确值，预期退出 2，再查询确认仍是规则模式。

@@ -15,22 +15,20 @@ use std::process::ExitCode;
 
 pub const NOT_CONFIGURED: &str = "http-api is not configured; add \"http-api = <key>@127.0.0.1:6171\" to [General] or pass --remote/--key (reload can also be triggered by SIGHUP or --watch)";
 
-#[derive(Args, Clone, Debug)]
+#[derive(Args)]
 pub struct ControlArgs {
     /// Profile whose [General] http-api names the daemon
     #[arg(short = 'c', long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
-    /// API address, e.g. 127.0.0.1:6171 (overrides the profile)
-    #[arg(long, value_name = "HOST:PORT")]
+    /// Plain HTTP API address, e.g. 127.0.0.1:6171 (ignores the profile)
+    #[arg(short = 'r', long, value_name = "IP:PORT")]
     pub remote: Option<SocketAddr>,
-    /// API key (overrides the profile)
-    #[arg(
-        long,
-        env = "RURGE_API_KEY",
-        hide_env_values = true,
-        value_name = "KEY"
-    )]
-    pub key: Option<String>,
+    /// API key. Defaults to RURGE_CLI_PASSWORD, then RURGE_API_KEY, then the profile
+    #[arg(long, value_name = "KEY")]
+    key: Option<String>,
+    /// Read the API key from the first line of stdin instead of the environment or profile
+    #[arg(long, conflicts_with = "key")]
+    password_stdin: bool,
     /// Evaluate the profile as if running on this platform
     #[arg(long, value_parser = super::check::parse_platform)]
     pub platform: Option<Platform>,
@@ -93,30 +91,24 @@ pub(crate) fn load_profile(
 }
 
 /// Where the daemon's API is and how to reach it.
-pub struct Endpoint {
-    pub addr: SocketAddr,
-    pub key: String,
+struct Endpoint {
+    addr: SocketAddr,
+    profile_key: Option<String>,
     /// The MITM CA's certificate (DER) when `http-api-tls` is on: the one
     /// root the API's certificate is checked against (phase 4 M2 design 14.2).
-    pub ca: Option<Vec<u8>>,
+    ca: Option<Vec<u8>>,
 }
 
-/// `--remote` + `--key` → profile `http-api` (only parsed) → `NOT_CONFIGURED`.
-///
 /// `ca` is the profile's MITM CA when `http-api-tls` is on
 /// (`the phase 4 / M2c plan's P14`): the root the API's certificate is checked
 /// against, read from the profile the daemon runs on (through `load_profile`,
 /// so the copy in the data directory of a managed profile too). `--remote`
 /// names no profile and gets none (phase 4 M2 design 14.3).
-pub fn resolve_endpoint(args: &ControlArgs) -> anyhow::Result<Endpoint> {
+fn resolve_endpoint(args: &ControlArgs) -> anyhow::Result<Endpoint> {
     if let Some(remote) = args.remote {
-        let key = args
-            .key
-            .clone()
-            .ok_or_else(|| anyhow!("--remote needs --key (or RURGE_API_KEY)"))?;
         return Ok(Endpoint {
             addr: connect_addr(remote),
-            key,
+            profile_key: None,
             ca: None,
         });
     }
@@ -124,7 +116,7 @@ pub fn resolve_endpoint(args: &ControlArgs) -> anyhow::Result<Endpoint> {
         return Err(anyhow!("{NOT_CONFIGURED}"));
     };
     let loaded = load_profile(config, args.platform, args.data_dir.as_deref())?;
-    let Some(api) = &loaded.config.general.http_api else {
+    let Some(api) = loaded.config.general.http_api else {
         return Err(anyhow!("{NOT_CONFIGURED}"));
     };
     let ca = if loaded.config.general.http_api_tls {
@@ -140,16 +132,82 @@ pub fn resolve_endpoint(args: &ControlArgs) -> anyhow::Result<Endpoint> {
     };
     Ok(Endpoint {
         addr: connect_addr(api.addr),
-        key: args.key.clone().unwrap_or_else(|| api.key.clone()),
+        profile_key: Some(api.key),
         ca,
     })
 }
 
+fn stdin_password() -> anyhow::Result<String> {
+    use std::io::Read;
+
+    const MAX_BYTES: usize = 8192;
+    let mut bytes = io::stdin().lock().bytes();
+    let mut next = || {
+        bytes
+            .next()
+            .transpose()
+            .context("cannot read --password-stdin")
+    };
+    let mut line = Vec::new();
+    while let Some(byte) = next()? {
+        if byte == b'\n' {
+            break;
+        }
+        if byte == b'\r' {
+            anyhow::ensure!(
+                next()? == Some(b'\n'),
+                "--password-stdin requires LF after CR"
+            );
+            break;
+        }
+        anyhow::ensure!(
+            line.len() < MAX_BYTES,
+            "--password-stdin exceeds {MAX_BYTES} bytes"
+        );
+        line.push(byte);
+    }
+    String::from_utf8(line).map_err(|_| anyhow!("--password-stdin is not valid UTF-8"))
+}
+
+fn control_key(args: &ControlArgs, profile_key: Option<String>) -> anyhow::Result<String> {
+    use std::env::{self, VarError};
+
+    fn env_key(name: &str) -> anyhow::Result<Option<String>> {
+        match env::var(name) {
+            Ok(key) => Ok(Some(key)),
+            Err(VarError::NotPresent) => Ok(None),
+            Err(VarError::NotUnicode(_)) => Err(anyhow!("{name} is not valid Unicode")),
+        }
+    }
+
+    if let Some(key) = &args.key {
+        return Ok(key.clone());
+    }
+    let (source, key) = if args.password_stdin {
+        ("--password-stdin", stdin_password()?)
+    } else if let Some(key) = env_key("RURGE_CLI_PASSWORD")? {
+        ("RURGE_CLI_PASSWORD", key)
+    } else {
+        return env_key("RURGE_API_KEY")?.or(profile_key).context(
+            "--remote needs --key, --password-stdin, RURGE_CLI_PASSWORD or RURGE_API_KEY",
+        );
+    };
+
+    anyhow::ensure!(
+        !key.is_empty()
+            && key.trim_ascii() == key
+            && key.bytes().all(|b| (b' '..=b'~').contains(&b)),
+        "{source} must be nonempty printable ASCII without leading or trailing spaces"
+    );
+    Ok(key)
+}
+
 pub(crate) fn client(args: &ControlArgs) -> anyhow::Result<ApiClient> {
     let endpoint = resolve_endpoint(args)?;
+    let key = control_key(args, endpoint.profile_key)?;
     match &endpoint.ca {
-        Some(ca) => ApiClient::with_tls(endpoint.addr, endpoint.key, ca),
-        None => Ok(ApiClient::new(endpoint.addr, endpoint.key)),
+        Some(ca) => ApiClient::with_tls(endpoint.addr, key, ca),
+        None => Ok(ApiClient::new(endpoint.addr, key)),
     }
 }
 
@@ -420,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_resolution_prefers_flags_then_config() {
+    fn remote_address_ignores_the_profile_and_its_key() {
         let dir = tempfile::tempdir().unwrap();
         let with = dir.path().join("with.conf");
         std::fs::write(
@@ -430,46 +488,30 @@ mod tests {
         .unwrap();
         let without = dir.path().join("without.conf");
         std::fs::write(&without, "[General]\n[Rule]\nFINAL,DIRECT\n").unwrap();
-        let args = |config: Option<&std::path::Path>, remote: Option<&str>, key: Option<&str>| {
-            ControlArgs {
-                config: config.map(|p| p.to_path_buf()),
-                remote: remote.map(|r| r.parse().unwrap()),
-                key: key.map(str::to_string),
-                platform: None,
-                data_dir: None,
-            }
+        let args = |config: Option<&std::path::Path>, remote: Option<&str>| ControlArgs {
+            config: config.map(|p| p.to_path_buf()),
+            remote: remote.map(|r| r.parse().unwrap()),
+            key: None,
+            password_stdin: false,
+            platform: None,
+            data_dir: None,
         };
-        // an `Endpoint` is not `Debug` (it carries the API's key), so an
-        // error is taken with `err`
-        let e = resolve_endpoint(&args(None, Some("10.0.0.2:1"), Some("k"))).unwrap();
-        assert_eq!(
-            (e.addr.to_string().as_str(), e.key.as_str()),
-            ("10.0.0.2:1", "k")
-        );
-        assert!(
-            resolve_endpoint(&args(None, Some("10.0.0.2:1"), None))
-                .err()
-                .expect("--remote without --key is an error")
-                .to_string()
-                .contains("--key")
-        );
-        let e = resolve_endpoint(&args(Some(&with), None, None)).unwrap();
-        assert_eq!(
-            (e.addr.to_string().as_str(), e.key.as_str()),
-            ("127.0.0.1:6171", "abc")
-        );
+        let e = resolve_endpoint(&args(Some(&with), Some("127.0.0.1:1"))).unwrap();
+        assert_eq!(e.addr.to_string(), "127.0.0.1:1");
+        assert!(e.profile_key.is_none());
+        let e = resolve_endpoint(&args(Some(&with), None)).unwrap();
+        assert_eq!(e.addr.to_string(), "127.0.0.1:6171");
+        assert_eq!(e.profile_key.as_deref(), Some("abc"));
         // a profile without `http-api-tls` has nothing to check the API's
         // certificate against
         assert_eq!(e.ca, None);
-        let e = resolve_endpoint(&args(Some(&with), None, Some("override"))).unwrap();
-        assert_eq!(e.key, "override");
-        let e = resolve_endpoint(&args(Some(&without), None, None))
+        let e = resolve_endpoint(&args(Some(&without), None))
             .err()
             .expect("a profile without http-api is an error")
             .to_string();
         assert_eq!(e, NOT_CONFIGURED);
         assert_eq!(
-            resolve_endpoint(&args(None, None, None))
+            resolve_endpoint(&args(None, None))
                 .err()
                 .expect("nothing to reach is an error")
                 .to_string(),
@@ -501,6 +543,7 @@ mod tests {
             config: Some(config.to_path_buf()),
             remote: None,
             key: None,
+            password_stdin: false,
             platform: None,
             data_dir: Some(data.clone()),
         };
@@ -541,6 +584,7 @@ mod tests {
             config: None,
             remote: Some("127.0.0.1:6171".parse().unwrap()),
             key: Some("k".to_string()),
+            password_stdin: false,
             platform: None,
             data_dir: None,
         };
@@ -567,14 +611,13 @@ mod tests {
             config: Some(pointer.clone()),
             remote: None,
             key: None,
+            password_stdin: false,
             platform: None,
             data_dir: Some(data_dir.to_path_buf()),
         };
         let e = resolve_endpoint(&args(&data)).unwrap();
-        assert_eq!(
-            (e.addr.to_string().as_str(), e.key.as_str()),
-            ("127.0.0.1:6171", "abc")
-        );
+        assert_eq!(e.addr.to_string(), "127.0.0.1:6171");
+        assert_eq!(e.profile_key.as_deref(), Some("abc"));
         let nothing = dir.path().join("nothing");
         assert_eq!(
             resolve_endpoint(&args(&nothing))

@@ -61,6 +61,18 @@ fn status_and_stop_reach_an_api_served_over_https() {
     );
 
     rurge()
+        .args(["mode", "--password-stdin", "-c"])
+        .arg(&conf)
+        .arg("--data-dir")
+        .arg(&data)
+        .env("RURGE_CLI_PASSWORD", "wrong")
+        .write_stdin("k\n")
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .success()
+        .stdout("rule\n");
+
+    rurge()
         .args(["watch", "speed", "--count", "1", "-c"])
         .arg(&conf)
         .arg("--data-dir")
