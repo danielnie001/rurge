@@ -572,6 +572,7 @@ flowchart LR
 - **2026-12-30，M7**　FR-OBS-04、FR-SCR-06 的 [`rurge script-log`](api/phase6.md#script-log) 支持按脚本名和可选的会话 ID 查询单次执行的日志。通过受鉴权的 HTTP API 读取近期快照，支持 `--json`。
 - **2026-12-31，M8**　FR-OBS-04、FR-RULE-09、FR-GRP-06 的[出站命令](api/phase6.md#routing-cli)已支持查询和切换模式、设置或清除全局策略、列举组及成员、手选成员和清除临时覆盖。
 - **2026-12-31，M9**　FR-OBS-04 的[控制命令](api/phase6.md#control-password)可用 `-r` 指定 IP 和端口，通过 `--password-stdin` 读取首行密码或设置 `RURGE_CLI_PASSWORD`。保留原有 `--key`、`RURGE_API_KEY` 和配置密钥。
+- **2026-12-31，M10**　FR-OBS-04、FR-IN-04 的[运行时开关命令](api/phase6.md#feature-cli)支持查询和设置系统代理、增强模式、MITM、HTTP 抓包、重写和脚本。`feature get` 返回实际状态，`feature set` 确认守护进程已接受指令。
 
 ### 阶段 7：网关与服务端能力
 

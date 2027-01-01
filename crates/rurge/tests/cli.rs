@@ -3182,6 +3182,7 @@ mod run {
     /// The enhanced mode's start-up and recovery, end to end (M4a task 7):
     /// everything there is to see of it before it can be turned on.
     mod enhanced_mode;
+    mod feature;
     /// `http-api-tls` end to end (M2c): the API over HTTPS, and what a start
     /// with no usable CA does.
     mod mitm;
@@ -8727,7 +8728,7 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
             "[Rule]\nFINAL,DIRECT\n[SSID Setting]\nSSID:Office suspend=true\n";
 
         /// A world whose "system proxy" holds `ORIGINAL_PROXY`.
-        fn with_a_system_proxy(world: &World) -> PathBuf {
+        pub(super) fn with_a_system_proxy(world: &World) -> PathBuf {
             std::fs::create_dir_all(world.data()).unwrap();
             let file = sysproxy_file(&world.data());
             std::fs::write(&file, ORIGINAL_PROXY).unwrap();

@@ -880,3 +880,18 @@ cargo test --locked -j 4 --workspace --test cli -- run::control_password:: help_
 - 保持写端打开，向 `--password-stdin` 送入 8193 个普通字符。先收到超长提示再关闭写端，确保程序不再等换行或 EOF。密码恰好 8192 字节时可分两次写入 CR 和 LF，命令应发送完整的 `X-Key`。
 - [HTTPS 用例](../crates/rurge/tests/run/mitm.rs)使用临时 CA，不安装证书。另做管道检查时，让守护进程与客户端配置使用同一套临时证书和不同的测试密钥。用 `rurge_process()` 配合 `--no-network`、文件代理后端、独立数据目录和回环监听启动，等到 `api on https://` 后再调用。
 - 给 `status -c <客户端配置> --password-stdin` 的标准输入写入正确密钥和换行，刷新后保持写端打开，命令应在关闭写端前成功退出。把 `mode direct` 的输入改为错误密钥，环境变量改成正确值，预期退出 2，再查询确认仍是规则模式。
+
+### 阶段 6 M10　运行时功能开关
+
+在仓库根目录运行[功能开关用例](../crates/rurge/tests/run/feature.rs)以及连接、网络暂停和其他控制命令的回归测试。
+
+```text
+cargo test --locked -j 4 --workspace --test cli -- run::feature:: run::control_password:: run::run_system_proxy_is_applied_switched_and_restored run::enhanced_mode::turning_it_on_and_off_through_the_api run::enhanced_mode::a_post_during_the_pause_is_noted_and_done_when_it_ends run::the_network::the_last_state_asked_for_during_a_pause_is_the_one_that_stands_after_it help_names_a_credential_variable run::routing:: run::watch:: run::script_log:: run::script_cli:: run::control_commands_end_to_end status_and_stop_reach_an_api_served_over_https
+```
+
+- 用临时目录和回环守护进程改变 MITM、重写、脚本与 HTTP 抓包开关。逐项用 API 读回，停止后以相同数据目录重启，再用 CLI 查询。检查配置文件字节未变。
+- 使用模拟的 Office 和 Home 网络，系统代理与增强模式均指向文件后端。不要在开发机上切换真实系统设置。暂停接管时分别启用两个开关，预期都收到 `ok`，实际状态均为关闭。等到恢复日志后再查询，确认两项都已打开。分别关闭，核对原始代理已恢复。
+- 手动复核暂停期间的多次写入时，按 `put_network` 的方式替换模拟网络文件，等待对应的暂停或恢复日志。在 Office 先开再关，转到 Home 后两项仍应关闭。在 Office 连续两次要求开启，转到 Home 后两项都应打开。重新进入 Office 后再关闭，回到 Home 仍应关闭。
+- 复核系统代理恢复失败时，在临时目录的文件后端开启代理。把模拟代理文件换成同名空目录，在 Office 请求关闭，回到 Home 后仍使该路径不可写。两次恢复原设置都失败时，`feature set system-proxy off` 已返回 `ok`，但 `feature get system-proxy` 仍应返回 `on`。移除临时空目录，再次请求关闭，检查原始设置已恢复。
+- 回环服务检查六条路径、请求方法、密钥、非法参数的零请求及异常响应。另做协议检查时，分别查询、开启和关闭每个开关。GET 不带正文，POST 只有布尔字段 `enabled`。将 `Content-Length` 设为大于实际响应长度并关闭连接，POST 收到截断的 200 时应提示先查询，403 和 500 分别退出 2 和 1，GET 收到截断的 200 时退出 1。每次只收到一个请求。
+- 手动验证 HTTPS 时沿用 M9 的临时 CA 和隔离环境。通过 `-c` 查询 `capture`，用 `--password-stdin` 传入错误密钥并尝试打开，确认返回 401 且状态不变。传入正确密钥和 CRLF，保持管道打开，核对开启成功。用配置密钥关闭，查询确认关闭。

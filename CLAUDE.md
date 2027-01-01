@@ -10,7 +10,8 @@ rurge 是用 Rust 复刻 Surge（macOS / iOS 网络代理工具）全部功能�
 
 ## 现在在哪里
 
-- **2026-12-31　阶段 6 / M9** 本地分支 `phase6-m9` 基于 `main` 的 `301574c`。控制命令支持 `-r`、`--password-stdin` 和 `RURGE_CLI_PASSWORD`。原有密钥来源可用。优先级和复跑见 `docs/api/phase6.md`、`docs/testing.md`。
+- **2026-12-31　阶段 6 / M10** 本地分支 `phase6-m10` 基于 `main` 的 `7d45d6b`。`rurge feature get` 查询六个运行时开关，`feature set` 发送开关指令。网络暂停接管时，系统代理和增强模式的实际状态可能和目标不同。见 `docs/api/phase6.md`、`docs/testing.md`。
+- **2026-12-31　阶段 6 / M9** 已合并至 `main` 的 `7d45d6b`，第 36 次 CI 三平台通过。控制命令支持 `-r`、`--password-stdin` 和 `RURGE_CLI_PASSWORD`。原有密钥来源可用。优先级和复跑见 `docs/api/phase6.md`、`docs/testing.md`。
 - **2026-12-31　阶段 6 / M8** 已合并至 `main` 的 `301574c`，第 35 次 CI 三平台通过。`rurge mode`、`global-policy`、`policy-group` 可查看并修改运行中实例的出站模式、全局策略和组选择，详见 `docs/api/phase6.md` 和 `docs/testing.md`。
 - **2026-12-30　阶段 6 / M7** 已合并至 `main` 的 `f7c12c6`。`rurge script-log <名称>` 查看单次执行的日志。`--session` 指定会话，省略时取最近启动的执行。只查询近期内存记录，限制和复跑见 `docs/api/phase6.md`、`docs/testing.md`。
 - **2026-12-30　阶段 6 / M6** 已合并至 `main` 的 `e558275`。`rurge script list` 查看生效脚本，`rurge script run <名称>` 触发一次 cron。两条命令都支持 `--json`，详见 `docs/api/phase6.md` 和 `docs/testing.md`。

@@ -754,7 +754,7 @@ fn world_file(world: &World) -> PathBuf {
 
 /// `world.run(conf, extra)` with the enhanced mode's backend pointed at
 /// `file`, beside the network file `World::run` gives the daemon.
-fn run_enhanced(world: &World, conf: &Path, file: &Path, extra: &[&str]) -> Command {
+pub(super) fn run_enhanced(world: &World, conf: &Path, file: &Path, extra: &[&str]) -> Command {
     let mut cmd = world.run(conf, extra);
     cmd.env("RURGE_ENHANCED_BACKEND", format!("file:{}", file.display()));
     cmd

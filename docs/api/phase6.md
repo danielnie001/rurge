@@ -429,7 +429,7 @@ rurge policy-group clear Auto -c ./profile.conf
 
 ## M9 控制命令的密码输入
 
-`status`、`reload`、`stop`、`module`、`watch speed`、`script`、`script-log`、`mode`、`global-policy` 和 `policy-group` 都支持相同的连接选项。密码指守护进程的 HTTP API 密钥。控制命令通过 `X-Key` 请求头发送它。
+`status`、`reload`、`stop`、`module`、`feature`、`watch speed`、`script`、`script-log`、`mode`、`global-policy` 和 `policy-group` 都支持相同的连接选项。密码指守护进程的 HTTP API 密钥。控制命令通过 `X-Key` 请求头发送它。
 
 ### 从脚本调用
 
@@ -466,3 +466,40 @@ printf '%s\n' "$api_key" | rurge mode -r 127.0.0.1:6171 --password-stdin
 `--password-stdin` 只取首行，读取 LF 或 CRLF 后立即使用，也接受末尾没有换行的非空输入。密码最多 8192 字节，不计行尾。超长时直接报错，无需等待管道关闭。即使一个命令发出多个请求，也只读一次。它适合管道输入，不提供隐藏回显的终端提示。
 
 标准输入和 `RURGE_CLI_PASSWORD` 必须是非空的可打印 ASCII，可以包含内部空格，不能有首尾空格。选中的来源为空或无效时退出 2，不再尝试下一项。显式地址缺少密钥、两种显式选项冲突或读取密码失败时也退出 2。这些错误都在发出请求之前报告。鉴权被拒绝时不会用其他密钥重试。
+
+<a id="feature-cli"></a>
+
+## M10 运行时功能开关
+
+对已启用 `http-api` 的实例，用 `feature get <名称>` 查看开关。用 `feature set <名称> on` 打开，或用 `off` 关闭。例如，先查看 HTTP 抓包状态，再开启并确认。
+
+```text
+rurge feature get capture -c ./profile.conf
+rurge feature set capture on -c ./profile.conf
+rurge feature get capture -c ./profile.conf --json
+```
+
+如果原先为关闭，三行依次输出 `off`、`ok`、`{"enabled":true}`。抓包结束后可用 `rurge feature set capture off -c ./profile.conf` 关闭。
+
+| 名称 | 控制对象 | HTTP API 路径 |
+| --- | --- | --- |
+| `capture` | HTTP 抓包 | `/v1/features/capture` |
+| `mitm` | HTTPS 解密开关 | `/v1/features/mitm` |
+| `rewrite` | 重写 | `/v1/features/rewrite` |
+| `scripting` | 脚本 | `/v1/features/scripting` |
+| `system-proxy` 或 `system_proxy` | 系统代理 | `/v1/features/system_proxy` |
+| `enhanced-mode` 或 `enhanced_mode` | 增强模式 | `/v1/features/enhanced_mode` |
+
+名称和状态不区分大小写。只支持表中的名称，暂不提供 Packet Capture 或 Cellular Mode。连接选项和密码来源见[上一节](#control-password)。`-c` 可按配置使用 HTTPS，显式指定 `-r` 走明文 HTTP。
+
+- `get` 读取 GET 响应中的布尔值 `enabled`，输出 `on` 或 `off`。`--json` 只保留 `enabled`，不打印增强模式计数等额外字段。
+- `set` 发送一次 POST，例如 `{"enabled":true}`。收到 HTTP 200 和空对象后，输出 `ok` 或 `{"ok":true}`。这表示守护进程接受了请求。
+- 命令不改写配置文件。MITM、HTTP 抓包、重写和脚本的开关由守护进程保存在数据目录。系统代理和增强模式的命令控制当前进程，下次启动沿用原有启动选项。
+
+### 网络暂停接管时如何确认状态
+
+暂停接管时，系统代理和增强模式按最后一次指令记录恢复时的目标。此时即使要求开启，`get` 也可能返回 `off`。如果系统代理恢复原设置失败，即使已经要求关闭，实际状态也可能仍是 `on`。网络恢复后，用 `rurge feature get system-proxy -c ./profile.conf` 或 `rurge feature get enhanced-mode -c ./profile.conf` 核对。状态与目标不一致时，查看守护进程的错误日志。
+
+### 退出码和写入结果
+
+参数无效、鉴权失败或访问被拒绝时退出 2。连接失败、其他 HTTP 错误或响应不合预期时退出 1。写入结果不确定时，命令提示先用 `feature get` 核对，不自动重发。

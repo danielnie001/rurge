@@ -3,6 +3,7 @@ pub mod check;
 pub mod control;
 pub mod dns;
 pub mod enhanced;
+pub mod feature;
 pub mod mitm;
 pub mod module;
 pub mod network;
