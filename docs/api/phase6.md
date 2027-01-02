@@ -429,7 +429,7 @@ rurge policy-group clear Auto -c ./profile.conf
 
 ## M9 控制命令的密码输入
 
-`status`、`reload`、`stop`、`module`、`feature`、`watch speed`、`script`、`script-log`、`mode`、`global-policy` 和 `policy-group` 都支持相同的连接选项。密码指守护进程的 HTTP API 密钥。控制命令通过 `X-Key` 请求头发送它。
+`status`、`reload`、`stop`、`module`、`feature`、`geoip`、`flush dns`、`watch speed`、`script`、`script-log`、`mode`、`global-policy` 和 `policy-group` 都支持相同的连接选项。密码指守护进程的 HTTP API 密钥。控制命令通过 `X-Key` 请求头发送它。
 
 ### 从脚本调用
 
@@ -503,3 +503,48 @@ rurge feature get capture -c ./profile.conf --json
 ### 退出码和写入结果
 
 参数无效、鉴权失败或访问被拒绝时退出 2。连接失败、其他 HTTP 错误或响应不合预期时退出 1。写入结果不确定时，命令提示先用 `feature get` 核对，不自动重发。
+
+<a id="network-cli"></a>
+
+## M11 GeoIP 查询与 DNS 缓存清理
+
+两条命令都要求运行中的实例开启 `http-api`，支持 `--json` 和[控制命令的连接与密码选项](#control-password)。使用 `-c` 时按配置选择 HTTP 或 HTTPS。显式指定 `-r` 时走明文 HTTP。
+
+### 查询 IP 归属
+
+```text
+rurge geoip 127.0.0.1 -c ./profile.conf
+rurge geoip 2001:db8::1 -c ./profile.conf --json
+```
+
+`rurge geoip <IP>` 接受单个 IPv4 或 IPv6 地址。域名、端口、网段和带区域标识的 IPv6 地址都不接受。IPv4 映射地址按 IPv4 查询。客户端把地址发给目标实例的 `GET /v1/geoip?ip=<地址>`。守护进程查询 `GEOIP` 和 `IP-ASN` 规则正在使用的库，不连接所查地址。
+
+下表列出 JSON 输出。文本输出每个字段占一行，缺失值显示为 `-`，两个时间字段标有 `(unix)`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `address` | 规范化的 IP 地址，例如 `::ffff:127.0.0.1` 显示为 `127.0.0.1` |
+| `country` | 国家或地区代码 |
+| `asn` | 自治系统编号，整数 |
+| `organization` | 自治系统所属组织 |
+| `geoip-db-date` | 国家库的构建时间，Unix 秒 |
+| `asn-db-date` | ASN 库的构建时间，Unix 秒 |
+
+`address` 必须是与查询匹配的 IP 地址。其余五个字段可以为 `null`。查不到条目时，相应结果为 `null`，已加载的数据库仍有构建时间。未加载某个库时，该库的时间也是 `null`。用回环地址可以检查两个库是否加载。缺少字段、类型不符或地址与查询不一致时，命令报错。额外字段不会出现在输出中。
+
+### 清理运行中实例的 DNS 缓存
+
+```text
+rurge flush dns -c ./profile.conf
+rurge flush dns -c ./profile.conf --json
+```
+
+每次调用向 `POST /v1/dns/flush` 发送一次 `{}`。收到 HTTP 200 和空对象后，命令输出 `ok` 或 `{"ok":true}`。后续查询可以立即重新填充缓存。
+
+该命令只清理目标实例的解析器缓存。操作系统的 DNS 缓存和其他实例不受影响。`rurge dns cache` 展示本地命令进程中的缓存。要检查守护进程的缓存，请使用同一实例的 [`GET /v1/dns`](phase1.md)。
+
+### 退出码
+
+成功退出 0。参数或连接配置错误、缺少密钥、标准输入或 `RURGE_CLI_PASSWORD` 校验失败、HTTP 401 或 403 时退出 2。
+
+无法构造请求、连接失败、其他 HTTP 错误或响应不合预期时退出 1。例如，`--key` 或 `RURGE_API_KEY` 的值含换行时，客户端无法构造请求头。清理请求的结果无法确认时，命令提示结果未知，不自动重发。

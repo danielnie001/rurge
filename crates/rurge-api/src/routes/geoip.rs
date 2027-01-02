@@ -16,15 +16,20 @@ pub struct GeoIpQuery {
 
 /// What has no result is `null`, a database that is not there included. The
 /// dates are the build times the databases carry, in UNIX seconds.
-#[derive(Serialize)]
+/// The CLI requires each key, even when a database has no result for it.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct GeoIpJson {
-    pub address: String,
+    pub address: IpAddr,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub country: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub asn: Option<u32>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub organization: Option<String>,
-    #[serde(rename = "geoip-db-date")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub geoip_db_date: Option<u64>,
-    #[serde(rename = "asn-db-date")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub asn_db_date: Option<u64>,
 }
 
@@ -41,7 +46,7 @@ pub async fn geoip(
     let ip = ip.to_canonical();
     let view = app.engine.geoip_view(ip);
     Ok(Json(GeoIpJson {
-        address: ip.to_string(),
+        address: ip,
         country: view.country,
         asn: view.asn,
         organization: view.organization,

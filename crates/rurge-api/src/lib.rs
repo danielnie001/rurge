@@ -29,6 +29,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+pub use routes::geoip::GeoIpJson;
 pub use routes::scripting::ScriptLog;
 use rurge_engine::control::ScriptApi;
 pub use script_api::attach_script_api;

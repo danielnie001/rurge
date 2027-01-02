@@ -895,3 +895,18 @@ cargo test --locked -j 4 --workspace --test cli -- run::feature:: run::control_p
 - 复核系统代理恢复失败时，在临时目录的文件后端开启代理。把模拟代理文件换成同名空目录，在 Office 请求关闭，回到 Home 后仍使该路径不可写。两次恢复原设置都失败时，`feature set system-proxy off` 已返回 `ok`，但 `feature get system-proxy` 仍应返回 `on`。移除临时空目录，再次请求关闭，检查原始设置已恢复。
 - 回环服务检查六条路径、请求方法、密钥、非法参数的零请求及异常响应。另做协议检查时，分别查询、开启和关闭每个开关。GET 不带正文，POST 只有布尔字段 `enabled`。将 `Content-Length` 设为大于实际响应长度并关闭连接，POST 收到截断的 200 时应提示先查询，403 和 500 分别退出 2 和 1，GET 收到截断的 200 时退出 1。每次只收到一个请求。
 - 手动验证 HTTPS 时沿用 M9 的临时 CA 和隔离环境。通过 `-c` 查询 `capture`，用 `--password-stdin` 传入错误密钥并尝试打开，确认返回 401 且状态不变。传入正确密钥和 CRLF，保持管道打开，核对开启成功。用配置密钥关闭，查询确认关闭。
+
+### 阶段 6 M11　GeoIP 查询与 DNS 缓存清理
+
+在仓库根目录运行[CLI 用例](../crates/rurge/tests/run/diagnostics.rs)和[API 回归用例](../crates/rurge-api/tests/api.rs)。
+
+```text
+cargo test --locked -j 4 --workspace --test cli -- run::diagnostics:: dns:: run::feature:: run::control_password:: help_names_a_credential_variable run::routing:: run::watch:: run::script_log:: run::script_cli:: run::control_commands_end_to_end status_and_stop_reach_an_api_served_over_https
+cargo test --locked -j 4 --workspace --test api -- geoip_ dns_cache_flush_and_delay a_late_body_does_not_cost_a_dns_flush_its_answer metrics_report_the_running_engine_and_the_live_dns_cache
+```
+
+- 给临时守护进程安装仓库内的两个 MMDB 测试样本，客户端使用空目录。用 IPv4 映射地址验证双库命中，用 IPv6 验证只有国家库命中。回环地址没有记录时仍应显示数据库日期。另起未加载数据库的实例，检查日期和归属均为 `null`。样本里的地址只用来查表，不向这些地址发起连接。
+- 让 `MockDns` 把 `cached.test` 解析到 `127.0.0.1`，仅允许回环目标直连。通过代理访问回环源站后，用 `GET /v1/dns` 确认缓存。错误密钥清理失败，条目还在。正确密钥清理成功，条目消失。重新访问后再次看到条目。
+- 手动核对目标隔离时，用不同的数据目录和密钥启动两个回环实例 A 和 B。分别让同一域名进入缓存。用 A 的密钥执行 `flush dns`，同时给出 A 的 `-r` 地址和 B 的 `-c` 配置。检查只有 A 的缓存被清理。重新填充 A，再单独清理 B，检查 A 的缓存仍在。
+- 用回环服务检查非法参数零请求、响应缺键、字段类型错误、地址不符、控制字符转义和错误正文不回显。手动核对完整请求时，在 IPv4 和 IPv6 回环地址各运行一轮。检查 `X-Key`、规范化后的查询串及清理请求的空对象正文。截断 200 响应时，只有清理命令提示结果未知。截断 403 或 500 响应时，清理命令分别退出 2 或 1。每次调用只发一个请求。
+- 手动复核 HTTPS 时沿用 M9 的临时 CA、文件后端、独立数据目录与 `--no-network`，不安装证书。通过 `-c` 查库，用标准输入传入密钥并保持管道打开。错误密码清理时应收到 401，正确密码清理时应收到 `ok`。

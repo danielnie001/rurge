@@ -2,7 +2,9 @@
 
 > 本文档逐项列出 Surge（Mac 6.11.0 / iOS 5.24.0 的官方手册，2026-10-28 复查时取的文本：目录里照旧是 87 页，其中 83 页与 2026-10-14 的基线逐字节相同、4 页改过；怎样对的、每页文本的摘要见 `docs/reports/2026-10-28-manual-6.11-recheck.md`，基线的做法与那 87 页的清单见 `docs/reports/2026-10-14-manual-baseline-recheck.md`）的配置项、规则、策略、参数、脚本 API、HTTP API、CLI 与 URL Scheme，并标注 rurge 的兼容计划与实现阶段。
 > 它是 [需求文档](requirements.md) 的附录：需求文档描述"做什么、为什么、做到什么程度"，本清单回答"每一个 Surge 配置项在 rurge 里会怎样"。
-> 2026-12-31 阶段 6 / M10 接入六个[运行时功能开关](api/phase6.md#feature-cli)。第 10.3 节区分 HTTP 抓包与尚未提供的 Packet Capture，条目数与状态标记不变。
+> 2027-01-01 阶段 6 / M11 接入 [`geoip` 和 `flush dns`](api/phase6.md#network-cli)。第 10.3 节说明运行中实例与本地 DNS 命令的区别，条目数与状态标记不变。
+
+> 2026-12-31 阶段 6 / M10 接入六个[运行时功能开关](api/phase6.md#feature-cli)。第 10.3 节区分 HTTP 抓包与尚未提供的 Packet Capture，条目数与状态标记不变。[第 37 次 CI](https://github.com/danielnie001/rurge/actions/runs/53152953733) 三平台通过，覆盖至 M10。
 
 > 2026-12-31 阶段 6 / M9 为控制命令增加[标准输入和环境变量密码](api/phase6.md#control-password)。第 10.3 节更新了连接方式，条目数与状态标记不变。[第 36 次 CI](https://github.com/danielnie001/rurge/actions/runs/52928676071) 三平台通过，覆盖至 M9。
 >
@@ -873,7 +875,7 @@ Surge 的 `surge-cli` 是随 Mac 版附带的控制工具。rurge 的 `rurge` �
 | `rule match` `rule explain` `rule temp`（Mac 6.9+） | 规则测试 / 解释 / 临时规则 | 同名 | 6 | 临时规则位于全部规则之前，停止时丢弃 |
 | `profile`（inspect / validate / list / switch / diff） | 配置管理 | 同名 | 6 | `profile diff` 显示模块叠加后的有效配置 |
 | `module` `feature` `managed-profile update` `external-resource` | 模块 / 功能开关 / 托管配置更新 / 外部资源 | 同名 | 6 | M10 已实现 [`feature get` 和 `feature set`](api/phase6.md#feature-cli)，支持 MITM、Rewrite、Scripting、HTTP Capture、System Proxy 和 Enhanced Mode。`--system-proxy` 仍控制启动时的系统代理。Packet Capture 尚无独立开关。Cellular Mode 🔁 |
-| `dns lookup` `dns trace` `flush dns` `geoip` `http probe` `test` `diagnostics` | 网络诊断 | 同名 | 6 | |
+| `dns lookup` `dns trace` `flush dns` `geoip` `http probe` `test` `diagnostics` | 网络诊断 | 同名 | 6 | M11 已实现 [`geoip <IP>` 和 `flush dns`](api/phase6.md#network-cli)。两者操作运行中实例。`dns lookup` 保留本地查询用法。`dns trace`、`http probe`、`test` 和 `diagnostics` 待做。 |
 | `dump summary/performance/rule-usage/virtual-ip` `watch speed` `log` `log watch` `logbook` `proxy-runtime-status` | 检视 | 同名 | 6 | 阶段 6 M5 已实现 [`watch speed`](api/phase6.md#watch-speed)。通过 HTTP API 读取当前速率，返回 404 时改用旧版流量接口。`--json` 每行只含 `in`、`out`。`--count` 是 rurge 的扩展。其余命令待做 |
 | `script list/run` `script-log` `benchmark encryption/rule-matching` `test-policy-bandwidth` | 自动化与基准 | 同名 | 6 | 阶段 6 M6 已实现 [`script list` 和 `script run`](api/phase6.md#script-cli)。通过 HTTP API 列举当前配置的所有脚本，执行仅限具名 cron。`--json` 只输出列表选定字段或执行结果，`--wait-seconds` 是 rurge 扩展。M7 已实现 [`script-log <名称>`](api/phase6.md#script-log)。`--session` 可选，省略时读取最近启动的一次。只读当前进程保留的具名执行。其余命令待做。`test-policy-udp` 手册只在 `policies/tailscale.html` 提了一次名字（"`test-policy-udp` fails immediately with a not-applicable error instead of timing out"），CLI 页的命令表里没有它，没有说它是哪一种入口；rurge 的 UDP 测试今天是 `POST /v1/policies/test` 结果里的 `udp` 键（`test-udp` / `proxy-test-udp`），CLI 的入口随阶段 6 |
 | `device` `reconnect-device` `vmnet` `security ban` | 网关 | `device` `security ban` 同名；`reconnect-device` 🔁；`vmnet` 🟡 按平台 | 7 | |

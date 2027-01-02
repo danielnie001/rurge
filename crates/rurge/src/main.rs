@@ -25,6 +25,12 @@ enum Command {
     Rule(Box<cli::rule::RuleArgs>),
     /// DNS tools (offline)
     Dns(Box<cli::dns::DnsArgs>),
+    /// Look up an IP in the running daemon's GeoIP and ASN databases (needs http-api)
+    #[command(name = "geoip")]
+    GeoIp(cli::diagnostics::GeoIpArgs),
+    /// Clear a cache on the running daemon (needs http-api)
+    #[command(subcommand)]
+    Flush(cli::diagnostics::FlushCommand),
     /// Run the proxy in the foreground
     Run(Box<cli::run::RunArgs>),
     /// Reload the running daemon's profile (needs http-api)
@@ -73,6 +79,8 @@ fn main() -> ExitCode {
         Command::Check(args) => cli::check::run(args),
         Command::Rule(args) => cli::rule::run(*args),
         Command::Dns(args) => cli::dns::run(*args),
+        Command::GeoIp(args) => cli::diagnostics::geoip(args),
+        Command::Flush(command) => cli::diagnostics::flush(command),
         Command::Run(args) => cli::run::run(*args),
         Command::Reload(args) => cli::control::reload(args),
         Command::Stop(args) => cli::control::stop(args),

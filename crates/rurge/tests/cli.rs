@@ -3179,6 +3179,7 @@ mod run {
     use std::time::Duration;
 
     mod control_password;
+    mod diagnostics;
     /// The enhanced mode's start-up and recovery, end to end (M4a task 7):
     /// everything there is to see of it before it can be turned on.
     mod enhanced_mode;

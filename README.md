@@ -21,6 +21,8 @@ rurge（**Ru**st + Su**rge**）是一个用 Rust 编写的跨平台网络代理�
 
 ### 当前状态
 
+> **2027-01-01　阶段 6 / M11**　用 [`rurge geoip 127.0.0.1 -c ./profile.conf`](docs/api/phase6.md#network-cli) 查看运行中实例的 IP 归属查询结果和数据库日期。`rurge flush dns -c ./profile.conf` 只清理该实例的 DNS 缓存。
+>
 > **2026-12-31　阶段 6 / M10**　用 [`rurge feature`](docs/api/phase6.md#feature-cli) 查询和设置六个运行时开关。例如 `rurge feature get capture -c ./profile.conf` 查看 HTTP 抓包状态，`rurge feature set capture on -c ./profile.conf` 开启抓包。
 >
 > **2026-12-31　阶段 6 / M9**　控制命令支持从管道读取[首行密码](docs/api/phase6.md#control-password)。例如 `rurge status -c ./profile.conf --password-stdin`。也可以设置 `RURGE_CLI_PASSWORD`。原有的 `RURGE_API_KEY` 仍可用。
@@ -45,7 +47,7 @@ rurge（**Ru**st + Su**rge**）是一个用 Rust 编写的跨平台网络代理�
 >
 > **2026-12-29　HTTP 脚本**　[应答尾部字段](docs/api/phase5.md#response-trailers)支持直接应答和 `requires-body=true` 的应答脚本。仅向 HTTP/2 客户端发送，开启抓包后也可以在 HTTP/1.1 详情中查看。
 >
-> **2026-12-28　阶段 5 / M5**　[本地验收记录](docs/acceptance/phase5-acceptance.md)列出七类脚本样本、模块快照和四项基准。保留核心版本 `22` 与脚本兼容版本 `5.7.0`。[第 36 次 CI](https://github.com/danielnie001/rurge/actions/runs/52928676071) 已在三平台通过，覆盖至阶段 6 / M9。[实机验收](docs/acceptance/phase5-manual.md)待完成。
+> **2026-12-28　阶段 5 / M5**　[本地验收记录](docs/acceptance/phase5-acceptance.md)列出七类脚本样本、模块快照和四项基准。保留核心版本 `22` 与脚本兼容版本 `5.7.0`。[第 37 次 CI](https://github.com/danielnie001/rurge/actions/runs/53152953733) 已在三平台通过，覆盖至阶段 6 / M10。[实机验收](docs/acceptance/phase5-manual.md)待完成。
 >
 > **2026-12-22　阶段 5 / M4b** 已在本地接入 QuickJS。脚本可用 `$httpClient` 和 `fetch` 发请求、通过 `$network` 和 `$utils` 读取信息、用 `$surge` 控制策略，并向 `notification` 事件脚本发送通知。具体接口和 WebAPI 子集见[脚本参考](docs/api/phase5.md)。
 

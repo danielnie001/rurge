@@ -1,6 +1,7 @@
 pub mod api_client;
 pub mod check;
 pub mod control;
+pub mod diagnostics;
 pub mod dns;
 pub mod enhanced;
 pub mod feature;
