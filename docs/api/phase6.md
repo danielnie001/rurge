@@ -429,7 +429,7 @@ rurge policy-group clear Auto -c ./profile.conf
 
 ## M9 控制命令的密码输入
 
-`status`、`reload`、`stop`、`module`、`feature`、`geoip`、`flush dns`、`watch speed`、`script`、`script-log`、`mode`、`global-policy` 和 `policy-group` 都支持相同的连接选项。密码指守护进程的 HTTP API 密钥。控制命令通过 `X-Key` 请求头发送它。
+`status`、`reload`、`stop`、`module`、`feature`、`external-resource`、`managed-profile update`、`geoip`、`flush dns`、`watch speed`、`script`、`script-log`、`mode`、`global-policy` 和 `policy-group` 都支持相同的连接选项。密码指守护进程的 HTTP API 密钥。控制命令通过 `X-Key` 请求头发送它。
 
 ### 从脚本调用
 
@@ -548,3 +548,59 @@ rurge flush dns -c ./profile.conf --json
 成功退出 0。参数或连接配置错误、缺少密钥、标准输入或 `RURGE_CLI_PASSWORD` 校验失败、HTTP 401 或 403 时退出 2。
 
 无法构造请求、连接失败、其他 HTTP 错误或响应不合预期时退出 1。例如，`--key` 或 `RURGE_API_KEY` 的值含换行时，客户端无法构造请求头。清理请求的结果无法确认时，命令提示结果未知，不自动重发。
+
+<a id="resource-cli"></a>
+
+## M12 外部资源与托管配置更新
+
+先用 `list` 查看目标实例的资源，再选择要更新的键。把示例中的 `<资源键>` 换成列表里的完整 `key`。
+
+```text
+rurge external-resource list -c ./profile.conf --json
+rurge external-resource update <资源键> -c ./profile.conf
+rurge external-resource update all -c ./profile.conf --json
+rurge managed-profile update -c ./profile.conf
+```
+
+四种调用都支持 `--json` 和[通用连接选项](#control-password)。位置参数是资源键，`--key` 是 HTTP API 的认证密钥。HTTPS 实例通过 `-c` 读取地址与证书配置。托管配置更新的两次请求共用一个客户端，`--password-stdin` 只读取一行。
+
+### 读懂资源列表
+
+`external-resource list` 请求 [`GET /v1/external_resources`](phase1.md)。文本每行显示一项，空列表显示 `no external resources`。JSON 输出形如 `{"defines":[]}`，数组保留实例返回的顺序。一个地址可对应多种用途，同一个键可能出现在多行。
+
+| 字段 | 含义 |
+| --- | --- |
+| `key` | 资源标识。rurge 生成 64 位小写十六进制字符串，CLI 也接受 32 位小写十六进制字符串 |
+| `type` | 资源类型。接受 `ruleset`、`domainset`、`policy-group`、`geoip`、`profile`、`include`、`data` 和 `script` |
+| `local` | 本地文件为 `true`。文本中显示 `local` 或 `remote` |
+| `ready` | 有可用内容。更新失败时仍可能有旧副本可用 |
+| `updating` | 正在下载或检查内容 |
+| `updatedAt` | 最近一次成功检查的 Unix 秒数，尚未成功为 `0`。本地文件在 JSON 中为 `null`，文本中为 `-` |
+| `suspended` | 守护进程因这份托管配置的 `strict=true` 拒绝新会话 |
+| `hasError` | 接口为本项返回了 `error` 字段 |
+
+路径、查询串、模块名和错误原文可能含有凭据或本地信息。文本和 JSON 都只展示表中的字段。
+
+### 选择更新范围
+
+| 命令 | 实例收到的请求 |
+| --- | --- |
+| `external-resource update <资源键>` | 按键更新一次。远程资源请求下载，本地文件请求重读。同一键的多种用途一起更新 |
+| `external-resource update all` | 一次请求更新全部远程资源，跳过本地文件 |
+| `managed-profile update` | 先查列表。只有一个 `type=profile` 条目且它来自远程，才按该键发起更新。查询结果不打印 |
+
+按键和批量命令直接向 `POST /v1/external_resources/update` 发送 `{"key":"<资源键>"}` 或 `{"key":"all"}`。托管配置重载失败后，实例可能同时跟踪两份配置。找不到唯一目标时，托管命令退出 1，不发送更新。可用 `external-resource list` 检查后按键指定。列表中任意一项格式错误也会阻止托管更新。
+
+### 判断结果
+
+文本按键排序，每行给出一个键和 `success` 或 `failed`。JSON 使用相同的键和值，例如下面这次批量更新部分失败，退出码为 1。
+
+```json
+{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":"success","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":"failed"}
+```
+
+仅当服务端返回 `success` 时才记为成功。对本地文件，它表示已要求重读。需要确认文件是否可用时再查列表。守护进程最多等待下载 60 秒，CLI 为更新请求留出 65 秒。成功时集合可能还在编译，托管配置也可能还在等待重载。CLI 不改写配置文件。
+
+- **退出 0** 表示列举成功或所有结果均成功。没有远程资源时，批量更新输出 `no remote resources` 或 `{}`，也退出 0。
+- **退出 1** 包括单项或部分更新失败、托管目标不明确、无法构造请求、连接失败、响应异常及除 401、403 外的 HTTP 错误。例如，`--key` 或 `RURGE_API_KEY` 的值中含有换行时，客户端无法构造请求头。按键更新只接受恰好含该键的结果。若更新请求超时、成功响应被截断或无法验证结果，命令提示先查列表，不自动重发。
+- **退出 2** 包括资源键格式错误、连接参数错误、缺少密钥、`--password-stdin` 或 `RURGE_CLI_PASSWORD` 校验失败，以及 HTTP 401、403。

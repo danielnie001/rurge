@@ -21,7 +21,9 @@ rurge（**Ru**st + Su**rge**）是一个用 Rust 编写的跨平台网络代理�
 
 ### 当前状态
 
-> **2027-01-01　阶段 6 / M11**　用 [`rurge geoip 127.0.0.1 -c ./profile.conf`](docs/api/phase6.md#network-cli) 查看运行中实例的 IP 归属查询结果和数据库日期。`rurge flush dns -c ./profile.conf` 只清理该实例的 DNS 缓存。
+> **2027-01-02　阶段 6 / M12**　用 [`rurge external-resource list -c ./profile.conf`](docs/api/phase6.md#resource-cli) 查看资源键和状态。`external-resource update <键>` 更新单项，`external-resource update all` 更新全部远程资源。`managed-profile update` 只在能确定唯一远程托管配置时执行。
+>
+> **2027-01-01　阶段 6 / M11**　用 [`rurge geoip 127.0.0.1 -c ./profile.conf`](docs/api/phase6.md#network-cli) 查看运行中实例的 IP 归属查询结果和数据库日期。`rurge flush dns -c ./profile.conf` 只清理该实例的 DNS 缓存。 [第 38 次 CI](https://github.com/danielnie001/rurge/actions/runs/53291749023) 的 Windows 任务有两项测试未取得同号 TCP 和 UDP 端口，修正待 CI 复验。
 >
 > **2026-12-31　阶段 6 / M10**　用 [`rurge feature`](docs/api/phase6.md#feature-cli) 查询和设置六个运行时开关。例如 `rurge feature get capture -c ./profile.conf` 查看 HTTP 抓包状态，`rurge feature set capture on -c ./profile.conf` 开启抓包。
 >

@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 pub use routes::geoip::GeoIpJson;
+pub use routes::resources::UPDATE_LIMIT as EXTERNAL_RESOURCE_UPDATE_LIMIT;
 pub use routes::scripting::ScriptLog;
 use rurge_engine::control::ScriptApi;
 pub use script_api::attach_script_api;

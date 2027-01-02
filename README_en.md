@@ -21,7 +21,9 @@ rurge (**Ru**st + Su**rge**) is a cross-platform network proxy written in Rust. 
 
 ### Status
 
-> **2027-01-01 · Phase 6 / M11**　Use [`rurge geoip 127.0.0.1 -c ./profile.conf`](docs/api/phase6.md#network-cli) to query the running daemon's GeoIP and ASN databases and see their build dates. `rurge flush dns -c ./profile.conf` clears only that daemon's DNS cache.
+> **2027-01-02 · Phase 6 / M12**　Use [`rurge external-resource list -c ./profile.conf`](docs/api/phase6.md#resource-cli) to see resource keys and status. `external-resource update <key>` refreshes one key and `external-resource update all` refreshes all remote resources. `managed-profile update` runs only when the daemon lists exactly one profile and it is remote.
+>
+> **2027-01-01 · Phase 6 / M11**　Use [`rurge geoip 127.0.0.1 -c ./profile.conf`](docs/api/phase6.md#network-cli) to query the running daemon's GeoIP and ASN databases and see their build dates. `rurge flush dns -c ./profile.conf` clears only that daemon's DNS cache. Two tests on Windows could not bind TCP and UDP to the same port in [CI run 38](https://github.com/danielnie001/rurge/actions/runs/53291749023). The test fixture fix awaits a CI run.
 >
 > **2026-12-31 · Phase 6 / M10**　Use [`rurge feature`](docs/api/phase6.md#feature-cli) to read and set six runtime switches. For example, `rurge feature get capture -c ./profile.conf` shows the HTTP capture state and `rurge feature set capture on -c ./profile.conf` turns it on.
 >

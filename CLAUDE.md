@@ -10,7 +10,8 @@ rurge 是用 Rust 复刻 Surge（macOS / iOS 网络代理工具）全部功能�
 
 ## 现在在哪里
 
-- **2027-01-01　阶段 6 / M11** 本地分支 `phase6-m11` 基于 `main` 的 `99f26f7`。`rurge geoip <IP>` 查询运行中实例的国家库和 ASN 库，`rurge flush dns` 清理该实例的 DNS 缓存。用法与复跑见 `docs/api/phase6.md`、`docs/testing.md`。
+- **2027-01-02　阶段 6 / M12** 本地分支 `phase6-m12` 基于 `main` 的 `14765c8`。`rurge external-resource list` 查看资源状态，`update` 接受资源键或 `all`。`rurge managed-profile update` 先查明唯一远程托管配置。见 `docs/api/phase6.md`、`docs/testing.md`。
+- **2027-01-01　阶段 6 / M11** 已合并至 `main` 的 `14765c8`。第 38 次 CI 的 Windows 任务因回环端口分配失败，`phase6-m12` 已调整测试工具，待 CI 复验。`rurge geoip <IP>` 查询运行中实例的国家库和 ASN 库，`rurge flush dns` 清理该实例的 DNS 缓存。用法与复跑见 `docs/api/phase6.md`、`docs/testing.md`。
 - **2026-12-31　阶段 6 / M10** 已合并至 `main` 的 `99f26f7`，第 37 次 CI 三平台通过。`rurge feature get` 查询六个运行时开关，`feature set` 发送开关指令。网络暂停接管时，系统代理和增强模式的实际状态可能和目标不同。见 `docs/api/phase6.md`、`docs/testing.md`。
 - **2026-12-31　阶段 6 / M9** 已合并至 `main` 的 `7d45d6b`，第 36 次 CI 三平台通过。控制命令支持 `-r`、`--password-stdin` 和 `RURGE_CLI_PASSWORD`。原有密钥来源可用。优先级和复跑见 `docs/api/phase6.md`、`docs/testing.md`。
 - **2026-12-31　阶段 6 / M8** 已合并至 `main` 的 `301574c`，第 35 次 CI 三平台通过。`rurge mode`、`global-policy`、`policy-group` 可查看并修改运行中实例的出站模式、全局策略和组选择，详见 `docs/api/phase6.md` 和 `docs/testing.md`。

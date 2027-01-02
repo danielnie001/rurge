@@ -910,3 +910,33 @@ cargo test --locked -j 4 --workspace --test api -- geoip_ dns_cache_flush_and_de
 - 手动核对目标隔离时，用不同的数据目录和密钥启动两个回环实例 A 和 B。分别让同一域名进入缓存。用 A 的密钥执行 `flush dns`，同时给出 A 的 `-r` 地址和 B 的 `-c` 配置。检查只有 A 的缓存被清理。重新填充 A，再单独清理 B，检查 A 的缓存仍在。
 - 用回环服务检查非法参数零请求、响应缺键、字段类型错误、地址不符、控制字符转义和错误正文不回显。手动核对完整请求时，在 IPv4 和 IPv6 回环地址各运行一轮。检查 `X-Key`、规范化后的查询串及清理请求的空对象正文。截断 200 响应时，只有清理命令提示结果未知。截断 403 或 500 响应时，清理命令分别退出 2 或 1。每次调用只发一个请求。
 - 手动复核 HTTPS 时沿用 M9 的临时 CA、文件后端、独立数据目录与 `--no-network`，不安装证书。通过 `-c` 查库，用标准输入传入密钥并保持管道打开。错误密码清理时应收到 401，正确密码清理时应收到 `ok`。
+
+### 阶段 6 M12　外部资源与托管配置更新
+
+在仓库根目录运行[资源命令用例](../crates/rurge/tests/run/remote_sources/resources.rs)、共用控制客户端的 CLI 回归和[服务端用例](../crates/rurge-api/tests/api.rs)。
+
+```text
+cargo test --locked -j 4 --workspace --test cli -- run::remote_sources:: run::diagnostics:: dns:: run::feature:: run::control_password:: help_names_a_credential_variable run::routing:: run::watch:: run::script_log:: run::script_cli:: run::control_commands_end_to_end status_and_stop_reach_an_api_served_over_https
+cargo test --locked -j 4 --workspace --test api -- external_resources an_update_refreshes_the_resources_only_the_module_uses
+```
+
+- 托管配置用例在临时目录预置旧副本，让回环源站提供新规则。用标准输入传入正确密钥，环境变量里放错误密钥。核对守护进程采用了新规则，源站只收到一次下载，本地配置文件字节不变。
+- 离线实例同时引用本地与远程规则集。点名本地键时应收到 `success`。用 `all` 时只返回远程键，状态为 `failed`，退出 1，源站未收到请求。两个实例都用文件代理后端，在线实例的两个 GeoIP 地址均指向回环。
+- 用回环 HTTP 服务返回同键多行、多个托管来源、异常字段、错误状态和部分失败，检查两个输出流中都没有放在路径、模块名和错误正文里的标记。托管查询有歧义或列表不合法时不得发送 POST。可用过滤词 `run::remote_sources::resources::` 列出新增用例，逐条加 `--exact --test-threads 1` 单独复跑 20 次。
+- 手动核对正文时，在 IPv4 和 IPv6 回环上分别检查 `X-Key`、方法、路径、`{"key":"<资源键>"}` 和 `{"key":"all"}`。让批量更新在普通请求的 5 秒超时后返回空对象，仍应成功。截断 HTTP 200 正文时，只有更新请求提示结果未知。截断 403 或 500 时分别退出 2 或 1。检查没有重发。
+- 手动核对 HTTPS 时，用 M9 的临时 CA 和文件后端，给 `--no-network` 实例配置一个本地规则集。用 `-c` 列举、按键更新和批量更新。检查列表没有路径，批量结果为 `{}`，无托管目标时退出 1。保持输入管道打开，检查正确密钥可用、错误密钥收到 401。全程不安装证书。
+- 手动核对托管更新时，先让回环服务列出规则集和一份托管配置，再分别模拟键已删除、密钥失效、更新失败和返回其他键。检查只有一个 GET 和一个 POST，正文的键与唯一托管配置一致。仅有的两项 `profile` 即使键相同也应只发 GET。
+
+### 第 38 次 CI　Windows 回环测试端口
+
+[Windows 任务](https://github.com/danielnie001/rurge/actions/runs/53291749023/job/165037531170)中的 `every_stream_cipher_carries_the_head_with_the_first_payload` 和 `ss_2022_sends_names_and_crosses_chunks_of_0xffff` 都未能为测试服务端取得一个 TCP、UDP 同时可用的端口。旧工具每次都先让系统分配 TCP 端口，然后在同号绑定 UDP。失败注解没有记录底层错误码。
+
+第 17 次 CI 后引入的 `tcp_and_udp_on_one_port()` 现在放在 `rurge_net::testing`，`rurge_dns::testing` 保留原入口。`MockDns` 和需要同端口的 `FakeShadowsocks` 都用它。工具在回环地址上轮流先绑定 TCP 或 UDP，再用另一协议试绑同号，至多 64 轮。如果仍失败，报告两种协议各自最后一次错误。显式指定不同 UDP 端口的测试仍使用两个不同的临时端口。
+
+```text
+cargo check --locked -j 4 -p rurge-proto --features testing
+cargo test --locked -j 4 --workspace --lib -- shadowsocks::tests:: testing::tests::no_port_tells_the_last_error_of_each_kind
+cargo test --locked -j 4 --workspace --test outbounds_shadowsocks --test egress
+```
+
+重复验证时用同一版 `rurge-proto` 单元测试程序，指定上述两项和 `udp_goes_to_udp_port_when_it_is_written` 的完整测试名，带 `--exact --test-threads 3` 运行 20 轮。前两项覆盖同号路径，后一项断言端口不同。

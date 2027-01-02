@@ -574,6 +574,7 @@ flowchart LR
 - **2026-12-31，M9**　FR-OBS-04 的[控制命令](api/phase6.md#control-password)可用 `-r` 指定 IP 和端口，通过 `--password-stdin` 读取首行密码或设置 `RURGE_CLI_PASSWORD`。保留原有 `--key`、`RURGE_API_KEY` 和配置密钥。
 - **2026-12-31，M10**　FR-OBS-04、FR-IN-04 的[运行时开关命令](api/phase6.md#feature-cli)支持查询和设置系统代理、增强模式、MITM、HTTP 抓包、重写和脚本。`feature get` 返回实际状态，`feature set` 确认守护进程已接受指令。
 - **2027-01-01，M11**　FR-OBS-04、FR-OBS-08、FR-DNS-11 的[网络诊断命令](api/phase6.md#network-cli)支持用 `geoip` 查询实例所用数据库的国家、ASN、组织与构建时间，用 `flush dns` 清理实例内的 DNS 缓存。`dns trace` 仍待实现。
+- **2027-01-02，M12**　FR-OBS-04、FR-CFG-14、FR-CFG-05 的[外部资源与托管配置更新命令](api/phase6.md#resource-cli)支持查看状态、按键更新、批量更新远程资源和更新唯一的托管配置。批量更新时保留各键的结果，任一失败就退出 1。
 
 ### 阶段 7：网关与服务端能力
 

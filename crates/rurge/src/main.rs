@@ -42,6 +42,12 @@ enum Command {
     /// Inspect or change a runtime feature (needs http-api)
     #[command(subcommand)]
     Feature(cli::feature::FeatureCommand),
+    /// List or update external resources (needs http-api)
+    #[command(subcommand)]
+    ExternalResource(cli::resources::ResourceCommand),
+    /// Update the running daemon's managed profile (needs http-api)
+    #[command(subcommand)]
+    ManagedProfile(cli::resources::ManagedCommand),
     /// Show or change the outbound mode (needs http-api)
     Mode(cli::routing::ModeArgs),
     /// Show, set or clear the global proxy policy (needs http-api)
@@ -86,6 +92,8 @@ fn main() -> ExitCode {
         Command::Stop(args) => cli::control::stop(args),
         Command::Status(args) => cli::control::status(args),
         Command::Feature(command) => cli::feature::run(command),
+        Command::ExternalResource(command) => cli::resources::resource(command),
+        Command::ManagedProfile(command) => cli::resources::managed(command),
         Command::Mode(args) => cli::routing::mode(args),
         Command::GlobalPolicy(args) => cli::routing::global(args),
         Command::PolicyGroup(command) => cli::routing::group(command),

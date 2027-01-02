@@ -6771,6 +6771,8 @@ Inner = external, exec = {}, args = run, args = -c, args = {}, args = --no-netwo
     /// start here may go to the network, and everything it reaches is on the
     /// loopback.
     mod remote_sources {
+        mod resources;
+
         use super::*;
         use std::collections::BTreeSet;
         use std::path::PathBuf;

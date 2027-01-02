@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio_rustls::TlsConnector;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the client reaches the API: plain HTTP, or HTTPS with the profile's
 /// MITM CA as the only root (`phase 4 M2 design 14.2`). The plain client is
