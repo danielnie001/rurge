@@ -42,7 +42,7 @@ tokio-util.workspace = true
 
 [features]
 # Scriptable loopback peers (`rurge_proto::testing`); enabled by dependants' dev-dependencies.
-testing = ["dep:rcgen", "dep:socket2"]
+testing = ["dep:rcgen", "dep:socket2", "rurge-net/testing"]
 
 [dev-dependencies]
 rcgen.workspace = true

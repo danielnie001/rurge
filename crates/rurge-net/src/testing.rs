@@ -15,11 +15,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fmt::Debug;
+use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 use url::Url;
@@ -476,12 +477,107 @@ pub fn closed_tcp_port() -> u16 {
     unassigned_port(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
 }
 
+fn no_port(tcp: Option<&io::Error>, udp: Option<&io::Error>) -> String {
+    let told =
+        |error: Option<&io::Error>| error.map_or_else(|| "none".to_string(), |e| e.to_string());
+    format!(
+        "could not find a port free for both TCP and UDP (last TCP error: {}; last UDP error: {})",
+        told(tcp),
+        told(udp)
+    )
+}
+
+/// A TCP listener and a UDP socket on one port of `127.0.0.1`, or a panic that
+/// says why no port was found.
+///
+/// The ephemeral port the OS hands out to a socket of one kind may not be free
+/// for one of the other kind: an unrelated socket may hold it, and on a Windows
+/// CI runner every try of one order failed, without the reason being recorded.
+/// It is not free even for a socket of the other kind bound right after it:
+/// on Windows in CI run 41411445901, binding UDP on the port a TCP listener
+/// had just been given got `WSAEACCES` (the phase 4 / M4b plan's execution
+/// record row 82). So the whole pair is tried again, the two kinds taking
+/// turns at being bound first, and when no try gets a port the last error of
+/// each kind is told.
+pub async fn tcp_and_udp_on_one_port() -> (TcpListener, UdpSocket) {
+    let mut found = None;
+    let mut last_tcp: Option<io::Error> = None;
+    let mut last_udp: Option<io::Error> = None;
+    for round in 1..=64 {
+        if round % 2 == 1 {
+            // TCP first, then UDP on the same port
+            let listener = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(listener) => listener,
+                Err(e) => {
+                    last_tcp = Some(e);
+                    continue;
+                }
+            };
+            let addr = listener.local_addr().expect("addr");
+            match UdpSocket::bind(addr).await {
+                Ok(udp) => {
+                    found = Some((listener, udp));
+                    break;
+                }
+                Err(e) => last_udp = Some(e),
+            }
+        } else {
+            // UDP first, then TCP on the same port
+            let udp = match UdpSocket::bind("127.0.0.1:0").await {
+                Ok(udp) => udp,
+                Err(e) => {
+                    last_udp = Some(e);
+                    continue;
+                }
+            };
+            let addr = udp.local_addr().expect("addr");
+            match TcpListener::bind(addr).await {
+                Ok(listener) => {
+                    found = Some((listener, udp));
+                    break;
+                }
+                Err(e) => last_tcp = Some(e),
+            }
+        }
+    }
+    found.unwrap_or_else(|| panic!("{}", no_port(last_tcp.as_ref(), last_udp.as_ref())))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::TestServer;
+    use super::{TestServer, no_port};
+    use std::io;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+
+    #[test]
+    fn no_port_tells_the_last_error_of_each_kind() {
+        let tcp = io::Error::new(io::ErrorKind::AddrInUse, "tcp is in use");
+        let udp = io::Error::new(io::ErrorKind::PermissionDenied, "udp is not allowed");
+        for (tcp, udp, said) in [
+            (
+                Some(&tcp),
+                Some(&udp),
+                "last TCP error: tcp is in use; last UDP error: udp is not allowed",
+            ),
+            (
+                None,
+                Some(&udp),
+                "last TCP error: none; last UDP error: udp is not allowed",
+            ),
+            (
+                Some(&tcp),
+                None,
+                "last TCP error: tcp is in use; last UDP error: none",
+            ),
+        ] {
+            assert_eq!(
+                no_port(tcp, udp),
+                format!("could not find a port free for both TCP and UDP ({said})")
+            );
+        }
+    }
 
     /// Sends `request` in one write and reads one response whole: its head
     /// and as much body as its `Content-Length` names.

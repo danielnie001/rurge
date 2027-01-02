@@ -658,24 +658,21 @@ async fn serve_2022(mut stream: BoxedStream, kind: AeadKind, shared: &Shared) ->
 /// A TCP listener and a UDP socket on the same port number, or, `apart`, on
 /// different ones.
 async fn bind(apart: bool) -> (TcpListener, UdpSocket) {
+    if !apart {
+        return rurge_net::testing::tcp_and_udp_on_one_port().await;
+    }
     for _ in 0..64 {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
-        let udp = if apart {
-            UdpSocket::bind("127.0.0.1:0")
-                .await
-                .ok()
-                .filter(|udp| udp.local_addr().is_ok_and(|a| a.port() != port))
-        } else {
-            UdpSocket::bind(("127.0.0.1", port)).await.ok()
-        };
-        if let Some(udp) = udp {
+        if let Ok(udp) = UdpSocket::bind("127.0.0.1:0").await
+            && udp.local_addr().is_ok_and(|a| a.port() != port)
+        {
             return (listener, udp);
         }
     }
-    panic!("no loopback port for both TCP and UDP");
+    panic!("no distinct loopback ports for TCP and UDP");
 }
 
 /// Which client session a datagram belongs to.
